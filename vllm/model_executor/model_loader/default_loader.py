@@ -452,6 +452,15 @@ class DefaultModelLoader(BaseModelLoader):
         ):
             return
 
+        # A static RDNA expert-placement file overrides each layer's expert set
+        # per rank; this loader-level filter only knows the config strategy and
+        # would load just the contiguous block, leaving the other local slots
+        # unset (silent garbage output). Skip it while a file is configured.
+        if os.environ.get("VLLM_RDNA_MOE_PLACEMENT"):
+            logger.info_once(
+                "VLLM_RDNA_MOE_PLACEMENT is set: skipping the EP weight filter."
+            )
+            return
         num_experts = model_config.get_num_experts()
         if num_experts <= 0:
             return
