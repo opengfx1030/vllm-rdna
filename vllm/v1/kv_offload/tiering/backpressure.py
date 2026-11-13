@@ -449,3 +449,84 @@ class EMABackpressureDetector(BackpressureDetector):
             "store_latency_ema": self._ema,
             "consecutive_store_failures": self._consecutive_failures,
         }
+
+
+class StoreOnlyUnderPressurePolicy(DropAccountingPolicy):
+    """Allow stores to a tier only while its detector reports pressure.
+
+    The inverse of ``DropStorePolicy``. Used to keep an expensive secondary
+    tier (fs/SSD) idle until the cheap tier is actually short of room, so the
+    medium is written only when pressure forces a spill.
+    """
+
+    def should_store(self, detector: BackpressureDetector) -> bool:
+        return detector.is_under_pressure()
+
+
+class HostAvailableBackpressureDetector(BackpressureDetector):
+    """Pressure = host RAM available below ``min_available_gib``.
+
+    Reads ``MemAvailable`` from /proc/meminfo, memoized for ``refresh_s`` so a
+    store decision never turns into a syscall storm. It keeps no store-latency
+    state: paired with ``StoreOnlyUnderPressurePolicy`` the only question asked
+    is whether the host is short of memory right now.
+    """
+
+    DEFAULT_MIN_AVAILABLE_GIB = 8.0
+    DEFAULT_REFRESH_S = 1.0
+
+    def __init__(
+        self,
+        policy: BackpressurePolicy | None = None,
+        min_available_gib: float = DEFAULT_MIN_AVAILABLE_GIB,
+        refresh_s: float = DEFAULT_REFRESH_S,
+        meminfo_path: str = "/proc/meminfo",
+    ):
+        super().__init__(policy)
+        if min_available_gib <= 0:
+            raise ValueError(
+                f"min_available_gib must be > 0, got {min_available_gib}"
+            )
+        if refresh_s <= 0:
+            raise ValueError(f"refresh_s must be > 0, got {refresh_s}")
+        self._min_available_gib = float(min_available_gib)
+        self._refresh_s = float(refresh_s)
+        self._meminfo_path = meminfo_path
+        self._available_gib = self._read_available_gib()
+        self._read_at = time.monotonic()
+
+    def _read_available_gib(self) -> float:
+        try:
+            with open(self._meminfo_path, encoding="ascii") as f:
+                for line in f:
+                    if line.startswith("MemAvailable:"):
+                        return int(line.split()[1]) / (1 << 20)
+        except OSError:
+            return float("inf")  # unknown host state: do not spill
+        return float("inf")
+
+    @property
+    def available_gib(self) -> float:
+        now = time.monotonic()
+        if now - self._read_at >= self._refresh_s:
+            self._available_gib = self._read_available_gib()
+            self._read_at = now
+        return self._available_gib
+
+    def on_store_completed(self, elapsed_s: float, num_bytes: int) -> None:
+        return
+
+    def is_under_pressure(self) -> bool:
+        return self.available_gib < self._min_available_gib
+
+    def reset(self) -> None:
+        self._available_gib = self._read_available_gib()
+        self._read_at = time.monotonic()
+        self._policy.reset()
+
+    @property
+    def stats(self) -> dict[str, float]:
+        return {
+            "available_gib": self._available_gib,
+            "min_available_gib": self._min_available_gib,
+        }

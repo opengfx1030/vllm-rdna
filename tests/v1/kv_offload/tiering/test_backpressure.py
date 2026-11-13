@@ -943,3 +943,46 @@ class TestCooldown:
         bp.reset()
         assert bp._pressure_cleared_at == 0.0
         assert bp._cooldown_count == 0
+
+
+class TestHostAvailableBackpressureDetector:
+    """Store-only-under-pressure gate: the fs tier writes only when RAM is tight."""
+
+    @staticmethod
+    def _detector(tmp_path, available_gib, min_gib=24.0):
+        from vllm.v1.kv_offload.tiering.backpressure import (
+            HostAvailableBackpressureDetector,
+            StoreOnlyUnderPressurePolicy,
+        )
+
+        meminfo = tmp_path / "meminfo"
+        meminfo.write_text(
+            f"MemTotal:       67108864 kB\n"
+            f"MemAvailable:   {int(available_gib * (1 << 20))} kB\n",
+            encoding="ascii",
+        )
+        return HostAvailableBackpressureDetector(
+            policy=StoreOnlyUnderPressurePolicy(),
+            min_available_gib=min_gib,
+            refresh_s=3600.0,  # cache the quoted value for the test
+            meminfo_path=str(meminfo),
+        )
+
+    def test_ample_ram_blocks_the_store(self, tmp_path):
+        det = self._detector(tmp_path, available_gib=38.0)
+        assert det.is_under_pressure() is False
+        assert det.should_store(num_blocks=4) is False
+        assert det.policy.pop_stores_dropped() == (1, 4)
+
+    def test_tight_ram_allows_the_store(self, tmp_path):
+        det = self._detector(tmp_path, available_gib=6.0)
+        assert det.is_under_pressure() is True
+        assert det.should_store(num_blocks=4) is True
+        assert det.policy.pop_stores_dropped() == (0, 0)
+
+    def test_missing_meminfo_never_forces_a_spill(self, tmp_path):
+        det = self._detector(tmp_path, available_gib=1.0)
+        det._meminfo_path = str(tmp_path / "absent")
+        det.reset()
+        assert det.is_under_pressure() is False
+        assert det.stats["available_gib"] == float("inf")
