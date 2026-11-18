@@ -3,7 +3,11 @@
 
 Kept out of the vllm package on purpose: after a source update the tree's compiled
 extensions may not match, and importing vllm would taint the measurement.
-
+Rank arms on ``agg_out_tok_s`` (wall) or on the server's
+``vllm:inter_token_latency_seconds`` delta (tools/rdna2/itl_cells.py), not on
+``itl_ms_client_arrival``: it timestamps stream reads, which quantize to TCP
+segments, so tokens arriving in one segment share a timestamp. Two identical
+flag sets measured 4.0 vs 20.0 ms on the same cell (2026-11-18).
   bench_http_ab.py --prompt-tokens 1024 --max-tokens 512 --concurrency 1 --requests 4
 """
 import argparse
@@ -131,7 +135,7 @@ def main():
         "prefill_tok_s": round(ntok / statistics.mean(ttfts)),
         "decode_tok_s_per_req": round(statistics.mean(dec), 2),
         "ttft_s": round(statistics.mean(ttfts), 3),
-        "itl_ms": round(1000 * statistics.mean(itls), 2) if itls else None,
+        "itl_ms_client_arrival": round(1000 * statistics.mean(itls), 2) if itls else None,
         "agg_out_tok_s": round(n_out / wall, 2), "wall_s": round(wall, 1),
     }))
 
