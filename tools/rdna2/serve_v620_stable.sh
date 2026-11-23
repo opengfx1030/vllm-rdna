@@ -35,14 +35,20 @@
 # complete launch 4485 within 600 s"). The KV pool was NOT the problem -- the transient peak during a
 # long prefill is. Measured min free VRAM during a cold 258,331-token prefill: 0.10 GiB/card at 0.95
 # (2.62 free at boot), i.e. that peak is ~2.5 GiB and grows with the longest prompt in the batch.
-# Boots measured here (/tmp/kvboot-g0*.log), all smoke-tested:
-#   GMEM 0.93 -> Available KV 6.12 GiB -> 434,986 tok (1.66x), free 2.98 GiB/card
-#   GMEM 0.95 -> Available KV 6.48 GiB -> 460,912 tok (1.76x), free 2.62 GiB/card
-#   GMEM 0.98 -> Available KV 7.44 GiB -> 529,089 tok (2.02x), free 1.66 GiB/card  <- OOM under load
-#   GMEM 0.99 -> refuses to boot: startup free is only 31.49-31.52 of 31.98 GiB, so util <= 0.9847.
-# +0.01 util = +0.32 GiB = ~22.8k tokens. 8 seqs x 60k ctx = 480k tokens, so 0.93 (435k) holds ~7 agent
-# contexts, not 8 -- if you need all 8, lower per-agent context instead of raising GMEM: 0.98/0.99 leave
-# no room for the prefill peak and take the server down.
+# v0.34 RE-MEASURED (the v0.33 numbers that used to sit here were inflated by the old KV
+# accounting, which under-counted bytes/token ~1.5x and over-allocated; see notebook page
+# kv-capacity-v620-gfx1030). Per-token KV is really ~27.2 KB (12 full-attn layers x 2 KV heads
+# x 256 x 2 x fp16, + QSA state), so "Available KV" buys ~39k tokens per GiB, NOT 60k.
+#   GMEM 0.95  -> available KV 7.19 GiB, 277,070 tok advertised, 4.02 GiB of blocks committed
+#   GMEM 0.984 -> available KV 8.27 GiB (hard ceiling: startup free is 31.41-31.43 of 31.98 GiB)
+# The pool is extensible and the tiering connector absorbs the spill, so util is NOT the
+# capacity lever: at 0.95 four unique 70k contexts (280k tok) and four unique 90k contexts
+# (360k tok) both ran with vllm:num_preemptions_total = 0, and 0.984 measured identically on
+# the 280k cell (TTFT 59.30 vs 59.45 s) plus a clean 120k-token prefill (no OOM -- the old
+# "0.98 OOMs under load" verdict does not reproduce on v0.34). Prefill is the real cost:
+# ~2.5k tok/s means 240k live tokens = ~99 s TTFT, 360k = ~146 s.
+# 8 agents x 30k unique contexts: 0 preemptions, 79.8 ms/step (~49 tok/s/agent steady state).
+# So keep 0.95; raise --kv-offloading-size (host tier) or prefill throughput for more agents.
 # A pinned --kv-cache-memory-bytes is NOT the way to go further: it skips profiling, and the profiled
 # path's gc.collect()+empty_cache() (utils/mem_utils.py) is what reclaims the caching allocator's
 # reserved-but-free blocks -- pinned is how this box previously sat at 266,945 tok (1.02x) with 27.18
