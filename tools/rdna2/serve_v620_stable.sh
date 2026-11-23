@@ -83,7 +83,13 @@ export MODEL=$repo/models/qwen38-flash-next-uncensored-w4a16
 # unchanged (491,640 tok). NOT yet verified distribution-exact on this fork -- the box is
 # bit-nondeterministic, so the check needs tools/rdna/port_v031/topk_kl.py windows|collect|compare.
 # Set SPEC_CONFIG= (empty) to fall back to the launcher's greedy + local-argmax config.
-export SPEC_CONFIG=${SPEC_CONFIG-'{"method":"mtp","num_speculative_tokens":2,"draft_sample_method":"probabilistic"}'}
+# Draft/spec config. Measured 2026-11-18 on this box (4x V620, TP4+EP4, 192-token cells, 2 reps):
+#   MTP2 greedy : code 3.00 tok/step, 21.2 ms/step, 141 tok/s | prose 2.5-2.7, 21.5 ms, 114-128 tok/s
+#   MTP4 greedy : code 4.92 tok/step, 28.2 ms/step, 175 tok/s | prose 3.56, 29-33 ms, 106-121 tok/s
+# MTP4 buys ~+23 % on code and is a wash on prose, at the cost of 21 -> 28 ms per decode step
+# (worse single-stream latency). Revert with:
+#   SPEC_CONFIG='{"method":"mtp","num_speculative_tokens":2,"draft_sample_method":"probabilistic"}'
+export SPEC_CONFIG=${SPEC_CONFIG-'{"method":"mtp","num_speculative_tokens":4}'}
 export PORT=${PORT:-8000}
 # `active` stays canonical so existing clients are unaffected; the qwen* aliases are kept for
 # drop-in compatibility even though they now name a different finetune.
