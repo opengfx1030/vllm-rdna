@@ -112,7 +112,9 @@ args=(
   # ~3.4 GiB slack. Recipe default is 4026531840 (1.02x).
   KV="${KV:-8000000000}"
   # recipe FEATURES + the pre-v0.31 agentic surface (tool choice, reasoning, usage details)
-  FEATURES="expert-parallel prefix-caching mamba-align vision-cap auto-tool reasoning prompt-tokens-details"
+  # mamba-align dropped: v0.34 says --mamba-cache-mode is deprecated and has no effect
+  # (Mamba prefix caching follows --enable-prefix-caching).
+  FEATURES="expert-parallel prefix-caching vision-cap auto-tool reasoning prompt-tokens-details"
   LIMIT_MM_PER_PROMPT='{"image":255,"video":32}'
   MM_PROCESSOR_KWARGS='{"max_pixels":1638400}'
   # EXTRA_ARGS is whitespace-split, so no spaces inside the JSON values.
