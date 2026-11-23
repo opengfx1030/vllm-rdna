@@ -1,0 +1,17 @@
+[Unit]
+Description=Pin V620 power cap and OD clock ceiling (gfx1030, 4x V620)
+Documentation=file:/home/wsantos/work/vllm-rdna/docs/rdna2/tuning.md
+After=systemd-modules-load.service
+ConditionPathExists=/sys/class/drm/card1/device/hwmon
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Idempotent: reads back first and only writes what differs, so a reboot that already
+# inherits the right values is a no-op. Fails the unit (not the boot) on readback drift.
+ExecStart=/usr/bin/bash /home/wsantos/work/vllm-rdna/tools/rdna2/apply_v620_power.sh
+Environment=POWER_W=200
+Environment=SCLK_MHZ=2449
+
+[Install]
+WantedBy=multi-user.target

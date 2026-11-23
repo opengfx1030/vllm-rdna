@@ -1,3 +1,5 @@
+# NOTE: stale template from a different host (/home/george, port 8080, another model).
+# The production unit for THIS box is v620-prod.service; v620-tp4-git.service is not installed.
 [Unit]
 Description=V620 Swift 1.5 AutoRound TP4 with 64 GiB RAM KV offload
 Conflicts=v620-tp4-fast.service v620-tp4-default.service v620-serve-intel.service

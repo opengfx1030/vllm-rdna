@@ -58,6 +58,10 @@ set -euo pipefail
 repo=/home/wsantos/work/vllm-rdna
 
 export MODEL=$repo/models/qwen38-flash-next-uncensored-w4a16
+# Static expert placement, defaulted to the committed copy so a boot never depends on a
+# path outside the repo. Byte-identical to the capture that produced the MTP4 baseline.
+# Set it empty to disable (the EP weight filter then applies the linear placement).
+export VLLM_RDNA_MOE_PLACEMENT=${VLLM_RDNA_MOE_PLACEMENT-$repo/tools/rdna2/placement/placement-coding-humaneval.json}
 # MoE expert token-block: tile8 (BLOCK_SIZE_M=8) for prefill chunks >= 4096 tokens. v0.33 removed
 # VLLM_RDNA_MOE_TILE8_MIN and hardcodes that gate
 # (quantization/compressed_tensors/.../compressed_tensors_moe_wna16_rdna2.py:333-345), so at MAXBAT
@@ -258,15 +262,15 @@ vram_mib() {
     done
     echo "$m"
 }
-if [ "$(vram_mib)" -gt ${GPU_IDLE_MIB:-2048} ]; then
+if [ "$(vram_mib)" -gt "${GPU_IDLE_MIB:-2048}" ]; then
     echo "serve_v620_stable.sh: waiting for the GPUs to go idle ($(vram_mib) MiB still in use)" >&2
     for _ in $(seq 90); do
         sleep 2
-        if [ "$(vram_mib)" -le ${GPU_IDLE_MIB:-2048} ]; then break; fi
+        if [ "$(vram_mib)" -le "${GPU_IDLE_MIB:-2048}" ]; then break; fi
     done
     if [ "$(vram_mib)" -gt 2048 ]; then
         echo "serve_v620_stable.sh: $(vram_mib) MiB still in use -- stop the old server first:" >&2
-        echo "  kill -INT \$(ss -ltnp | sed -n 's/.*:${PORT:-8000} .*pid=\([0-9]*\).*/\1/p')" >&2
+        printf '%s\n' "  kill -INT \$(ss -ltnp | sed -n 's/.*:${PORT:-8000} .*pid=\([0-9]*\).*/\1/p')" >&2
         exit 1
     fi
 fi

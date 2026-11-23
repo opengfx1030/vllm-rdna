@@ -629,3 +629,28 @@ persistent work dir):
 For a new rocBLAS build (or gfx11), make a new profile folder with its own
 `lib_sha256` and run the full census → tune → curate → merge campaign.
 `tunableop/README.md` has the per-profile provenance details.
+
+## Host operating point: power cap and OD clock (4x V620)
+
+Both knobs live in sysfs/`rocm-smi`, **not** in the launcher or any checkpoint, and both
+are volatile: a reboot or a driver reset restores the 160 W shipping cap and the stock
+clock ceiling. `tools/rdna2/apply_v620_power.sh` pins them idempotently (read back, write
+only what differs, verify per card):
+
+```bash
+bash tools/rdna2/apply_v620_power.sh --check          # read-only
+sudo bash tools/rdna2/apply_v620_power.sh             # default 200 W, OD SCLK 2449 MHz
+sudo POWER_W=180 SCLK_MHZ=2400 bash tools/rdna2/apply_v620_power.sh
+```
+
+`sudo systemctl enable --now v620-power-od.service` (unit in `tools/rdna2/systemd/`) runs
+it at every boot. The V620s are drm `card1..card4` — `card0` is an AST VGA device with no
+hwmon, so never index DRM cards as GPU ordinals. `--setpoweroverdrive` caps the whole
+device set at once, so per-card readback is what proves the write.
+
+Why 200 W / 2449 MHz: decode saturates at 200 W (c1 109 tok/s at 200 vs 108.7 at 250) and
+prefill is the only cap-scaling metric (cold 8k: 1724 tok/s at 120 W, 2192 at 160, 2351 at
+200, 2495 at 250 — the first 40 W buy +27 %, each +25 W above 160 only ~+3 %). A higher
+clock ceiling (2475) buys nothing under the same watts: it throttles harder (mean SCLK
+2342 -> 2186-2204 MHz) with identical prefill and step times. Evidence and the full sweep:
+`power-limit-sweep-gfx1030` notebook page, 2026-11-18.

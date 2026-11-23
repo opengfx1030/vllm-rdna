@@ -1,0 +1,28 @@
+[Unit]
+Description=vLLM V620 production server (Qwen3.8-Flash-Next uncensored W4A16, TP4+EP4, MTP4)
+Documentation=file:/home/wsantos/work/vllm-rdna/docs/rdna2/tuning.md
+# The power/OD pinning must be in place before the engine sizes its cudagraphs and
+# profiles memory, or a reboot silently serves the 160 W operating point.
+Requires=v620-power-od.service
+After=v620-power-od.service network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=wsantos
+Group=wsantos
+WorkingDirectory=/home/wsantos/work/vllm-rdna
+Environment=HOME=/home/wsantos
+Environment=VLLM_RDNA_MOE_PLACEMENT=/home/wsantos/work/vllm-rdna/tools/rdna2/placement/placement-coding-humaneval.json
+ExecStart=/usr/bin/bash /home/wsantos/work/vllm-rdna/tools/rdna2/serve_v620_stable.sh
+Restart=always
+RestartSec=30s
+# SIGINT lets the launcher drain the api_server gracefully; a SIGKILL here orphans the
+# VLLM::Worker_TP* ranks holding ~23 GiB per card, which then blocks the next boot.
+KillSignal=SIGINT
+KillMode=mixed
+TimeoutStopSec=180s
+MemorySwapMax=0
+
+[Install]
+WantedBy=multi-user.target
