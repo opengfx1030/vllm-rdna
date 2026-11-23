@@ -35,17 +35,22 @@
 # complete launch 4485 within 600 s"). The KV pool was NOT the problem -- the transient peak during a
 # long prefill is. Measured min free VRAM during a cold 258,331-token prefill: 0.10 GiB/card at 0.95
 # (2.62 free at boot), i.e. that peak is ~2.5 GiB and grows with the longest prompt in the batch.
-# v0.34 RE-MEASURED (the v0.33 numbers that used to sit here were inflated by the old KV
-# accounting, which under-counted bytes/token ~1.5x and over-allocated; see notebook page
-# kv-capacity-v620-gfx1030). Per-token KV is really ~27.2 KB (12 full-attn layers x 2 KV heads
-# x 256 x 2 x fp16, + QSA state), so "Available KV" buys ~39k tokens per GiB, NOT 60k.
-#   GMEM 0.95  -> available KV 7.19 GiB, 277,070 tok advertised, 4.02 GiB of blocks committed
-#   GMEM 0.984 -> available KV 8.27 GiB (hard ceiling: startup free is 31.41-31.43 of 31.98 GiB)
+# v0.34 RE-MEASURED (the GMEM sweep that used to sit here was v0.33-era). The KV pool costs
+# ~15.5 KB/token in BOTH trees (298 blocks x 1024 = 305k slots, 277,070 usable). What changed
+# is the reserve: v0.34 commits 4.02 GiB of blocks and holds 1.34 GiB back for transient
+# activations (torch may reserve 25.28 GiB), so it no longer OOMs on a long prefill; v0.33
+# committed 6.28 GiB of blocks with no transient reserve, which is why the old box showed
+# 31.4 GiB/card and "0.98 OOMs under load". Net effect: fewer KV tokens (433k -> 277k) in
+# exchange for a prefill-safe budget. "Available KV cache memory" is the budget/pool ceiling,
+# not the committed blocks -- read the "N KV cache blocks (X GiB)" line for the real pool.
+#   GMEM 0.95  -> budget 7.19 GiB, 277,070 tok, 4.02 GiB committed
+#   GMEM 0.984 -> budget 8.27 GiB, ~4.05 GiB committed (hard ceiling: startup free 31.41/31.98)
 # The pool is extensible and the tiering connector absorbs the spill, so util is NOT the
 # capacity lever: at 0.95 four unique 70k contexts (280k tok) and four unique 90k contexts
-# (360k tok) both ran with vllm:num_preemptions_total = 0, and 0.984 measured identically on
-# the 280k cell (TTFT 59.30 vs 59.45 s) plus a clean 120k-token prefill (no OOM -- the old
-# "0.98 OOMs under load" verdict does not reproduce on v0.34). Prefill is the real cost:
+# (360k tok) both ran with vllm:num_preemptions_total = 0 (the tiering connector spills the
+# overflow to the fs tier), 0.984 measured identically on the 280k cell (TTFT 59.30 vs
+# 59.45 s), and VRAM stayed flat at 27.7 GiB/card through the 360k-token run -- the ~3.7 GiB
+# headroom is the transient reserve, not capacity the engine will spend on KV. Prefill is the real cost:
 # ~2.5k tok/s means 240k live tokens = ~99 s TTFT, 360k = ~146 s.
 # 8 agents x 30k unique contexts: 0 preemptions, 79.8 ms/step (~49 tok/s/agent steady state).
 # So keep 0.95; raise --kv-offloading-size (host tier) or prefill throughput for more agents.
