@@ -54,10 +54,17 @@
 # ~2.5k tok/s means 240k live tokens = ~99 s TTFT, 360k = ~146 s.
 # 8 agents x 30k unique contexts: 0 preemptions, 79.8 ms/step (~49 tok/s/agent steady state).
 # So keep 0.95; raise --kv-offloading-size (host tier) or prefill throughput for more agents.
-# A pinned --kv-cache-memory-bytes is NOT the way to go further: it skips profiling, and the profiled
-# path's gc.collect()+empty_cache() (utils/mem_utils.py) is what reclaims the caching allocator's
-# reserved-but-free blocks -- pinned is how this box previously sat at 266,945 tok (1.02x) with 27.18
-# GiB/rank counted as non-KV versus 22.88 live. Never size KV from sysfs mem_info_vram_used either.
+# KV SIZE: pinned to the pre-v0.34 capacity on purpose (KV=6743000000 -> 433,797 tok, measured
+# 2026-11-23). v0.34's profiled path reserves 1.34 GiB for transients and commits only 4.02 GiB of
+# blocks (277,070 tok), which is a real capacity regression for multi-agent work; pinning takes it
+# back. Costs: profiling is skipped, so nothing validates the reserve at boot -- the margin is the
+# ~2.7 GiB left between the 29.3 GiB/card this uses and the 31.98 GiB card. Validated here: a
+# 120k-token prefill (2280 tok/s), 4 unique 90k contexts (360k live tokens, 0 preemptions, 56 ms
+# step), decode 27.57/27.46 ms and 8k prefill 2434 tok/s -- i.e. parity with the profiled arm while
+# holding 157k more tokens. Untested: concurrent long prefills (2 x 120k) at this pin.
+# Alternatives measured and rejected: --kv-cache-dtype fp8 doubles capacity (498,587 tok) but costs
+# 40% of prefill (1527 vs ~2500 tok/s), which is the wrong trade when TTFT is the multi-agent cost.
+# A larger pinned value is untested; never size KV from sysfs mem_info_vram_used either.
 # The remaining gap to the old 2.26-2.31x is the checkpoint: uncensored-w4a16 loads 20.66 GiB/rank vs
 # 18.8 for qwen38-flash-next. This recipe also restored --enable-ep-weight-filter (verified live:
 # "EP weight filter: ep_size=4, ep_rank=0, loading 128/512 experts"), which the pinned-KV version
@@ -124,7 +131,8 @@ export VLLM_RDNA_MOE_RESIDENT_SKINNY=0
 # (tunableop_rows_pipeline.sh -> curate_tunableop_rows.py -> verify_lookup_hit.sh).
 # To fall back to auto-selection by library sha: TUNABLEOP_PROFILE= bash ...
 export TUNABLEOP_PROFILE=${TUNABLEOP_PROFILE-rocm10-rocblas5.6}
-export KV=${KV:-auto}
+# 6.743e9 B = the old tree's 6.28 GiB pool = 433,797 tok at ~15.55 KB/token.
+export KV=${KV:-6743000000}
 # MAX KV POOL with the ORIGINAL MAXBAT=2048 (2026-10-18, user request). Measured matrix on this
 # checkpoint (KV = util*31.98 - non_kv; +0.01 util = +0.32 GiB = ~22.8k tokens; "min free" = lowest
 # per-card free VRAM seen during one cold prefill of that length):
