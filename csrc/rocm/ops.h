@@ -40,6 +40,9 @@ void moe_resident_int4_decode(const at::Tensor& input, const at::Tensor& w13,
 
 at::Tensor gemv_f16_rdna2(const at::Tensor& x, const at::Tensor& w,
                           const std::optional<at::Tensor>& bias);
+at::Tensor gemv_f32acc_rdna2(const at::Tensor& x, const at::Tensor& w,
+                             const std::optional<at::Tensor>& bias,
+                             bool out_fp32);
 at::Tensor gemv_i8_rdna2(const at::Tensor& x, const at::Tensor& w,
                          const at::Tensor& scale,
                          const std::optional<at::Tensor>& bias);

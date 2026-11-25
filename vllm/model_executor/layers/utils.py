@@ -502,6 +502,26 @@ def rocm_unquantized_gemm_impl(
         out = ops.gemv_f16_rdna2(x_view, weight, bias)
         return out.reshape(*x.shape[:-1], m)
 
+    # gfx10x bf16 decode path (opt-in): rocBLAS runs bf16 at M<=8 as Tensile
+    # tiles at ~20% of bandwidth (no bf16 dot on gfx1030). gemv_f32acc_rdna2
+    # accumulates in fp32 in a fixed order: deterministic and batch invariant,
+    # not bit-equal to rocBLAS (docs/rdna2/gemv-f32acc-bf16-router.md).
+    if (
+        envs.VLLM_RDNA2_GEMV_BF16
+        and on_gfx10x()
+        and x.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and 0 < n <= min(max_gemv_rows, 8)
+        and k % 8 == 0
+        and weight.is_contiguous()
+        and weight.data_ptr() % 16 == 0
+        and (bias is None or (bias.dtype == x.dtype and bias.is_contiguous()))
+    ):
+        x_view = x.reshape(-1, k).contiguous()
+        if x_view.data_ptr() % 16 == 0:
+            out = ops.gemv_f32acc_rdna2(x_view, weight, bias, False)
+            return out.reshape(*x.shape[:-1], m)
+
     # Small-weight decode GEMMs above the gemv range (MoE router, GDN
     # in_proj_ba, QSA projections: <= 4 MiB of weight, 9-32 rows) are latency
     # bound; rocBLAS runs them as a GSU kernel plus a reduction kernel, the

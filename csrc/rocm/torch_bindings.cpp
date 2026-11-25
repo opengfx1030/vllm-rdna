@@ -84,6 +84,12 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
   // gfx1030 fp16/int8 skinny GEMM for decode-sized M (T43/T45).
   rocm_ops.def("gemv_f16_rdna2(Tensor x, Tensor w, Tensor? bias) -> Tensor");
   rocm_ops.impl("gemv_f16_rdna2", torch::kCUDA, &gemv_f16_rdna2);
+  // gfx10x bf16/fp16 skinny GEMM, fp32 FMA in a fixed order (deterministic,
+  // M-invariant), output in the input dtype or fp32 (MoE router logits).
+  rocm_ops.def(
+      "gemv_f32acc_rdna2(Tensor x, Tensor w, Tensor? bias, bool out_fp32) -> "
+      "Tensor");
+  rocm_ops.impl("gemv_f32acc_rdna2", torch::kCUDA, &gemv_f32acc_rdna2);
   rocm_ops.def(
       "gemv_i8_rdna2(Tensor x, Tensor w, Tensor scale, Tensor? bias) -> "
       "Tensor");

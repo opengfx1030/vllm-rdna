@@ -419,3 +419,73 @@ def test_rocm_unquantized_gemm_gfx10x_lm_head_gemv_real_kernel(rows):
     torch.testing.assert_close(
         out, torch.nn.functional.linear(x, weight), atol=2e-2, rtol=2e-2
     )
+
+
+# gfx10x bf16 GEMV (VLLM_RDNA2_GEMV_BF16).
+
+
+@pytest.mark.parametrize("flag", [False, True])
+@pytest.mark.parametrize("rows", [1, 8, 9])
+@pytest.mark.parametrize("cap", [8, 32])
+def test_rocm_unquantized_gemm_gfx10x_bf16_gemv(monkeypatch, flag, rows, cap):
+    """bf16 takes gemv_f32acc_rdna2 only with the flag, and at most 8 rows."""
+    _patch_gfx10x_dispatch(monkeypatch)
+    monkeypatch.setattr(utils.envs, "VLLM_RDNA2_GEMV_BF16", flag)
+    gemv = MagicMock(side_effect=lambda x, w, b, f32: x @ w.t())
+    monkeypatch.setattr(utils.ops, "gemv_f32acc_rdna2", gemv, raising=False)
+    f16 = MagicMock(side_effect=lambda x, w, b: x @ w.t())
+    monkeypatch.setattr(utils.ops, "gemv_f16_rdna2", f16, raising=False)
+    x = torch.randn(rows, 64, dtype=torch.bfloat16)
+    weight = torch.randn(96, 64, dtype=torch.bfloat16)
+
+    out = utils.rocm_unquantized_gemm_impl(x, weight, None, cap)
+
+    assert gemv.call_count == (1 if flag and rows <= 8 else 0)
+    if gemv.call_count:
+        assert gemv.call_args.args[3] is False
+    assert f16.call_count == 0
+    torch.testing.assert_close(
+        out, torch.nn.functional.linear(x, weight), atol=5e-2, rtol=5e-2
+    )
+
+
+def test_rocm_unquantized_gemm_gfx10x_bf16_flag_leaves_fp16(monkeypatch):
+    """The bf16 flag does not touch the fp16 path (gemv_f16_rdna2)."""
+    _patch_gfx10x_dispatch(monkeypatch)
+    monkeypatch.setattr(utils.envs, "VLLM_RDNA2_GEMV_BF16", True)
+    gemv = MagicMock(side_effect=lambda x, w, b, f32: x @ w.t())
+    monkeypatch.setattr(utils.ops, "gemv_f32acc_rdna2", gemv, raising=False)
+    f16 = MagicMock(side_effect=lambda x, w, b: x @ w.t())
+    monkeypatch.setattr(utils.ops, "gemv_f16_rdna2", f16, raising=False)
+    weight = torch.randn(96, 64, dtype=torch.float16)
+    utils.rocm_unquantized_gemm_impl(torch.randn(4, 64, dtype=torch.float16), weight)
+    assert f16.call_count == 1 and gemv.call_count == 0
+
+
+def test_rocm_unquantized_gemm_gfx10x_bf16_bias_dtype(monkeypatch):
+    """A bias in another dtype falls back instead of reaching the kernel."""
+    _patch_gfx10x_dispatch(monkeypatch)
+    monkeypatch.setattr(utils.envs, "VLLM_RDNA2_GEMV_BF16", True)
+    gemv = MagicMock(side_effect=lambda x, w, b, f32: x @ w.t() + b)
+    monkeypatch.setattr(utils.ops, "gemv_f32acc_rdna2", gemv, raising=False)
+    weight = torch.randn(96, 64, dtype=torch.bfloat16)
+    x = torch.randn(2, 64, dtype=torch.bfloat16)
+    fallback = MagicMock(side_effect=lambda x, w, b: x @ w.t())
+    monkeypatch.setattr(torch.nn.functional, "linear", fallback)
+    utils.rocm_unquantized_gemm_impl(x, weight, torch.randn(96, dtype=torch.float32))
+    assert gemv.call_count == 0 and fallback.call_count == 1
+    utils.rocm_unquantized_gemm_impl(x, weight, torch.randn(96, dtype=torch.bfloat16))
+    assert gemv.call_count == 1
+
+
+@pytest.mark.skipif(not _on_gfx10x(), reason="gfx10x-only kernel test")
+@pytest.mark.parametrize("rows", [1, 4, 8])
+def test_rocm_unquantized_gemm_gfx10x_bf16_gemv_real_kernel(monkeypatch, rows):
+    monkeypatch.setattr(utils.envs, "VLLM_RDNA2_GEMV_BF16", True)
+    torch.manual_seed(0)
+    x = torch.randn(rows, 4096, dtype=torch.bfloat16, device="cuda")
+    weight = torch.randn(4096, 4096, dtype=torch.bfloat16, device="cuda") * 0.05
+    out = utils.rocm_unquantized_gemm_impl(x, weight, None)
+    torch.testing.assert_close(
+        out, torch.nn.functional.linear(x, weight), atol=5e-2, rtol=2e-2
+    )

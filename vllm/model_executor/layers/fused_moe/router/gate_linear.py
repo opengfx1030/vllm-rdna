@@ -37,6 +37,8 @@ class GateLinear(ReplicatedLinear):
        M>=2048)
     6. cuBLAS bf16×bf16→fp32 (SM90+ + bf16 weight + fp32 out_dtype); gfx950
        routes low M through the tier 2 kernel
+    6a. gfx10x fixed-order fp32-accumulate GEMV (opt-in
+       VLLM_RDNA2_ROUTER_GEMV, fp16/bf16 in, fp32 out, M<=8)
     7. F.linear via ReplicatedLinear (ultimate fallback)
 
     The ``out_dtype`` attribute is mutable and can be set after init
@@ -161,6 +163,18 @@ class GateLinear(ReplicatedLinear):
             and self.out_dtype == torch.float32
         )
 
+        # gfx10x router GEMV eligibility (tier 6a). out_dtype may still be None
+        # here and is folded in by set_out_dtype.
+        self._rdna2_router_gemv_capable = (
+            self._router_gemm_no_bias
+            and not batch_invariant
+            and self.weight.dtype in (torch.float16, torch.bfloat16)
+            and _rdna2_router_gemv_platform_supported()
+        )
+        self.allow_rdna2_router_gemv = (
+            self._rdna2_router_gemv_capable and self.out_dtype == torch.float32
+        )
+
         # ROCm bf16x3 router GEMM eligibility. out_dtype may still be None here
         # and is folded in by set_out_dtype; the split itself is only built
         # once the tier is known to be on (see _GateLinearMethod).
@@ -269,6 +283,9 @@ class GateLinear(ReplicatedLinear):
             self.allow_cublas_router_gemm = self.weight.dtype == torch.bfloat16
 
         # out_dtype may start as None -> recompute eligibility here
+        self.allow_rdna2_router_gemv = (
+            self._rdna2_router_gemv_capable and out_dtype == torch.float32
+        )
         self.allow_rocm_bf16x3_router_gemm = (
             self._rocm_bf16x3_weight_eligible and out_dtype == torch.float32
         )
@@ -372,6 +389,16 @@ class GateLinear(ReplicatedLinear):
                 )
 
                 output = bf16x3_router_gemm(x, self.weight)
+            return self._return(output)
+
+        # Tier 6a: gfx10x fixed-order GEMV, fp32 logits. The custom op picks
+        # the GEMV or the tier 6/7 fallback on the runtime num_tokens.
+        if (
+            self.allow_rdna2_router_gemv
+            and x.dim() == 2
+            and x.dtype == self.weight.dtype
+        ):
+            output = torch.ops.vllm.rdna2_router_gemv_dispatch(x, self.weight)
             return self._return(output)
 
         # Tier 6: cuBLAS bf16→fp32
@@ -514,6 +541,61 @@ direct_register_custom_op(
     op_name="rocm_bf16x3_router_gemm_dispatch",
     op_func=rocm_bf16x3_router_gemm_dispatch_impl,
     fake_impl=rocm_bf16x3_router_gemm_dispatch_fake,
+)
+
+
+@cache
+def _rdna2_router_gemv_platform_supported() -> bool:
+    if not (current_platform.is_rocm() and envs.VLLM_RDNA2_ROUTER_GEMV):
+        return False
+    from vllm.platforms.rocm import on_gfx10x
+
+    return on_gfx10x() and hasattr(torch.ops._rocm_C, "gemv_f32acc_rdna2")
+
+
+_RDNA2_ROUTER_GEMV_MAX_TOKENS = 8
+
+
+def rdna2_router_gemv_dispatch_impl(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+) -> torch.Tensor:
+    """gfx10x router GEMM with fp32 logits (tier 6a).
+
+    Up to 8 tokens: gemv_f32acc_rdna2, fixed-order fp32 accumulation, so the
+    logits are bit-identical run to run and do not depend on the batch size.
+    Above that, the path the layer takes without the flag: torch.mm with an
+    fp32 epilogue for bf16 (tier 6), the dense GEMM plus a cast for fp16
+    (tier 7). A custom op, so torch.compile does not freeze the branch.
+    """
+    n = x.shape[0]
+    if (
+        0 < n <= _RDNA2_ROUTER_GEMV_MAX_TOKENS
+        and x.shape[1] % 8 == 0
+        and weight.is_contiguous()
+        and weight.data_ptr() % 16 == 0
+    ):
+        xc = x.contiguous()
+        if xc.data_ptr() % 16 == 0:
+            return ops.gemv_f32acc_rdna2(xc, weight, None, True)
+    if weight.dtype == torch.bfloat16:
+        return torch.mm(x, weight.T, out_dtype=torch.float32)
+    from vllm.model_executor.layers.utils import rocm_unquantized_gemm_impl
+
+    return rocm_unquantized_gemm_impl(x, weight, None).to(torch.float32)
+
+
+def rdna2_router_gemv_dispatch_fake(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+) -> torch.Tensor:
+    return x.new_empty((x.shape[0], weight.shape[0]), dtype=torch.float32)
+
+
+direct_register_custom_op(
+    op_name="rdna2_router_gemv_dispatch",
+    op_func=rdna2_router_gemv_dispatch_impl,
+    fake_impl=rdna2_router_gemv_dispatch_fake,
 )
 
 

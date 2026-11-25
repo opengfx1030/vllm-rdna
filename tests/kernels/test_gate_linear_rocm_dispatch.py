@@ -267,3 +267,88 @@ def test_rocm_bf16x3_is_reachable_for_low_m_shapes(monkeypatch):
     assert source.index("allow_rocm_bf16x3_router_gemm") < source.index(
         "allow_fp32_router_gemm"
     )
+
+
+# gfx10x router GEMV (tier 6a, VLLM_RDNA2_ROUTER_GEMV).
+
+
+@pytest.mark.parametrize("params_dtype", [torch.float16, torch.bfloat16])
+def test_rdna2_router_gemv_eligible_with_fp32_logits(monkeypatch, params_dtype):
+    monkeypatch.setattr(
+        gate_linear_mod, "_rdna2_router_gemv_platform_supported", lambda: True
+    )
+    gate = _make_gate(monkeypatch, is_rocm=True, params_dtype=params_dtype)
+    assert gate.allow_rdna2_router_gemv
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"bias": True},
+        {"out_dtype": torch.bfloat16},
+        {"params_dtype": torch.float32},
+    ],
+)
+def test_rdna2_router_gemv_ineligible(monkeypatch, kwargs):
+    monkeypatch.setattr(
+        gate_linear_mod, "_rdna2_router_gemv_platform_supported", lambda: True
+    )
+    gate = _make_gate(monkeypatch, is_rocm=True, **kwargs)
+    assert not gate.allow_rdna2_router_gemv
+
+
+def test_rdna2_router_gemv_off_without_platform(monkeypatch):
+    monkeypatch.setattr(
+        gate_linear_mod, "_rdna2_router_gemv_platform_supported", lambda: False
+    )
+    gate = _make_gate(monkeypatch, is_rocm=True)
+    assert not gate.allow_rdna2_router_gemv
+
+
+def test_rdna2_router_gemv_set_out_dtype_enables(monkeypatch):
+    monkeypatch.setattr(
+        gate_linear_mod, "_rdna2_router_gemv_platform_supported", lambda: True
+    )
+    gate = _make_gate(monkeypatch, is_rocm=True, out_dtype=None)
+    assert not gate.allow_rdna2_router_gemv
+    gate.set_out_dtype(torch.float32)
+    assert gate.allow_rdna2_router_gemv
+
+
+def test_rdna2_router_gemv_platform_needs_flag(monkeypatch):
+    gate_linear_mod._rdna2_router_gemv_platform_supported.cache_clear()
+    monkeypatch.setattr(gate_linear_mod.current_platform, "is_rocm", lambda: True)
+    monkeypatch.setattr(gate_linear_mod.envs, "VLLM_RDNA2_ROUTER_GEMV", False)
+    try:
+        assert not gate_linear_mod._rdna2_router_gemv_platform_supported()
+    finally:
+        gate_linear_mod._rdna2_router_gemv_platform_supported.cache_clear()
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("rows", [1, 8, 9, 32])
+def test_rdna2_router_gemv_dispatch_routes_on_rows(monkeypatch, dtype, rows):
+    """<= 8 rows: the GEMV with fp32 output. Above: the flag-off path."""
+    from unittest.mock import MagicMock
+
+    import vllm.model_executor.layers.utils as layer_utils
+
+    gemv = MagicMock(side_effect=lambda x, w, b, f32: x.float() @ w.float().t())
+    monkeypatch.setattr(gate_linear_mod.ops, "gemv_f32acc_rdna2", gemv, raising=False)
+    dense = MagicMock(side_effect=lambda x, w, b: x @ w.t())
+    monkeypatch.setattr(layer_utils, "rocm_unquantized_gemm_impl", dense)
+    # torch.mm(out_dtype=) has no CPU kernel for bf16; stand in for tier 6.
+    mm = MagicMock(side_effect=lambda a, b, out_dtype: a.float() @ b.float())
+    monkeypatch.setattr(gate_linear_mod.torch, "mm", mm)
+    x = torch.randn(rows, 64, dtype=dtype)
+    w = torch.randn(32, 64, dtype=dtype)
+
+    out = gate_linear_mod.rdna2_router_gemv_dispatch_impl(x, w)
+
+    assert out.dtype == torch.float32 and out.shape == (rows, 32)
+    assert gemv.call_count == (1 if rows <= 8 else 0)
+    if rows <= 8:
+        assert gemv.call_args.args[3] is True
+    # Above 8 rows fp16 keeps the dense GEMM + cast (tier 7), bf16 torch.mm.
+    assert dense.call_count == (1 if rows > 8 and dtype == torch.float16 else 0)
+    assert mm.call_count == (1 if rows > 8 and dtype == torch.bfloat16 else 0)

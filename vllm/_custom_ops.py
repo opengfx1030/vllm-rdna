@@ -5256,6 +5256,17 @@ def gemv_f16_rdna2(
     return torch.ops._rocm_C.gemv_f16_rdna2(x, w, bias)
 
 
+def gemv_f32acc_rdna2(
+    x: torch.Tensor, w: torch.Tensor, bias: torch.Tensor | None, out_fp32: bool
+) -> torch.Tensor:
+    """gfx10x bf16/fp16 skinny GEMM, M <= 8: x[M,K] . w[N,K]^T (+bias).
+
+    fp32 FMA in a fixed order: bit-identical run to run and independent of M.
+    Output in x's dtype, or fp32 with ``out_fp32`` (MoE router logits).
+    """
+    return torch.ops._rocm_C.gemv_f32acc_rdna2(x, w, bias, out_fp32)
+
+
 def gemv_i8_rdna2(
     x: torch.Tensor,
     w: torch.Tensor,
