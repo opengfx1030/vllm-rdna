@@ -186,38 +186,63 @@ __global__ void gemm_q4_kernel_rdna2(
     }
     b_ptr += 4 * size_n;
 
-    float grp_c[M_COUNT][4];
+    if constexpr (M_COUNT == 1) {
+      // Avoid allocating grp_c[1][4] when M_COUNT == 1 so occupancy stays at
+      // full 16 waves/SIMD without serializing a 4-accumulator chain across j.
   #pragma unroll
-    for (int m = 0; m < M_COUNT; ++m) {
-  #pragma unroll
-      for (int col = 0; col < 4; ++col) grp_c[m][col] = 0.0f;
-    }
+      for (int j = 0; j < 4; ++j) {
+        const int a_off = (k - offset_k) + 8 * j;
 
-  #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      const int a_off = (k - offset_k) + 8 * j;
+        half2 dq[4][4];
+        dequant_4bit_8_fp16_unscaled((uint32_t)b_w[j].x, dq[0], z1z16_h[0]);
+        dequant_4bit_8_fp16_unscaled((uint32_t)b_w[j].y, dq[1], z1z16_h[1]);
+        dequant_4bit_8_fp16_unscaled((uint32_t)b_w[j].z, dq[2], z1z16_h[2]);
+        dequant_4bit_8_fp16_unscaled((uint32_t)b_w[j].w, dq[3], z1z16_h[3]);
 
-      half2 dq[4][4];
-      dequant_4bit_8_fp16_unscaled((uint32_t)b_w[j].x, dq[0], z1z16_h[0]);
-      dequant_4bit_8_fp16_unscaled((uint32_t)b_w[j].y, dq[1], z1z16_h[1]);
-      dequant_4bit_8_fp16_unscaled((uint32_t)b_w[j].z, dq[2], z1z16_h[2]);
-      dequant_4bit_8_fp16_unscaled((uint32_t)b_w[j].w, dq[3], z1z16_h[3]);
-
+        const half* a_ptr = reinterpret_cast<const half*>(&block_a[0][a_off]);
+        block_c[0][0] =
+            __fmaf_rn(dot22_8_f(dq[0], a_ptr), group_scales[0], block_c[0][0]);
+        block_c[0][1] =
+            __fmaf_rn(dot22_8_f(dq[1], a_ptr), group_scales[1], block_c[0][1]);
+        block_c[0][2] =
+            __fmaf_rn(dot22_8_f(dq[2], a_ptr), group_scales[2], block_c[0][2]);
+        block_c[0][3] =
+            __fmaf_rn(dot22_8_f(dq[3], a_ptr), group_scales[3], block_c[0][3]);
+      }
+    } else {
+      float grp_c[M_COUNT][4];
   #pragma unroll
       for (int m = 0; m < M_COUNT; ++m) {
-        const half* a_ptr = reinterpret_cast<const half*>(&block_a[m][a_off]);
-        grp_c[m][0] = dot22_8_acc(dq[0], a_ptr, grp_c[m][0]);
-        grp_c[m][1] = dot22_8_acc(dq[1], a_ptr, grp_c[m][1]);
-        grp_c[m][2] = dot22_8_acc(dq[2], a_ptr, grp_c[m][2]);
-        grp_c[m][3] = dot22_8_acc(dq[3], a_ptr, grp_c[m][3]);
+  #pragma unroll
+        for (int col = 0; col < 4; ++col) grp_c[m][col] = 0.0f;
       }
-    }
+
   #pragma unroll
-    for (int m = 0; m < M_COUNT; ++m) {
+      for (int j = 0; j < 4; ++j) {
+        const int a_off = (k - offset_k) + 8 * j;
+
+        half2 dq[4][4];
+        dequant_4bit_8_fp16_unscaled((uint32_t)b_w[j].x, dq[0], z1z16_h[0]);
+        dequant_4bit_8_fp16_unscaled((uint32_t)b_w[j].y, dq[1], z1z16_h[1]);
+        dequant_4bit_8_fp16_unscaled((uint32_t)b_w[j].z, dq[2], z1z16_h[2]);
+        dequant_4bit_8_fp16_unscaled((uint32_t)b_w[j].w, dq[3], z1z16_h[3]);
+
   #pragma unroll
-      for (int col = 0; col < 4; ++col) {
-        block_c[m][col] =
-            __fmaf_rn(grp_c[m][col], group_scales[col], block_c[m][col]);
+        for (int m = 0; m < M_COUNT; ++m) {
+          const half* a_ptr = reinterpret_cast<const half*>(&block_a[m][a_off]);
+          grp_c[m][0] = dot22_8_acc(dq[0], a_ptr, grp_c[m][0]);
+          grp_c[m][1] = dot22_8_acc(dq[1], a_ptr, grp_c[m][1]);
+          grp_c[m][2] = dot22_8_acc(dq[2], a_ptr, grp_c[m][2]);
+          grp_c[m][3] = dot22_8_acc(dq[3], a_ptr, grp_c[m][3]);
+        }
+      }
+  #pragma unroll
+      for (int m = 0; m < M_COUNT; ++m) {
+  #pragma unroll
+        for (int col = 0; col < 4; ++col) {
+          block_c[m][col] =
+              __fmaf_rn(grp_c[m][col], group_scales[col], block_c[m][col]);
+        }
       }
     }
     k += 32;  // 4 weight words * 8 nibbles = 32 K elements

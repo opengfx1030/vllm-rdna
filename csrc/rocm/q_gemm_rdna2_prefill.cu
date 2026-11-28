@@ -166,27 +166,14 @@ __global__ __launch_bounds__(Config::THREADS) void gemm_static_kernel(
       }
       b_ptr += (K_STEP / 8) * size_n;
 
-      float grp_c[M_TILE][N_PER_THREAD];
-  #pragma unroll
-      for (int m = 0; m < M_TILE; ++m) {
-  #pragma unroll
-        for (int col = 0; col < N_PER_THREAD; ++col) grp_c[m][col] = 0.0f;
-      }
-
   #pragma unroll
       for (int j = 0; j < K_STEP / 8; ++j) {
+        // Per-8-element group boundary check. The block-level K_STEP may
+        // span multiple quantization groups (e.g. K_STEP=64 with
+        // groupsize=32), so the refresh must fire mid-block, not just at
+        // the block start. k and nextgroup are block-uniform so this
+        // branch is warp-uniform on RDNA2.
         if (k + 8 * j == nextgroup) {
-          if (j > 0) {
-  #pragma unroll
-            for (int m = 0; m < M_TILE; ++m) {
-  #pragma unroll
-              for (int col = 0; col < N_PER_THREAD; ++col) {
-                block_c[m][col] = __fmaf_rn(grp_c[m][col], group_scales[col],
-                                            block_c[m][col]);
-                grp_c[m][col] = 0.0f;
-              }
-            }
-          }
           group++;
           nextgroup += groupsize;
           refresh_group_unscaled<Config::N_PER_THREAD>(
@@ -213,17 +200,9 @@ __global__ __launch_bounds__(Config::THREADS) void gemm_static_kernel(
           const half* a_window = &block_a[m][(k - k_start) + a_off];
   #pragma unroll
           for (int col = 0; col < N_PER_THREAD; ++col) {
-            grp_c[m][col] = dot22_8_acc(dq[col], a_window, grp_c[m][col]);
+            block_c[m][col] = __fmaf_rn(dot22_8_f(dq[col], a_window),
+                                        group_scales[col], block_c[m][col]);
           }
-        }
-      }
-
-  #pragma unroll
-      for (int m = 0; m < M_TILE; ++m) {
-  #pragma unroll
-        for (int col = 0; col < N_PER_THREAD; ++col) {
-          block_c[m][col] =
-              __fmaf_rn(grp_c[m][col], group_scales[col], block_c[m][col]);
         }
       }
 
@@ -339,27 +318,14 @@ __global__ __launch_bounds__(Config::THREADS) void gemm_dynamic_kernel(
       }
       b_ptr += (K_STEP / 8) * size_n;
 
-      float grp_c[M_TILE][N_PER_THREAD];
-  #pragma unroll
-      for (int m = 0; m < M_TILE; ++m) {
-  #pragma unroll
-        for (int col = 0; col < N_PER_THREAD; ++col) grp_c[m][col] = 0.0f;
-      }
-
   #pragma unroll
       for (int j = 0; j < K_STEP / 8; ++j) {
+        // Per-8-element group boundary check. The block-level K_STEP may
+        // span multiple quantization groups (e.g. K_STEP=64 with
+        // groupsize=32), so the refresh must fire mid-block, not just at
+        // the block start. k and nextgroup are block-uniform so this
+        // branch is warp-uniform on RDNA2.
         if (k + 8 * j == nextgroup) {
-          if (j > 0) {
-  #pragma unroll
-            for (int m = 0; m < M_TILE; ++m) {
-  #pragma unroll
-              for (int col = 0; col < N_PER_THREAD; ++col) {
-                block_c[m][col] = __fmaf_rn(grp_c[m][col], group_scales[col],
-                                            block_c[m][col]);
-                grp_c[m][col] = 0.0f;
-              }
-            }
-          }
           group++;
           nextgroup += groupsize;
           refresh_group_unscaled<Config::N_PER_THREAD>(
@@ -390,17 +356,9 @@ __global__ __launch_bounds__(Config::THREADS) void gemm_dynamic_kernel(
           const half* a_ptr = reinterpret_cast<const half*>(&a8);
   #pragma unroll
           for (int col = 0; col < N_PER_THREAD; ++col) {
-            grp_c[m][col] = dot22_8_acc(dq[col], a_ptr, grp_c[m][col]);
+            block_c[m][col] = __fmaf_rn(dot22_8_f(dq[col], a_ptr),
+                                        group_scales[col], block_c[m][col]);
           }
-        }
-      }
-
-  #pragma unroll
-      for (int m = 0; m < M_TILE; ++m) {
-  #pragma unroll
-        for (int col = 0; col < N_PER_THREAD; ++col) {
-          block_c[m][col] =
-              __fmaf_rn(grp_c[m][col], group_scales[col], block_c[m][col]);
         }
       }
 
