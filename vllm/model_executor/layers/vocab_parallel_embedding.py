@@ -93,7 +93,12 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
             from vllm.model_executor.layers import rdna_ops  # noqa: F401
 
             return torch.ops.vllm.rdna_dense_gemm(
-                x, layer.weight, layer.weight_i8, layer.weight_i8_scale, bias
+                x,
+                layer.weight,
+                layer.weight_i8,
+                layer.weight_i8_scale,
+                bias,
+                getattr(layer, "weight_i8_colsum", None),
             )
         return dispatch_unquantized_gemm()(layer, x, layer.weight, bias)
 
