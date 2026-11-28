@@ -102,11 +102,12 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
   // Native W8A8 sdot4 dense prefill GEMM (M >= 64, per-channel int8 weights).
   rocm_ops.def(
       "gemm_w8a8_i8_rdna2(Tensor x, Tensor w_i8, Tensor w_scale, Tensor? bias, "
-      "int design=-1) -> Tensor");
+      "int design=-1, Tensor? w_colsum=None, bool asym=False) -> Tensor");
   rocm_ops.impl("gemm_w8a8_i8_rdna2", torch::kCUDA, &gemm_w8a8_i8_rdna2);
   rocm_ops.def(
       "rdna_hc_up_gate_mix_prefill_i8(Tensor dai, Tensor w_up_i8, "
-      "Tensor w_up_scale, Tensor xn, int lora_rank, int hc_count) -> Tensor");
+      "Tensor w_up_scale, Tensor xn, int lora_rank, int hc_count, "
+      "Tensor? w_colsum=None, bool asym=False) -> Tensor");
   rocm_ops.impl("rdna_hc_up_gate_mix_prefill_i8", torch::kCUDA,
                 &rdna_hc_up_gate_mix_prefill_i8);
   // HC prefill (M > 8): fused silu/up/sigmoid/mix, optional split-K down.

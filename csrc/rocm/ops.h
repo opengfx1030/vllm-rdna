@@ -46,12 +46,13 @@ at::Tensor gemv_i8_rdna2(const at::Tensor& x, const at::Tensor& w,
 at::Tensor gemm_w8a8_i8_rdna2(const at::Tensor& x, const at::Tensor& w_i8,
                               const at::Tensor& w_scale,
                               const std::optional<at::Tensor>& bias,
-                              int64_t design);
-at::Tensor rdna_hc_up_gate_mix_prefill_i8(const at::Tensor& dai,
-                                          const at::Tensor& w_up_i8,
-                                          const at::Tensor& w_up_scale,
-                                          const at::Tensor& xn,
-                                          int64_t lora_rank, int64_t hc_count);
+                              int64_t design,
+                              const std::optional<at::Tensor>& w_colsum,
+                              bool asym);
+at::Tensor rdna_hc_up_gate_mix_prefill_i8(
+    const at::Tensor& dai, const at::Tensor& w_up_i8,
+    const at::Tensor& w_up_scale, const at::Tensor& xn, int64_t lora_rank,
+    int64_t hc_count, const std::optional<at::Tensor>& w_colsum, bool asym);
 std::tuple<at::Tensor, at::Tensor> rdna_gemv_act(
     const at::Tensor& x, const at::Tensor& w,
     const std::optional<at::Tensor>& scale, int64_t act_cols, double act_scale,

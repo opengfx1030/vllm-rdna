@@ -154,6 +154,9 @@ def make_shadow(layer: torch.nn.Module) -> None:
         q[i : i + rows] = torch.round(wi.float() / si[:, None]).clamp_(-127, 127)
     layer.weight_i8 = q
     layer.weight_i8_scale = scale.to(torch.float16).contiguous()
+    # Per-output-column int8 sum, consumed by the asymmetric W8A8 prefill
+    # quantizer to add the activation zero-point term back (int32 [N]).
+    layer.weight_i8_colsum = q.sum(dim=1, dtype=torch.int32)
     if only_mode():
         # Release the fp16 copy: keep the Parameter object (loader attrs, registration)
         # but drop its storage. Every consumer of `weight` on the fp16 path goes through

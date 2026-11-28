@@ -176,6 +176,54 @@ Per `docs/rdna/agent-rules.md` and `docs/rdna2/tuning.md`:
 
 ---
 
+## Phase 3: W8A8 Prefill Quality (2026-11-28)
+
+The opt-in W8A8 prefill is the only lossy part of Phases 1-2. Per-path ablation
+(`topk_kl.py`, 16 x 2048 doc tokens, deterministic MoE, MTP=2, TP4/EP4) against
+an exact arm that differs only in the three W8A8 flags:
+
+| Arm | KL nats/token [95% CI] | top-1 | dNLL |
+| --- | ---: | ---: | ---: |
+| dense only | 0.03187 [0.02761, 0.03593] | 0.8999 | +0.00251 |
+| HC down only | 0.02498 [0.02168, 0.02796] | 0.9172 | +0.00112 |
+| HC down + up | 0.09551 [0.08463, 0.10596] | 0.8370 | -0.00124 |
+| all W8A8 (baseline) | 0.09834 [0.08803, 0.10813] | 0.8308 | -0.00102 |
+
+The HC up path (silu -> int8 -> gate) carries ~0.07 of the 0.098 nats/token. Its
+input is one-sided (`silu(x) in (-0.279, inf)`), so a symmetric absmax scale
+spends half the int8 codes on a range the data never uses.
+
+**Kept: asymmetric per-token scale.** `scale = (max - min) / 255` with a signed
+code offset; the zero point is added back in the epilogue through the int8 weight
+column sum (`sum_k w_i8[n,k]`, int32 `[N]`, built once in `make_shadow`). Same
+`v_dot4` GEMM, same tiles, no decode change: the runtime additions are one `fmin`
+per activation element and one FMA per output element. `VLLM_RDNA_W8A8_ASYM=0`
+restores absmax bit-exactly (verified against the pre-change binary: KL 0.00000,
+100 % identical tokens).
+
+Same 16 windows: **KL 0.09834 -> 0.05686 (-42 %)**, top-1 **0.8308 -> 0.8688**,
+dNLL `+0.00126` (inside its CI), PPL `8.1834 -> 8.2021`.
+
+Speed is unchanged (paired ABBA, same binary, env knob only): cold `c=1` prefill
+4k `3783.8 -> 3788.7` tok/s (**+0.13 %**) and 16k `3749.2 -> 3757.2` (**+0.21 %**),
+16k TTFT `4.370 -> 4.360 s`; `1k->256 c=1` decode `146.96` (absmax, one boot) vs
+`150.29 / 151.55` tok/s (asym, two boots); `4k->256 c=8` agg output
+`107.98` vs `118.41 / 116.56` tok/s, wall `19.0` vs `17.4 / 17.6 s`. The decode
+kernels are not touched at all.
+
+**Rejected: RMS clipping.** `scale = min(absmax, k * RMS) / 127` for k in 2..6
+measured 4x to 40x worse per-GEMM relL2 than absmax on captured real prefill
+inputs: this model's outlier channels carry signal, so clipping them is worse
+than coarsening the bulk.
+
+**Rejected: per-channel SmoothQuant (rescaled weights).** It needs a second int8
+shadow (+~2 GB/rank; the 0.95 GMEM budget has ~0.3 GB free at 106k prefill) or a
+per-channel scale threaded through all four decode GEMV kernels. Per-128-group
+activation scales would cut relL2 a further 2-3x, but they need a per-group int32
+accumulator, which does not fit the `D1_I8` 229-VGPR budget.
+
+---
+
 ## Progress & Results Log
 
 | Date | Item | Prefill 4k / 8k / 16k c=1 cold (tok/s) | Prefill 16k TTFT (s) | Decode ITL p50 c1/c8 (ms) | PPL / Quality | Verdict |
@@ -190,3 +238,4 @@ Per `docs/rdna/agent-rules.md` and `docs/rdna2/tuning.md`:
 | 2026-11-26 | **P1 Full** (`+ VLLM_RDNA_HC_W8A8_UP=1`) | **3,370.4 / 3,370.0 / 3,262.6** | **5.023** (~628 ms / 2048-tok chunk) | **128.5 tok/s** (prose c1) | greedy `391` + `fib(n)` PASS, 2113-tok prose PPL 8.7111 | **KEEP (+22.8–25.7% vs base, +24–42% vs prod)** |
 | 2026-11-26 | **P2.3.0 QSA pipe fix** (`s_off >> 3` for >4.29 GiB KV) | **3,649.1 / 3,679.2 / 3,652.6** | **4.486** (~560 ms / 2048-tok chunk) | **134.6 tok/s** (prose c1) | greedy `391` + `fib(n)` PASS, 2113-tok prose PPL 8.7985 | **KEEP (+37.5% vs base, +39–54% vs prod!)** |
 | 2026-11-26 | **P2.4 Opt** (`single-pass quant` + `D7_I8` + `grouped MTP MoE`) | **3,770.5* / 3,766.2 / 3,773.2** (peak **3,826**) | **4.343** (~543 ms / 2048-tok chunk) | **138.6 tok/s** (prose c1) | greedy `391` + `fib(n)` PASS, 2113-tok prose PPL 8.6515 | **KEEP (+43.9–59.1% vs prod!)** |
+| 2026-11-28 | **P3.1 asymmetric per-token int8 scale** (`VLLM_RDNA_W8A8_ASYM=1`, default) | 4k `3,788.7` / 16k `3,757.2` vs `3,783.8` / `3,749.2` sym (**+0.1–0.2%**) | `4.360` vs `4.370` | `150.3 / 151.6` tok/s c1 vs `147.0` sym | **KL `0.09834 -> 0.05686` (-42%)**, top-1 `0.831 -> 0.869`, dNLL `+0.00126` | **KEEP (quality)** |
