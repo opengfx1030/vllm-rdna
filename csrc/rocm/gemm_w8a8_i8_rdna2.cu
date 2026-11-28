@@ -524,7 +524,7 @@ at::Tensor gemm_w8a8_i8_rdna2(const at::Tensor& x, const at::Tensor& w_i8,
   }
   const int32_t* cs_ptr = nullptr;
   at::Tensor cs_c;
-  if (w_colsum.has_value() && w_colsum->defined()) {
+  if (asym && w_colsum.has_value() && w_colsum->defined()) {
     cs_c = w_colsum->contiguous();
     cs_ptr = cs_c.data_ptr<int32_t>();
   }
@@ -561,24 +561,25 @@ at::Tensor gemm_w8a8_i8_rdna2(const at::Tensor& x, const at::Tensor& w_i8,
   const int8_t* a_ptr = a_i8.data_ptr<int8_t>();
   const int8_t* w_ptr = w_c.data_ptr<int8_t>();
   const _Float16* wsc_ptr = reinterpret_cast<const _Float16*>(s_c.data_ptr());
+  const float* gemm_abase = asym ? abase_ptr : nullptr;
   _Float16* out_ptr = reinterpret_cast<_Float16*>(out.data_ptr());
 
   if (pick == 1) {
     vllm::gemm_w8a8_i8_rdna2::launch_i8<vllm::gemm_w8a8_i8_rdna2::D4_I8>(
-        a_ptr, w_ptr, asc_ptr, abase_ptr, cs_ptr, wsc_ptr, bias_ptr, out_ptr, M,
-        N, K, stream);
+        a_ptr, w_ptr, asc_ptr, gemm_abase, cs_ptr, wsc_ptr, bias_ptr, out_ptr,
+        M, N, K, stream);
   } else if (pick == 2) {
     vllm::gemm_w8a8_i8_rdna2::launch_i8<vllm::gemm_w8a8_i8_rdna2::D6_I8>(
-        a_ptr, w_ptr, asc_ptr, abase_ptr, cs_ptr, wsc_ptr, bias_ptr, out_ptr, M,
-        N, K, stream);
+        a_ptr, w_ptr, asc_ptr, gemm_abase, cs_ptr, wsc_ptr, bias_ptr, out_ptr,
+        M, N, K, stream);
   } else if (pick == 3) {
     vllm::gemm_w8a8_i8_rdna2::launch_i8<vllm::gemm_w8a8_i8_rdna2::D7_I8>(
-        a_ptr, w_ptr, asc_ptr, abase_ptr, cs_ptr, wsc_ptr, bias_ptr, out_ptr, M,
-        N, K, stream);
+        a_ptr, w_ptr, asc_ptr, gemm_abase, cs_ptr, wsc_ptr, bias_ptr, out_ptr,
+        M, N, K, stream);
   } else {
     vllm::gemm_w8a8_i8_rdna2::launch_i8<vllm::gemm_w8a8_i8_rdna2::D1_I8>(
-        a_ptr, w_ptr, asc_ptr, abase_ptr, cs_ptr, wsc_ptr, bias_ptr, out_ptr, M,
-        N, K, stream);
+        a_ptr, w_ptr, asc_ptr, gemm_abase, cs_ptr, wsc_ptr, bias_ptr, out_ptr,
+        M, N, K, stream);
   }
   return out;
 }
@@ -944,7 +945,7 @@ at::Tensor rdna_hc_up_gate_mix_prefill_i8(
 
   const int32_t* cs_ptr = nullptr;
   at::Tensor cs_c;
-  if (w_colsum.has_value() && w_colsum->defined()) {
+  if (asym && w_colsum.has_value() && w_colsum->defined()) {
     cs_c = w_colsum->contiguous();
     cs_ptr = cs_c.data_ptr<int32_t>();
   }
@@ -960,10 +961,11 @@ at::Tensor rdna_hc_up_gate_mix_prefill_i8(
       static_cast<int>(M), static_cast<int>(R), asym);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 
+  const float* mix_lbase = asym ? lbase_ptr : nullptr;
   const dim3 grid(static_cast<unsigned>(H / 32),
                   static_cast<unsigned>((M + 127) / 128));
   hc_up_mix_prefill_i8_k<<<grid, dim3(256), 0, stream>>>(
-      lora_i8.data_ptr<int8_t>(), lsc_ptr, lbase_ptr,
+      lora_i8.data_ptr<int8_t>(), lsc_ptr, mix_lbase,
       w_up_i8.data_ptr<int8_t>(), cs_ptr,
       reinterpret_cast<const _Float16*>(w_up_scale.data_ptr()),
       reinterpret_cast<const half*>(xn.data_ptr()),

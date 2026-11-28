@@ -311,3 +311,53 @@ def test_rdna2_awq_w8a8_modes_match_reference(mode, M, dist_init, monkeypatch):
     out = kernel.apply_weights(layer, x, bias=None)
     rel_l2 = (out.float() - ref.float()).norm() / ref.float().norm()
     assert rel_l2 < 3e-2, f"mode={mode} M={M} rel_l2={rel_l2:.4f}"
+
+
+@gfx1030_only
+def test_rdna2_awq_w8a8_prefill_asym_improves_onesided(dist_init, monkeypatch):
+    if not (
+        hasattr(torch.ops._rocm_C, "gemm_w8a8_i8_rdna2")
+        and hasattr(torch.ops._rocm_C, "gemv_i8_rdna2")
+    ):
+        pytest.skip("W8A8 ops not built")
+    set_random_seed(456)
+    M, K, N, G = 64, 512, 256, 32
+    groups = K // G
+    x = torch.nn.functional.silu(torch.randn(M, K, device=device) + 2.0).half()
+    q = torch.randint(0, 16, (K, N), device=device, dtype=torch.int32)
+    scales = (
+        0.05 * torch.rand(groups, N, device=device, dtype=torch.float32) + 0.01
+    ).half()
+    zeros = torch.randint(0, 16, (groups, N), device=device, dtype=torch.int32)
+    ref = _reference_awq(x, q, scales, zeros, G)
+
+    def _run_with_asym(asym_env: str) -> float:
+        monkeypatch.setenv("VLLM_RDNA2_AWQ_W8A8", "prefill")
+        monkeypatch.setenv("VLLM_RDNA_W8A8_ASYM", asym_env)
+        layer = _build_layer_awq(q, scales, zeros)
+        config = MPLinearLayerConfig(
+            full_weight_shape=(K, N),
+            partition_weight_shape=(K, N),
+            weight_type=WEIGHT_TYPE,
+            act_type=torch.float16,
+            group_size=G,
+            zero_points=True,
+        )
+        kernel = RDNA2W4A16LinearKernel(
+            config,
+            w_q_param_name="qweight",
+            w_s_param_name="scales",
+            w_zp_param_name="qzeros",
+        )
+        kernel.process_weights_after_loading(layer)
+        out = kernel.apply_weights(layer, x, bias=None)
+        return float((out.float() - ref.float()).norm() / ref.float().norm())
+
+    rel_l2_sym = _run_with_asym("0")
+    rel_l2_asym = _run_with_asym("1")
+    assert rel_l2_sym < 3e-2, f"sym rel_l2={rel_l2_sym:.4f}"
+    assert rel_l2_asym < 3e-2, f"asym rel_l2={rel_l2_asym:.4f}"
+    assert rel_l2_asym < rel_l2_sym, (
+        f"expected asym ({rel_l2_asym:.5f}) < sym ({rel_l2_sym:.5f}) "
+        "on one-sided silu activations"
+    )
