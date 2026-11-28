@@ -50,6 +50,14 @@ TP2_SLOTS = {
     "qkv_proj": (7168, 5120),
     "out_proj": (5120, 3072),
 }
+# Qwen3.8-27B HI2 TP1: full projections on a single gfx1030 card.
+TP1_SLOTS = {
+    "gate_up": (34816, 5120),
+    "down": (5120, 17408),
+    "in_proj_qkvz": (16384, 5120),
+    "qkv_proj": (14336, 5120),
+    "out_proj": (5120, 6144),
+}
 M_LIST = (1, 27, 512, 700, 1023, 1024, 1031, 1500, 2046, 2048)
 NUM_DESIGNS = len(gen.DESIGNS)
 REL_FRO_TOL = 1e-3  # vs fp32 (rocBLAS itself ~2e-4: the fp16 output rounding)
@@ -76,7 +84,7 @@ def parse_table() -> dict[tuple[int, int], dict]:
 
 def test_table_header_is_well_formed():
     slots = parse_table()
-    assert set(slots) == set(TP2_SLOTS.values())
+    assert set(slots) == set(TP2_SLOTS.values()) | set(TP1_SLOTS.values())
     for (n, k), s in slots.items():
         ms = [m for m, _ in s["anchors"]]
         assert ms == sorted(set(ms)) and ms, (n, k)
