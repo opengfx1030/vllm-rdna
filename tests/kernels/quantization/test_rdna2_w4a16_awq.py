@@ -175,16 +175,10 @@ def _fixed_dense_inputs(M, K, N, *, seed=918):
         zeros, WEIGHT_TYPE, packed_dim=1
     ).contiguous()
     empty = torch.empty(0, device=device, dtype=torch.int32)
-    # Match prep_zero_scale_fp16's HALF-rounded baked constants, then its
-    # half FMA. Low/high pairs alternate every two original K elements.
-    scale = scales.repeat_interleave(128, 0).float()
-    low = ((1024 + q.float()) * scale + (-1032 * scale).half().float()).half()
-    high = (
-        (1024 + 16 * q.float()) * (scale / 16).half().float()
-        + (-72 * scale).half().float()
-    ).half()
-    low_pair = (torch.arange(K, device=device) % 4 < 2).view(-1, 1)
-    weight = torch.where(low_pair, low, high)
+    # Kernels hoist group scale into a single fp32 FMA per 32-K step after
+    # exact integer-difference dequant, matching fp32 reference without the
+    # old (-1032 * scale).half() cancellation noise.
+    weight = (q.float() - 8.0) * scales.repeat_interleave(128, 0).float()
     return x, packed, packed_zeros, scales, empty, weight
 
 
@@ -271,3 +265,49 @@ def test_deterministic_decode_rejects_group_boundary_inside_k_step():
             True,
             True,
         )
+
+
+@gfx1030_only
+@pytest.mark.parametrize("mode", ["1", "prefill"])
+@pytest.mark.parametrize("M", [1, 12, 64])
+def test_rdna2_awq_w8a8_modes_match_reference(mode, M, dist_init, monkeypatch):
+    if not (
+        hasattr(torch.ops._rocm_C, "gemm_w8a8_i8_rdna2")
+        and hasattr(torch.ops._rocm_C, "gemv_i8_rdna2")
+    ):
+        pytest.skip("W8A8 ops not built")
+    set_random_seed(123)
+    K, N, G = 512, 256, 32
+    groups = K // G
+    x = (0.25 * torch.randn(M, K, device=device, dtype=torch.float32)).half()
+    q = torch.randint(0, 16, (K, N), device=device, dtype=torch.int32)
+    scales = (
+        0.05 * torch.rand(groups, N, device=device, dtype=torch.float32) + 0.01
+    ).half()
+    zeros = torch.randint(0, 16, (groups, N), device=device, dtype=torch.int32)
+    ref = _reference_awq(x, q, scales, zeros, G)
+
+    monkeypatch.setenv("VLLM_RDNA2_AWQ_W8A8", mode)
+    layer = _build_layer_awq(q, scales, zeros)
+    config = MPLinearLayerConfig(
+        full_weight_shape=(K, N),
+        partition_weight_shape=(K, N),
+        weight_type=WEIGHT_TYPE,
+        act_type=torch.float16,
+        group_size=G,
+        zero_points=True,
+    )
+    kernel = RDNA2W4A16LinearKernel(
+        config,
+        w_q_param_name="qweight",
+        w_s_param_name="scales",
+        w_zp_param_name="qzeros",
+    )
+    kernel.process_weights_after_loading(layer)
+    if mode == "1":
+        assert layer.qweight.numel() == 0
+    else:
+        assert layer.qweight.numel() > 0
+    out = kernel.apply_weights(layer, x, bias=None)
+    rel_l2 = (out.float() - ref.float()).norm() / ref.float().norm()
+    assert rel_l2 < 3e-2, f"mode={mode} M={M} rel_l2={rel_l2:.4f}"

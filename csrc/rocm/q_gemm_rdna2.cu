@@ -146,12 +146,13 @@ __global__ void gemm_q4_kernel_rdna2(
   int qk = offset_k / 8;
   const uint32_t* b_ptr = b_q_weight + qk * size_n + n;
 
-  // Per-column dequant constants. We hold one set of (z, y) pairs per column.
-  // fp16 uses the exllama (z1z16, y1y16) double-pair to enable the upper-
-  // nibble-*16 trick.
-  half2 z1z16_h[4][2], y1y16_h[4][2];
-  refresh_group<4>(group, n, b_qzeros, b_scales, size_n, zero_offset, z1z16_h,
-                   y1y16_h);
+  // Per-column dequant constants: unscaled zero offsets in fp16 and hoisted
+  // group scale in fp32 (drops y1y16_h[4][2] and hoists 64 v_pk_mul_f16 +
+  // 16 v_add_f32 per group into 4 v_fma_f32 per 32-element k-step).
+  half2 z1z16_h[4][2];
+  float group_scales[4];
+  refresh_group_unscaled<4>(group, n, b_qzeros, b_scales, size_n, zero_offset,
+                            z1z16_h, group_scales);
 
   float block_c[M_COUNT][4];
   #pragma unroll
@@ -162,23 +163,17 @@ __global__ void gemm_q4_kernel_rdna2(
 
   // Note on group-transition granularity: we check `k == nextgroup` at the
   // start of each outer iteration (which advances K by 32). This is correct
-  // when group_size >= 32 OR group_size divides 32 evenly (groupsize is one
-  // of {1,2,4,8,16,32,64,128,...}). For group_size in {16, 8, 4, ...} the
-  // inner loop would cross a group boundary between j-iterations; we require
-  // group_size >= 32 here, mirroring exllama's assumption.
+  // when group_size >= 32 and group_size % 32 == 0.
   //
   // Software pipelining: we issue all 4 vectorized weight loads up front
-  // before any dequant/FMA depends on them. This gives the AMDGPU backend
-  // freedom to schedule the global_loads early and overlap their latency
-  // with dequant + v_pk_fma_f16 of earlier iterations. Cost: 4×int4 = 16
-  // VGPRs in flight per thread, plenty of headroom on RDNA2.
+  // before any dequant/FMA depends on them.
   int k = offset_k;
   while (k < end_k) {
     if (k == nextgroup) {
       group++;
       nextgroup += groupsize;
-      refresh_group<4>(group, n, b_qzeros, b_scales, size_n, zero_offset,
-                       z1z16_h, y1y16_h);
+      refresh_group_unscaled<4>(group, n, b_qzeros, b_scales, size_n,
+                                zero_offset, z1z16_h, group_scales);
     }
 
     // Prefetch all four j-iterations' weight words. The compiler emits 4
@@ -191,23 +186,63 @@ __global__ void gemm_q4_kernel_rdna2(
     }
     b_ptr += 4 * size_n;
 
+    if constexpr (M_COUNT == 1) {
+      // Avoid allocating grp_c[1][4] when M_COUNT == 1 so occupancy stays at
+      // full 16 waves/SIMD without serializing a 4-accumulator chain across j.
   #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      const int a_off = (k - offset_k) + 8 * j;
+      for (int j = 0; j < 4; ++j) {
+        const int a_off = (k - offset_k) + 8 * j;
 
-      half2 dq[4][4];
-      dequant_4bit_8_fp16((uint32_t)b_w[j].x, dq[0], z1z16_h[0], y1y16_h[0]);
-      dequant_4bit_8_fp16((uint32_t)b_w[j].y, dq[1], z1z16_h[1], y1y16_h[1]);
-      dequant_4bit_8_fp16((uint32_t)b_w[j].z, dq[2], z1z16_h[2], y1y16_h[2]);
-      dequant_4bit_8_fp16((uint32_t)b_w[j].w, dq[3], z1z16_h[3], y1y16_h[3]);
+        half2 dq[4][4];
+        dequant_4bit_8_fp16_unscaled((uint32_t)b_w[j].x, dq[0], z1z16_h[0]);
+        dequant_4bit_8_fp16_unscaled((uint32_t)b_w[j].y, dq[1], z1z16_h[1]);
+        dequant_4bit_8_fp16_unscaled((uint32_t)b_w[j].z, dq[2], z1z16_h[2]);
+        dequant_4bit_8_fp16_unscaled((uint32_t)b_w[j].w, dq[3], z1z16_h[3]);
 
+        const half* a_ptr = reinterpret_cast<const half*>(&block_a[0][a_off]);
+        block_c[0][0] =
+            __fmaf_rn(dot22_8_f(dq[0], a_ptr), group_scales[0], block_c[0][0]);
+        block_c[0][1] =
+            __fmaf_rn(dot22_8_f(dq[1], a_ptr), group_scales[1], block_c[0][1]);
+        block_c[0][2] =
+            __fmaf_rn(dot22_8_f(dq[2], a_ptr), group_scales[2], block_c[0][2]);
+        block_c[0][3] =
+            __fmaf_rn(dot22_8_f(dq[3], a_ptr), group_scales[3], block_c[0][3]);
+      }
+    } else {
+      float grp_c[M_COUNT][4];
   #pragma unroll
       for (int m = 0; m < M_COUNT; ++m) {
-        const half* a_ptr = reinterpret_cast<const half*>(&block_a[m][a_off]);
-        block_c[m][0] += dot22_8_f(dq[0], a_ptr);
-        block_c[m][1] += dot22_8_f(dq[1], a_ptr);
-        block_c[m][2] += dot22_8_f(dq[2], a_ptr);
-        block_c[m][3] += dot22_8_f(dq[3], a_ptr);
+  #pragma unroll
+        for (int col = 0; col < 4; ++col) grp_c[m][col] = 0.0f;
+      }
+
+  #pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const int a_off = (k - offset_k) + 8 * j;
+
+        half2 dq[4][4];
+        dequant_4bit_8_fp16_unscaled((uint32_t)b_w[j].x, dq[0], z1z16_h[0]);
+        dequant_4bit_8_fp16_unscaled((uint32_t)b_w[j].y, dq[1], z1z16_h[1]);
+        dequant_4bit_8_fp16_unscaled((uint32_t)b_w[j].z, dq[2], z1z16_h[2]);
+        dequant_4bit_8_fp16_unscaled((uint32_t)b_w[j].w, dq[3], z1z16_h[3]);
+
+  #pragma unroll
+        for (int m = 0; m < M_COUNT; ++m) {
+          const half* a_ptr = reinterpret_cast<const half*>(&block_a[m][a_off]);
+          grp_c[m][0] = dot22_8_acc(dq[0], a_ptr, grp_c[m][0]);
+          grp_c[m][1] = dot22_8_acc(dq[1], a_ptr, grp_c[m][1]);
+          grp_c[m][2] = dot22_8_acc(dq[2], a_ptr, grp_c[m][2]);
+          grp_c[m][3] = dot22_8_acc(dq[3], a_ptr, grp_c[m][3]);
+        }
+      }
+  #pragma unroll
+      for (int m = 0; m < M_COUNT; ++m) {
+  #pragma unroll
+        for (int col = 0; col < 4; ++col) {
+          block_c[m][col] =
+              __fmaf_rn(grp_c[m][col], group_scales[col], block_c[m][col]);
+        }
       }
     }
     k += 32;  // 4 weight words * 8 nibbles = 32 K elements
@@ -370,6 +405,10 @@ torch::Tensor gptq_gemm_rdna2(torch::Tensor a, torch::Tensor b_q_weight,
 
   TORCH_CHECK(b_q_weight.size(0) * 8 == size_k,
               "b_q_weight first dim must be K/8");
+  TORCH_CHECK(size_k % 32 == 0, "K must be divisible by 32");
+  TORCH_CHECK(groups > 0 && size_k % groups == 0 && (size_k / groups) >= 32 &&
+                  (size_k / groups) % 32 == 0,
+              "group_size must be a multiple of 32");
   TORCH_CHECK(b_scales.size(0) == groups,
               "b_scales must have same group count as qzeros");
   TORCH_CHECK(b_scales.size(1) == size_n, "b_scales last dim must be N");

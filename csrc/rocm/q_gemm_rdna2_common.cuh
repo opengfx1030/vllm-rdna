@@ -47,6 +47,16 @@ __forceinline__ __device__ float dot22_8_f(half2 (&dq)[4], const half* a_ptr) {
   return result;
 }
 
+__forceinline__ __device__ float dot22_8_acc(const half2 (&dq)[4],
+                                             const half* a_ptr, float acc) {
+  const half2* a2_ptr = reinterpret_cast<const half2*>(a_ptr);
+#pragma unroll
+  for (int i = 0; i < 4; i++) {
+    acc = __builtin_amdgcn_fdot2(dq[i], *a2_ptr++, acc, /*clamp=*/false);
+  }
+  return acc;
+}
+
 // Packed atomic-add via CAS-loop on a 64-bit word (4 fp16 lanes per CAS).
 // RDNA2 (gfx1030) does NOT have native v_global_atomic_pk_add_f16 (that
 // landed on gfx940), so this lowers to global_atomic_cmpswap_b64 plus retry.
@@ -128,6 +138,55 @@ __forceinline__ __device__ void refresh_group(
     prep_zero_scale_fp16(static_cast<uint32_t>(zeros[i] + zero_offset),
                          scales[i], z1z16_h[i], y1y16_h[i]);
   }
+}
+
+// Hoisted group-scale variant: keep scale=1.0 in dequant and return
+// per-column fp32 scale to apply once per 32-element K-step (matches
+// moe_q_gemm_rdna2 commit f6ef3eeeb6; frees 8 VGPRs/thread).
+template <int N_COLS>
+__forceinline__ __device__ void refresh_group_unscaled(
+    int g, int n, const uint32_t* b_qzeros, const half* b_scales, int size_n,
+    int zero_offset, half2 (&z1z16_h)[N_COLS][2],
+    float (&group_scales)[N_COLS]) {
+  const uint32_t* qz_row = b_qzeros + g * (size_n / 8);
+  const half* sc_row = b_scales + g * size_n;
+  int zeros[N_COLS];
+  half scales[N_COLS];
+  load4_zeros(qz_row, n, zeros);
+  load4_scales<half>(sc_row, n, scales);
+#pragma unroll
+  for (int i = 0; i < N_COLS; ++i) {
+    const uint32_t zp = static_cast<uint32_t>(zeros[i] + zero_offset);
+    union {
+      uint16_t u;
+      half h;
+    } z1u;
+    z1u.u = static_cast<uint16_t>(0xE400 | zp);
+    half z16 = __hsub(__int2half_rn(-64), __int2half_rn(static_cast<int>(zp)));
+    z1z16_h[i][0] = __half2half2(z1u.h);
+    z1z16_h[i][1] = __half2half2(z16);
+    group_scales[i] = __half2float(scales[i]);
+  }
+}
+
+__forceinline__ __device__ void dequant_4bit_8_fp16_unscaled(
+    uint32_t qa, half2 (&dq)[4], const half2 (&z)[2]) {
+  const uint32_t c0 = 0x64006400;
+  const half2 y16 = __float2half2_rn(1.0f / 16.0f);
+  union {
+    uint32_t u;
+    half2 h2;
+  } q0, q1, q2, q3;
+  q0.u = (qa & 0x000F000F) | c0;
+  q1.u = (qa & 0x00F000F0) | c0;
+  const uint32_t qa_hi = qa >> 8;
+  q2.u = (qa_hi & 0x000F000F) | c0;
+  q3.u = (qa_hi & 0x00F000F0) | c0;
+
+  dq[0] = __hadd2(q0.h2, z[0]);
+  dq[1] = __hfma2(q1.h2, y16, z[1]);
+  dq[2] = __hadd2(q2.h2, z[0]);
+  dq[3] = __hfma2(q3.h2, y16, z[1]);
 }
 
 // Shared guarded Q32 reduction for dense and routed expert split-K outputs.

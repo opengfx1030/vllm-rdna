@@ -224,12 +224,63 @@ inline constexpr Anchor kAnchors_17408_5120[] = {
     {2048, 3},  // rocBLAS 16864 us, design 14583 us
 };
 
+// TP=1 Qwen3.8-27B HI2 shapes (measured on V620 gfx1030 vs TunableOp rocBLAS).
+inline constexpr Anchor kAnchors_5120_6144[] = {
+    {384, 2},   // rocBLAS 1196 us, design 918 us
+    {512, 2},   // rocBLAS 1445 us, design 1280 us
+    {768, 2},   // rocBLAS 2042 us, design 1966 us
+    {1024, 3},  // rocBLAS 2641 us, design 2506 us
+    {1536, 3},  // rocBLAS 3798 us, design 3569 us
+    {2048, 3},  // rocBLAS 5002 us, design 4686 us
+};
+
+inline constexpr Anchor kAnchors_5120_17408[] = {
+    {384, 2},   // rocBLAS 16027 us, design 2931 us
+    {512, 2},   // rocBLAS 8801 us, design 3753 us
+    {768, 1},   // rocBLAS 11504 us, design 5548 us
+    {1024, 3},  // rocBLAS 14571 us, design 7016 us
+    {1536, 3},  // rocBLAS 20310 us, design 10244 us
+    {2048, 3},  // rocBLAS 26503 us, design 13350 us
+};
+
+inline constexpr Anchor kAnchors_14336_5120[] = {
+    {384, 1},   // rocBLAS 2989 us, design 2283 us
+    {512, 1},   // rocBLAS 3160 us, design 2928 us
+    {768, 3},   // rocBLAS 5093 us, design 4342 us
+    {1024, 3},  // rocBLAS 6820 us, design 5607 us
+    {1536, 3},  // rocBLAS 10218 us, design 8319 us
+    {2048, 3},  // rocBLAS 13646 us, design 10962 us
+};
+
+inline constexpr Anchor kAnchors_16384_5120[] = {
+    {384, 0},   // rocBLAS 3508 us, design 2651 us
+    {512, 1},   // rocBLAS 3699 us, design 3344 us
+    {768, 3},   // rocBLAS 6356 us, design 4937 us
+    {1024, 3},  // rocBLAS 8524 us, design 6436 us
+    {1536, 3},  // rocBLAS 12879 us, design 9583 us
+    {2048, 3},  // rocBLAS 17192 us, design 12669 us
+};
+
+inline constexpr Anchor kAnchors_34816_5120[] = {
+    {384, 1},   // rocBLAS 7301 us, design 5506 us
+    {512, 3},   // rocBLAS 7791 us, design 6931 us
+    {768, 3},   // rocBLAS 11756 us, design 10340 us
+    {1024, 3},  // rocBLAS 15702 us, design 13576 us
+    {1536, 3},  // rocBLAS 23544 us, design 20630 us
+    {2048, 3},  // rocBLAS 31554 us, design 27568 us
+};
+
 inline constexpr Slot kSlots[] = {
     {5120, 3072, 288, 4096, 37, kAnchors_5120_3072},
     {5120, 8704, 288, 4096, 37, kAnchors_5120_8704},
     {7168, 5120, 288, 4096, 37, kAnchors_7168_5120},
     {8192, 5120, 288, 4096, 37, kAnchors_8192_5120},
     {17408, 5120, 288, 4096, 37, kAnchors_17408_5120},
+    {5120, 6144, 288, 4096, 6, kAnchors_5120_6144},
+    {5120, 17408, 288, 4096, 6, kAnchors_5120_17408},
+    {14336, 5120, 288, 4096, 6, kAnchors_14336_5120},
+    {16384, 5120, 288, 4096, 6, kAnchors_16384_5120},
+    {34816, 5120, 288, 4096, 6, kAnchors_34816_5120},
 };
 
 }  // namespace gemm
