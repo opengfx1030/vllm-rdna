@@ -223,7 +223,11 @@ class RDNA2Mxfp4MoEExperts(FusedMoEExpertsModular):
         sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
             topk_ids,
             block_size_m,
-            local_num_experts,
+            # With EP this must be the global count: the alignment op buckets
+            # global expert IDs first, then expert_map converts them to local
+            # IDs (see moe_align_block_size's docstring). The local count drops
+            # every route whose global ID is >= local_num_experts.
+            global_num_experts,
             expert_map,
             ignore_invalid_experts=True,
         )
