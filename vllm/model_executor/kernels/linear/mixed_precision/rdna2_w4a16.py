@@ -42,11 +42,21 @@ from .MPLinearKernel import MPLinearKernel, MPLinearLayerConfig
 # Default is OFF, so unset (or any value other than "1") preserves the
 # existing gptq_gemm_rdna2_prefill behaviour byte-for-byte.
 W4A8_ENV_VAR = "VLLM_RDNA2_W4A8_SDOT4"
+# Opt-in AWQ/GPTQ -> W8A8 (per-channel int8 weight + dynamic per-token int8
+# activation) conversion at weight-load time on gfx1030:
+#   "0" / unset : off (default)
+#   "1" / "only": convert weights to symmetric int8 + release int4 weights,
+#                 running gemv_i8_rdna2 (M<=max) and gemm_w8a8_i8_rdna2 (M>max)
+#   "prefill"   : keep int4 weights for W4A16 decode and run gemm_w8a8_i8_rdna2
+#                 for prefill (M >= VLLM_RDNA_DENSE_W8A8_MIN_ROWS)
+AWQ_W8A8_ENV_VAR = "VLLM_RDNA2_AWQ_W8A8"
 # W4A8 is prefill-only: decode (M < W4A8_MIN_ROWS) keeps the W4A16 arms. The
 # wired config is a8_lds_k32_ag (config_id 8, GROUP 32/64/128, M_TILE 8);
 # those details live in the C++ entry, which owns the shape/LDS decisions and
 # the internal W4A16 fallback.
 W4A8_MIN_ROWS = 33
+_W4A8_MIN_ROWS_ENV = int(os.environ.get("VLLM_RDNA2_W4A8_MIN_ROWS", "0") or 0)
+_W4A8_SKIP_LONG_K_N = int(os.environ.get("VLLM_RDNA2_W4A8_SKIP_LONG_K_MAX_N", "0") or 0)
 
 
 def _w4a8_lds_fits(k: int, group_size: int) -> bool:
@@ -85,9 +95,13 @@ def _rdna2_w4a16_select_kernel(
     # from ints only so dynamo keeps the branch out of the traced region; the
     # C++ entry owns the final shape/LDS decision and falls back to
     # gptq_gemm_rdna2_prefill internally.
+    min_w4a8_m = (
+        _W4A8_MIN_ROWS_ENV if _W4A8_MIN_ROWS_ENV > W4A8_MIN_ROWS else W4A8_MIN_ROWS
+    )
     if (
         w4a8
-        and m >= W4A8_MIN_ROWS
+        and m >= min_w4a8_m
+        and not (_W4A8_SKIP_LONG_K_N > 0 and k >= 8192 and n <= _W4A8_SKIP_LONG_K_N)
         and k % 32 == 0
         and k % group_size == 0
         and _w4a8_lds_fits(k, group_size)
@@ -245,6 +259,166 @@ direct_register_custom_op(
 )
 
 
+def _awq_w8a8_decode_max() -> int:
+    return int(os.environ.get("VLLM_RDNA_DECODE_I8_MAX", "32") or 32)
+
+
+def _awq_w8a8_prefill_min() -> int:
+    return int(os.environ.get("VLLM_RDNA_DENSE_W8A8_MIN_ROWS", "33") or 33)
+
+
+def _has_awq_w8a8_ops() -> bool:
+    return (
+        hasattr(torch.ops, "_rocm_C")
+        and hasattr(torch.ops._rocm_C, "gemv_i8_rdna2")
+        and hasattr(torch.ops._rocm_C, "gemm_w8a8_i8_rdna2")
+    )
+
+
+@torch.no_grad()
+def _convert_w4_to_int8(
+    w_q_unshuffled: torch.Tensor,
+    w_s: torch.Tensor,
+    w_zp: torch.Tensor,
+    k: int,
+    n: int,
+    group_size: int,
+    zero_offset: int,
+    n_chunk: int = 256,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Unpack 4-bit GPTQ/AWQ weights in chunks -> symmetric per-channel int8.
+
+    Inputs:
+      w_q_unshuffled: [K // 8, N] int32 (before gptq_shuffle)
+      w_s:            [G, N] fp16
+      w_zp:           [G, N // 8] int32
+    Returns:
+      (weight_i8 [N, K] int8, scale_i8 [N] fp16)
+    """
+    dev = w_q_unshuffled.device
+    groups = k // group_size
+    w_i8 = torch.empty((n, k), dtype=torch.int8, device=dev)
+    w_i8_scale = torch.empty((n,), dtype=torch.float16, device=dev)
+    k_shifts = torch.arange(0, 32, 4, device=dev, dtype=torch.int32).view(1, 8, 1)
+    n_shifts = torch.arange(0, 32, 4, device=dev, dtype=torch.int32).view(1, 1, 8)
+    for n0 in range(0, n, n_chunk):
+        n1 = min(n0 + n_chunk, n)
+        nc = n1 - n0
+        qw = w_q_unshuffled[:, n0:n1]
+        q_kn = ((qw.unsqueeze(1) >> k_shifts) & 0xF).reshape(k, nc)
+        zp_packed = w_zp[:, n0 // 8 : n1 // 8]
+        z_gn = ((zp_packed.unsqueeze(2) >> n_shifts) & 0xF).reshape(groups, nc)
+        if zero_offset:
+            z_gn = z_gn + zero_offset
+        s_gn = w_s[:, n0:n1].float()
+        w_kn = (
+            (q_kn.view(groups, group_size, nc).float() - z_gn.unsqueeze(1).float())
+            * s_gn.unsqueeze(1)
+        ).reshape(k, nc)
+        w_nk = w_kn.t()
+        sc = w_nk.abs().amax(dim=1).clamp_min(1e-8) / 127.0
+        w_i8[n0:n1] = torch.round(w_nk / sc[:, None]).clamp_(-127, 127).to(torch.int8)
+        w_i8_scale[n0:n1] = sc.to(torch.float16)
+        del qw, q_kn, zp_packed, z_gn, s_gn, w_kn, w_nk, sc
+    # Release empty temporary blocks before the next layer allocates w_i8 so
+    # large-pool fragmentation does not eat into KV cache profiling headroom.
+    if dev.type == "cuda":
+        torch.accelerator.empty_cache()
+    return w_i8, w_i8_scale.contiguous()
+
+
+def _rdna2_awq_w8a8_only_gemm(
+    x_2d: torch.Tensor,
+    w_i8: torch.Tensor,
+    w_i8_scale: torch.Tensor,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    m = x_2d.size(0)
+    x_c = x_2d.contiguous()
+    if 0 < m <= _awq_w8a8_decode_max():
+        return ops.gemv_i8_rdna2(x_c, w_i8, w_i8_scale, bias)
+    if m >= _awq_w8a8_prefill_min():
+        return ops.gemm_w8a8_i8_rdna2(x_c, w_i8, w_i8_scale, bias)
+    # Between decode max and prefill min (if overridden > decode max + 1),
+    # fall back cleanly via released-style dequant + linear.
+    from vllm.model_executor.layers.rdna_dense_int8 import linear_released
+
+    return linear_released(x_c, w_i8, w_i8_scale, bias)
+
+
+def _rdna2_awq_w8a8_only_gemm_fake(
+    x_2d: torch.Tensor,
+    w_i8: torch.Tensor,
+    w_i8_scale: torch.Tensor,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    return x_2d.new_empty((x_2d.size(0), w_i8.size(0)))
+
+
+direct_register_custom_op(
+    op_name="rdna2_awq_w8a8_only_gemm",
+    op_func=_rdna2_awq_w8a8_only_gemm,
+    fake_impl=_rdna2_awq_w8a8_only_gemm_fake,
+)
+
+
+def _rdna2_awq_w8a8_prefill_gemm(
+    x_2d: torch.Tensor,
+    w_i8: torch.Tensor,
+    w_i8_scale: torch.Tensor,
+    w_q: torch.Tensor,
+    w_zp: torch.Tensor,
+    w_s: torch.Tensor,
+    w_g_idx: torch.Tensor,
+    n: int,
+    is_awq: bool,
+    size_bits: int,
+    group_size: int,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    if x_2d.size(0) >= _awq_w8a8_prefill_min():
+        return ops.gemm_w8a8_i8_rdna2(x_2d.contiguous(), w_i8, w_i8_scale, bias)
+    out = _rdna2_w4a16_gemm(
+        x_2d,
+        w_q,
+        w_zp,
+        w_s,
+        w_g_idx,
+        n,
+        is_awq,
+        size_bits,
+        w4a8=False,
+        group_size=group_size,
+    )
+    if bias is not None:
+        out = out + bias
+    return out
+
+
+def _rdna2_awq_w8a8_prefill_gemm_fake(
+    x_2d: torch.Tensor,
+    w_i8: torch.Tensor,
+    w_i8_scale: torch.Tensor,
+    w_q: torch.Tensor,
+    w_zp: torch.Tensor,
+    w_s: torch.Tensor,
+    w_g_idx: torch.Tensor,
+    n: int,
+    is_awq: bool,
+    size_bits: int,
+    group_size: int,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    return x_2d.new_empty((x_2d.size(0), n))
+
+
+direct_register_custom_op(
+    op_name="rdna2_awq_w8a8_prefill_gemm",
+    op_func=_rdna2_awq_w8a8_prefill_gemm,
+    fake_impl=_rdna2_awq_w8a8_prefill_gemm_fake,
+)
+
+
 class RDNA2W4A16LinearKernel(MPLinearKernel):
     # uint4b8 — GPTQv1 (zero-bias: stored as zero-1, kernel applies +1)
     # uint4   — AWQ     (no zero-bias: stored as literal 0, kernel must NOT
@@ -355,15 +529,17 @@ class RDNA2W4A16LinearKernel(MPLinearKernel):
         # upstream (#54809), so it is always empty (no input reordering).
         layer.rdna2_empty_g_idx = torch.empty((0,), dtype=torch.int, device=device)
 
-        def transform_w_q(x):
-            assert isinstance(x, BasevLLMParameter)
-            permute_param_layout_(x, input_dim=0, output_dim=1, packed_dim=0)
-            x_cont = x.data.contiguous()
-            # Same 4-bit shuffle as exllama. The RDNA2 kernel reads weights in
-            # the same shuffled int32 layout and uses the (qa & 0x000F000F)
-            # bit-trick on top.
-            ops.gptq_shuffle(x_cont, c.weight_type.size_bits)
-            return x_cont
+        # Resolve opt-in AWQ->W8A8 mode ONCE here.
+        awq_w8a8_raw = os.environ.get(AWQ_W8A8_ENV_VAR, "0").strip().lower()
+        k_part, n_part = c.partition_weight_shape
+        awq_w8a8_mode = "off"
+        if (
+            awq_w8a8_raw in ("1", "only", "prefill")
+            and k_part % 64 == 0
+            and _has_awq_w8a8_ops()
+        ):
+            awq_w8a8_mode = "only" if awq_w8a8_raw in ("1", "only") else "prefill"
+        self._awq_w8a8_mode = awq_w8a8_mode
 
         def transform_w_s(x):
             assert isinstance(x, BasevLLMParameter)
@@ -371,7 +547,6 @@ class RDNA2W4A16LinearKernel(MPLinearKernel):
             x.data = x.data.contiguous()
             return x.to(dtype=c.act_type)
 
-        self._transform_param(layer, self.w_q_name, transform_w_q)
         self._transform_param(layer, self.w_s_name, transform_w_s)
 
         # AWQ (uint4) only: the AWQ repack in
@@ -379,22 +554,6 @@ class RDNA2W4A16LinearKernel(MPLinearKernel):
         # packed along dim 0. The kernel reads
         # ``b_qzeros[g * (size_n/8) + qcol]`` (see q_gemm_rdna2_common.cuh:106),
         # i.e. layout ``[G, N//8]`` packed along dim 1.
-        #
-        # Layout trace (packing order is identical in both):
-        #   AWQ repack output    new_qz[i, g] packs nibbles for columns
-        #                        [i*8, i*8+8) of group g, nibble j = column
-        #                        i*8+j (little-endian by shift order).
-        #   Kernel reads         qz_row = b_qzeros + g*(size_n/8), and
-        #                        load4_zeros reads qz_row[qcol] with
-        #                        nibble (n & 7) at column qcol*8+(n & 7).
-        #   Transpose            new_qz.T has shape [G, N//8]; element
-        #                        [g, i] is the same int32 that was at
-        #                        new_qz[i, g]. .contiguous() makes it a
-        #                        packed-int32 row per group, matching what
-        #                        the kernel reads.
-        #
-        # GPTQ (uint4b8) takes the synthesized-zeros path above, which is
-        # already ``[G, N//8]`` packed along dim 1, so no transform needed.
         if c.weight_type == scalar_types.uint4:
 
             def transform_w_zp(x):
@@ -402,6 +561,45 @@ class RDNA2W4A16LinearKernel(MPLinearKernel):
                 return x.data.T.contiguous()
 
             self._transform_param(layer, self.w_zp_name, transform_w_zp)
+
+        def transform_w_q_layout(x):
+            assert isinstance(x, BasevLLMParameter)
+            permute_param_layout_(x, input_dim=0, output_dim=1, packed_dim=0)
+            return x.data.contiguous()
+
+        self._transform_param(layer, self.w_q_name, transform_w_q_layout)
+
+        if awq_w8a8_mode != "off":
+            assert self.w_zp_name is not None
+            w_q_unshuf = getattr(layer, self.w_q_name).data
+            w_s_t = getattr(layer, self.w_s_name).data
+            w_zp_t = getattr(layer, self.w_zp_name).data
+            zero_offset = 0 if c.weight_type == scalar_types.uint4 else 1
+            w_i8, s_i8 = _convert_w4_to_int8(
+                w_q_unshuf,
+                w_s_t,
+                w_zp_t,
+                k_part,
+                n_part,
+                c.group_size,
+                zero_offset,
+            )
+            layer.awq_weight_i8 = w_i8
+            layer.awq_weight_i8_scale = s_i8
+
+        if awq_w8a8_mode == "only":
+            # INT8 completely replaces the packed INT4 weights/scales/zeros.
+            for pname in (self.w_q_name, self.w_s_name, self.w_zp_name):
+                if pname is not None:
+                    p = getattr(layer, pname)
+                    p.data = p.data.new_empty((0,))
+            self._w4a8 = False
+            return
+
+        # Same 4-bit shuffle as exllama. The RDNA2 kernel reads weights in
+        # the same shuffled int32 layout and uses the (qa & 0x000F000F)
+        # bit-trick on top.
+        ops.gptq_shuffle(getattr(layer, self.w_q_name).data, c.weight_type.size_bits)
 
         # Resolve the W4A8 opt-in flag ONCE here; never read the env in the
         # forward. The C++ entry owns the shape/LDS eligibility and its own
@@ -411,7 +609,11 @@ class RDNA2W4A16LinearKernel(MPLinearKernel):
             w4a8_ops_built = True
         except AttributeError:
             w4a8_ops_built = False
-        self._w4a8 = os.environ.get(W4A8_ENV_VAR) == "1" and w4a8_ops_built
+        self._w4a8 = (
+            awq_w8a8_mode == "off"
+            and os.environ.get(W4A8_ENV_VAR) == "1"
+            and w4a8_ops_built
+        )
 
     # ----- Forward --------------------------------------------------------
 
@@ -426,6 +628,16 @@ class RDNA2W4A16LinearKernel(MPLinearKernel):
         x_2d = x.reshape(-1, x.shape[-1])
         out_shape = x.shape[:-1] + (c.partition_weight_shape[1],)
 
+        awq_w8a8_mode = getattr(self, "_awq_w8a8_mode", "off")
+        if awq_w8a8_mode == "only":
+            output = torch.ops.vllm.rdna2_awq_w8a8_only_gemm(
+                x_2d,
+                layer.awq_weight_i8,
+                layer.awq_weight_i8_scale,
+                bias,
+            )
+            return output.reshape(out_shape)
+
         w_q, w_s, w_zp = self._get_weight_params(layer)
         w_g_idx = layer.rdna2_empty_g_idx
 
@@ -433,6 +645,23 @@ class RDNA2W4A16LinearKernel(MPLinearKernel):
 
         n = c.partition_weight_shape[1]
         is_awq = c.weight_type == scalar_types.uint4
+        if awq_w8a8_mode == "prefill":
+            output = torch.ops.vllm.rdna2_awq_w8a8_prefill_gemm(
+                x_2d,
+                layer.awq_weight_i8,
+                layer.awq_weight_i8_scale,
+                w_q,
+                w_zp,
+                w_s,
+                w_g_idx,
+                n,
+                is_awq,
+                c.weight_type.size_bits,
+                c.group_size,
+                bias,
+            )
+            return output.reshape(out_shape)
+
         gemm = (
             torch.ops.vllm.rdna2_w4a16_gemm if _RUNTIME_DISPATCH else _rdna2_w4a16_gemm
         )

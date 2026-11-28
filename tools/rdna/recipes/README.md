@@ -64,6 +64,10 @@ port on purpose: only one runs on a given set of cards at a time.
 | Recipe | Model | TP x PP | Cards | Port | MAXLEN | SEQS | Speculation | Key switches |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `27b-awq` | Qwen3.8-27B AWQ-INT4 | 4 x 1 | 4 | 18210 | model | 8 | none | W4A8 prefill, FA-RDNA2, prefix caching, 1024-token blocks |
+| `27b-awq-tp2-w4a16` | Qwen3.8-27B AWQ-INT4 | 2 x 1 | 2 | 18210 | 262144 | 8 | none | TP=2 W4A16, hwq=4, 1 MiB one-shot AR, runtime dispatch, 27B switches |
+| `27b-awq-tp2-w4a8` | Qwen3.8-27B AWQ-INT4 | 2 x 1 | 2 | 18210 | 262144 | 8 | none | sources `27b-awq-tp2-w4a16`, selective W4A8 (`M >= 96`, skip down) |
+| `27b-awq-tp2-w8a8` | Qwen3.8-27B AWQ-INT4 (W8A8) | 2 x 1 | 2 | 18210 | 131072 | 8 | none | sources `27b-awq-tp2-w4a16`, `gemm_w8a8_i8_rdna2` prefill + dense INT8 |
+| `27b-awq-tp2-rust` | Qwen3.8-27B AWQ-INT4 (W8A8+Rust) | 2 x 1 | 2 | 18210 | 262144 | 8 | MTP=2 | sources `27b-awq-tp2-w8a8`, `int4_fp16_block` KV (`BLOCK_SIZE=2048`), `RUST_FRONTEND=1` |
 | `27b-exl3` | Qwen3.8-27B EXL3 3.00 bpw, codebook `mul1` | 4 x 1 | 4 | 18105 | 20480 | 8 | none | `SERVE_ENTRY=api`, FA-RDNA2, decode-stall cap 250 ms |
 | `27b-hi2-tp2` | Qwen3.8-27B HI2 3.0 bpw (`rdna_hint_flex`) | 2 x 1 | 2 | 18211 | 262144 | 8 | none | HI2 switch table, TunableOp profile `rocm7.14-rocblas5.5-hi2-27b-tp2` |
 | `27b-hi2-tp2-mtp2` | same | 2 x 1 | 2 | 18211 | 262144 | 8 | MTP=2 | `27b-hi2-tp2` with `MTP=2` only |

@@ -114,11 +114,12 @@ __global__ __launch_bounds__(Config::THREADS) void gemm_static_kernel(
   int nextgroup = (group + 1) * groupsize;
 
   half2 z1z16_h[N_PER_THREAD][2];
-  half2 y1y16_h[N_PER_THREAD][2];
+  float group_scales[N_PER_THREAD];
 
   if (active) {
-    refresh_group<Config::N_PER_THREAD>(group, n, b_qzeros, b_scales, size_n,
-                                        zero_offset, z1z16_h, y1y16_h);
+    refresh_group_unscaled<Config::N_PER_THREAD>(group, n, b_qzeros, b_scales,
+                                                 size_n, zero_offset, z1z16_h,
+                                                 group_scales);
   }
 
   float block_c[M_TILE][N_PER_THREAD];
@@ -165,19 +166,32 @@ __global__ __launch_bounds__(Config::THREADS) void gemm_static_kernel(
       }
       b_ptr += (K_STEP / 8) * size_n;
 
+      float grp_c[M_TILE][N_PER_THREAD];
+  #pragma unroll
+      for (int m = 0; m < M_TILE; ++m) {
+  #pragma unroll
+        for (int col = 0; col < N_PER_THREAD; ++col) grp_c[m][col] = 0.0f;
+      }
+
   #pragma unroll
       for (int j = 0; j < K_STEP / 8; ++j) {
-        // Per-8-element group boundary check. The block-level K_STEP may
-        // span multiple quantization groups (e.g. K_STEP=64 with
-        // groupsize=32), so the refresh must fire mid-block, not just at
-        // the block start. k and nextgroup are block-uniform so this
-        // branch is warp-uniform on RDNA2.
         if (k + 8 * j == nextgroup) {
+          if (j > 0) {
+  #pragma unroll
+            for (int m = 0; m < M_TILE; ++m) {
+  #pragma unroll
+              for (int col = 0; col < N_PER_THREAD; ++col) {
+                block_c[m][col] = __fmaf_rn(grp_c[m][col], group_scales[col],
+                                            block_c[m][col]);
+                grp_c[m][col] = 0.0f;
+              }
+            }
+          }
           group++;
           nextgroup += groupsize;
-          refresh_group<Config::N_PER_THREAD>(group, n, b_qzeros, b_scales,
-                                              size_n, zero_offset, z1z16_h,
-                                              y1y16_h);
+          refresh_group_unscaled<Config::N_PER_THREAD>(
+              group, n, b_qzeros, b_scales, size_n, zero_offset, z1z16_h,
+              group_scales);
         }
         const int a_off = 8 * j;
         half2 dq[N_PER_THREAD][4];
@@ -188,8 +202,8 @@ __global__ __launch_bounds__(Config::THREADS) void gemm_static_kernel(
         w[3] = static_cast<uint32_t>(b_prefetch[j].w);
   #pragma unroll
         for (int col = 0; col < N_PER_THREAD; ++col) {
-          vllm::gptq_rdna2::dequant_4bit_8_fp16(w[col], dq[col], z1z16_h[col],
-                                                y1y16_h[col]);
+          vllm::gptq_rdna2::dequant_4bit_8_fp16_unscaled(w[col], dq[col],
+                                                         z1z16_h[col]);
         }
 
   #pragma unroll
@@ -199,8 +213,17 @@ __global__ __launch_bounds__(Config::THREADS) void gemm_static_kernel(
           const half* a_window = &block_a[m][(k - k_start) + a_off];
   #pragma unroll
           for (int col = 0; col < N_PER_THREAD; ++col) {
-            block_c[m][col] += dot22_8_f(dq[col], a_window);
+            grp_c[m][col] = dot22_8_acc(dq[col], a_window, grp_c[m][col]);
           }
+        }
+      }
+
+  #pragma unroll
+      for (int m = 0; m < M_TILE; ++m) {
+  #pragma unroll
+        for (int col = 0; col < N_PER_THREAD; ++col) {
+          block_c[m][col] =
+              __fmaf_rn(grp_c[m][col], group_scales[col], block_c[m][col]);
         }
       }
 
@@ -247,11 +270,12 @@ __global__ __launch_bounds__(Config::THREADS) void gemm_dynamic_kernel(
   int nextgroup = (group + 1) * groupsize;
 
   half2 z1z16_h[N_PER_THREAD][2];
-  half2 y1y16_h[N_PER_THREAD][2];
+  float group_scales[N_PER_THREAD];
 
   if (active) {
-    refresh_group<Config::N_PER_THREAD>(group, n, b_qzeros, b_scales, size_n,
-                                        zero_offset, z1z16_h, y1y16_h);
+    refresh_group_unscaled<Config::N_PER_THREAD>(group, n, b_qzeros, b_scales,
+                                                 size_n, zero_offset, z1z16_h,
+                                                 group_scales);
   }
 
   float block_c[M_TILE][N_PER_THREAD];
@@ -315,19 +339,32 @@ __global__ __launch_bounds__(Config::THREADS) void gemm_dynamic_kernel(
       }
       b_ptr += (K_STEP / 8) * size_n;
 
+      float grp_c[M_TILE][N_PER_THREAD];
+  #pragma unroll
+      for (int m = 0; m < M_TILE; ++m) {
+  #pragma unroll
+        for (int col = 0; col < N_PER_THREAD; ++col) grp_c[m][col] = 0.0f;
+      }
+
   #pragma unroll
       for (int j = 0; j < K_STEP / 8; ++j) {
-        // Per-8-element group boundary check. The block-level K_STEP may
-        // span multiple quantization groups (e.g. K_STEP=64 with
-        // groupsize=32), so the refresh must fire mid-block, not just at
-        // the block start. k and nextgroup are block-uniform so this
-        // branch is warp-uniform on RDNA2.
         if (k + 8 * j == nextgroup) {
+          if (j > 0) {
+  #pragma unroll
+            for (int m = 0; m < M_TILE; ++m) {
+  #pragma unroll
+              for (int col = 0; col < N_PER_THREAD; ++col) {
+                block_c[m][col] = __fmaf_rn(grp_c[m][col], group_scales[col],
+                                            block_c[m][col]);
+                grp_c[m][col] = 0.0f;
+              }
+            }
+          }
           group++;
           nextgroup += groupsize;
-          refresh_group<Config::N_PER_THREAD>(group, n, b_qzeros, b_scales,
-                                              size_n, zero_offset, z1z16_h,
-                                              y1y16_h);
+          refresh_group_unscaled<Config::N_PER_THREAD>(
+              group, n, b_qzeros, b_scales, size_n, zero_offset, z1z16_h,
+              group_scales);
         }
         const int a_off = 8 * j;
         half2 dq[N_PER_THREAD][4];
@@ -338,8 +375,8 @@ __global__ __launch_bounds__(Config::THREADS) void gemm_dynamic_kernel(
         w[3] = static_cast<uint32_t>(b_prefetch[j].w);
   #pragma unroll
         for (int col = 0; col < N_PER_THREAD; ++col) {
-          vllm::gptq_rdna2::dequant_4bit_8_fp16(w[col], dq[col], z1z16_h[col],
-                                                y1y16_h[col]);
+          vllm::gptq_rdna2::dequant_4bit_8_fp16_unscaled(w[col], dq[col],
+                                                         z1z16_h[col]);
         }
 
   #pragma unroll
@@ -353,8 +390,17 @@ __global__ __launch_bounds__(Config::THREADS) void gemm_dynamic_kernel(
           const half* a_ptr = reinterpret_cast<const half*>(&a8);
   #pragma unroll
           for (int col = 0; col < N_PER_THREAD; ++col) {
-            block_c[m][col] += dot22_8_f(dq[col], a_ptr);
+            grp_c[m][col] = dot22_8_acc(dq[col], a_ptr, grp_c[m][col]);
           }
+        }
+      }
+
+  #pragma unroll
+      for (int m = 0; m < M_TILE; ++m) {
+  #pragma unroll
+        for (int col = 0; col < N_PER_THREAD; ++col) {
+          block_c[m][col] =
+              __fmaf_rn(grp_c[m][col], group_scales[col], block_c[m][col]);
         }
       }
 
