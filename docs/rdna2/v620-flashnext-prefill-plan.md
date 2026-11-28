@@ -211,6 +211,23 @@ Speed is unchanged (paired ABBA, same binary, env knob only): cold `c=1` prefill
 `107.98` vs `118.41 / 116.56` tok/s, wall `19.0` vs `17.4 / 17.6 s`. The decode
 kernels are not touched at all.
 
+**HC-up on/off trade (2026-11-28, head binary, ABBA, only
+`VLLM_RDNA_HC_W8A8_UP` toggled, dense W8A8 + HC down on):**
+
+| HC-up | KL vs exact | top-1 | PPL | 4k prefill tok/s | 16k prefill tok/s | 16k TTFT s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| off (exact fp16 up) | **0.03142** | **0.8998** | 8.2129 | 3607.3 | 3547.8 | 4.618 |
+| asymmetric int8 | 0.05736 | 0.8698 | 8.2158 | **3818.7** | **3771.8** | **4.343** |
+| delta | +0.02594 | -3.0 pt | +0.03 % | **+5.86 %** | **+6.31 %** | **-5.95 %** |
+
+HC-down-only (dense off), the config of the historical `0.02498 / 0.9172`
+absmax arm: HC-up off now reads `0.02374 / 0.9180` at `3093 / 3095` tok/s
+(4k/16k), HC-up asym `0.05322 / 0.8781` at `3272 / 3226` (**+5.77 % / +4.25 %**).
+The HC-up GEMM therefore costs `+0.026..0.030` KL and `-3..4` pt top-1 for
+`+4..6 %` prefill, with PPL/dNLL unchanged (dNLL even improves in the dense-off
+pair). There is no cheaper route to the exact up path: `VLLM_RDNA_HC_W8A8_UP=0`
+is the quality-max setting and it costs 4-6 % prefill; the recipe keeps asym on.
+
 **Rejected: RMS clipping.** `scale = min(absmax, k * RMS) / 127` for k in 2..6
 measured 4x to 40x worse per-GEMM relL2 than absmax on captured real prefill
 inputs: this model's outlier channels carry signal, so clipping them is worse
@@ -238,4 +255,5 @@ accumulator, which does not fit the `D1_I8` 229-VGPR budget.
 | 2026-11-26 | **P1 Full** (`+ VLLM_RDNA_HC_W8A8_UP=1`) | **3,370.4 / 3,370.0 / 3,262.6** | **5.023** (~628 ms / 2048-tok chunk) | **128.5 tok/s** (prose c1) | greedy `391` + `fib(n)` PASS, 2113-tok prose PPL 8.7111 | **KEEP (+22.8–25.7% vs base, +24–42% vs prod)** |
 | 2026-11-26 | **P2.3.0 QSA pipe fix** (`s_off >> 3` for >4.29 GiB KV) | **3,649.1 / 3,679.2 / 3,652.6** | **4.486** (~560 ms / 2048-tok chunk) | **134.6 tok/s** (prose c1) | greedy `391` + `fib(n)` PASS, 2113-tok prose PPL 8.7985 | **KEEP (+37.5% vs base, +39–54% vs prod!)** |
 | 2026-11-26 | **P2.4 Opt** (`single-pass quant` + `D7_I8` + `grouped MTP MoE`) | **3,770.5* / 3,766.2 / 3,773.2** (peak **3,826**) | **4.343** (~543 ms / 2048-tok chunk) | **138.6 tok/s** (prose c1) | greedy `391` + `fib(n)` PASS, 2113-tok prose PPL 8.6515 | **KEEP (+43.9–59.1% vs prod!)** |
+| 2026-11-28 | P3.2 HC-up off vs asym (ABBA, dense + HC down on) | 4k `3,607 -> 3,819` / 16k `3,548 -> 3,772` (**+5.9 / +6.3 %**) | `4.618 -> 4.343` (-5.95 %) | — | KL `0.03142 -> 0.05736`, top-1 `0.8998 -> 0.8698`, PPL flat | **KEEP asym; `HC_W8A8_UP=0` is the quality-max knob** |
 | 2026-11-28 | **P3.1 asymmetric per-token int8 scale** (`VLLM_RDNA_W8A8_ASYM=1`, default) | 4k `3,788.7` / 16k `3,757.2` vs `3,783.8` / `3,749.2` sym (**+0.1–0.2%**) | `4.360` vs `4.370` | `150.3 / 151.6` tok/s c1 vs `147.0` sym | **KL `0.09834 -> 0.05686` (-42%)**, top-1 `0.831 -> 0.869`, dNLL `+0.00126` | **KEEP (quality)** |
