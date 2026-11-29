@@ -366,14 +366,10 @@ def test_gpu_real_inkling_v41_layer_parity(
 
     from safetensors import safe_open
 
-    ckpt_dir = Path(
-        os.environ.get(
-            "HI2_TEST_CKPT",
-            "/home/chenco_adm/w4a8_runs/inkling-hi2/inkling_v41/publish-Inkling-2-Mini-HI2-3.5bpw",
-        )
-    )
-    if not ckpt_dir.exists():
-        pytest.skip(f"checkpoint dir {ckpt_dir} not present")
+    ckpt_env = os.environ.get("HI2_TEST_CKPT", "")
+    if not ckpt_env or not Path(ckpt_env).exists():
+        pytest.skip("HI2_TEST_CKPT not set or not present")
+    ckpt_dir = Path(ckpt_env)
 
     monkeypatch.setenv("VLLM_RDNA2_HI2_ACT_MODE", act_mode)
     raw_cfg = json.loads((ckpt_dir / "config.json").read_text())
@@ -666,14 +662,10 @@ def test_gpu_real_inkling_v41_a8_vs_a16_parity(monkeypatch: pytest.MonkeyPatch):
 
     from safetensors import safe_open
 
-    ckpt_dir = Path(
-        os.environ.get(
-            "HI2_TEST_CKPT",
-            "/home/chenco_adm/w4a8_runs/inkling-hi2/inkling_v41/publish-Inkling-2-Mini-HI2-3.5bpw",
-        )
-    )
-    if not ckpt_dir.exists():
-        pytest.skip(f"checkpoint dir {ckpt_dir} not present")
+    ckpt_env = os.environ.get("HI2_TEST_CKPT", "")
+    if not ckpt_env or not Path(ckpt_env).exists():
+        pytest.skip("HI2_TEST_CKPT not set or not present")
+    ckpt_dir = Path(ckpt_env)
 
     raw_cfg = json.loads((ckpt_dir / "config.json").read_text())
     text_cfg = Inkling2LoopTextConfig(**raw_cfg["text_config"])

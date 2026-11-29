@@ -88,6 +88,9 @@ port on purpose: only one runs on a given set of cards at a time.
 | `flashnext-pp3-mtp2` | Flash-Next AWQ-W4A16 | 1 x 3 | 3 | 18097 | 262144 | 4 | MTP=2 | partition 17,17,14, needs the W4A16 drafter checkpoint |
 | `flashnext-tp4pp2-mtp2` | Flash-Next AWQ-W4A16 | 4 x 2 (EP4) | 8 | 18099 | 262144 | 8 | MTP=2 | `PCI_BUSES` of the eight-card reference box |
 | `flashnext-tp8-mtp2` | Flash-Next AWQ-W4A16 | 8 x 1 (EP8) | 8 | 18098 | 262144 | 8 | MTP=2 | `PCI_BUSES` of the eight-card reference box |
+| `inkling2-hi2-tp1` | Inkling-2-Mini HI2 3.5 bpw | 1 x 1 | 1 | 18226 | 262144 | 16 | none | HI2 v4.1 A8 sdot4 MoE (`VLLM_RDNA2_HI2_ACT_MODE=a8` or `a16`), `ATTN=none`, prefix caching, 1 image/prompt |
+| `inkling2-hi2-tp1-dspark` | Inkling-2-Mini HI2 3.5 bpw | 1 x 1 | 1 | 18226 | 194000 | 16 | DSpark, 7 drafted, 2 verified (`b<=2`), off at `b>=3` | sources `inkling2-hi2-tp1`; `ADAPTIVE=1` (`MAXLEN=180000`) + optional `DRAFT_VOCAB` |
+| `inkling2-hi2-tp2` | Inkling-2-Mini HI2 3.5 bpw | 2 x 1 | 2 | 18227 | 760000 | 8 | DSpark, 7 drafted, 2 verified (`b<=2`), off at `b>=3` | HI2 v4.1 A8 sdot4 + TP=2 128-tile overlap slicing, one-shot HIP AR, `ADAPTIVE=1` (`720000`) / `DSPARK=0` (`1048576`) |
 | `inkling2-mini-tp1` | Inkling-2-Mini | 1 x 1 | 1 | 18221 | 194000 | 16 | none | `ATTN=none`, one image per prompt, `prompt-tokens-details`, no TunableOp |
 | `inkling2-mini-tp1-dspark` | Inkling-2-Mini | 1 x 1 | 1 | 18221 | 135000 | 16 | DSpark, 7 drafted, 2 verified (`b<=2`), off at `b>=3` | sources `inkling2-mini-tp1`; `ADAPTIVE=1` (`MAXLEN=125000`) + optional `DRAFT_VOCAB` built in |
 | `inkling2-mini-tp1-offload` | Inkling-2-Mini | 1 x 1 | 1 | 18221 | 65536 | 8 | none (`DSPARK=1` optional) | sources `inkling2-mini-tp1`; TP=1 MoE expert offload (`EXPERT_SLOTS=48`, 16 GiB & 32 GiB unified; `MAXLEN=450000` on 32 GiB) |
