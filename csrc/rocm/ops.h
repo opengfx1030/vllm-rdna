@@ -53,6 +53,9 @@ at::Tensor rdna_hc_up_gate_mix_prefill_i8(
     const at::Tensor& dai, const at::Tensor& w_up_i8,
     const at::Tensor& w_up_scale, const at::Tensor& xn, int64_t lora_rank,
     int64_t hc_count, const std::optional<at::Tensor>& w_colsum, bool asym);
+// int8 shadow -> fp16 weight, bit-identical to torch.mul(w, scale[:, None]).
+void dequant_i8_f16_rdna2(const at::Tensor& weight_i8, const at::Tensor& scale,
+                          at::Tensor& out);
 std::tuple<at::Tensor, at::Tensor> rdna_gemv_act(
     const at::Tensor& x, const at::Tensor& w,
     const std::optional<at::Tensor>& scale, int64_t act_cols, double act_scale,

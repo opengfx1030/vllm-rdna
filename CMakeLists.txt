@@ -1796,6 +1796,7 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
       "csrc/rocm/int8_fp16_kv_cache.cu"
       "csrc/rocm/gemm_w8a8_fp8_dense_rdna2.cu"
       "csrc/rocm/gemm_w8a8_i8_rdna2.cu"
+      "csrc/rocm/dequant_i8_f16_rdna2.cu"
       "csrc/rocm/moe_q_gemm_rdna2.cu"
       "csrc/rocm/moe_w4a8_rdna2.cu"
       "csrc/rocm/gdn_decode_rdna2.cu"
