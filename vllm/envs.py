@@ -194,6 +194,7 @@ if TYPE_CHECKING:
     # environment before the process starts. The gfx950 device-length-aware
     # kernels are not covered.
     VLLM_RDNA2_MOE_DETERMINISTIC: bool = False
+    VLLM_RDNA_HOST_AR: bool = False
     # hippihx V1 consume (github.com/BlivionIaG/hippihx). Off by default.
     VLLM_HIPPIHX: bool = False
     VLLM_HIPPIHX_LIB: str | None = None
@@ -1630,6 +1631,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # VLLM_RDNA_AR_PACE, VLLM_RDNA_AR_VEC, VLLM_RDNA_AR_WAIT_MS. A wedge writes
     # $VLLM_CACHE_ROOT/rdna_ar_wedged.
     "VLLM_RDNA_AR": lambda: os.getenv("VLLM_RDNA_AR", "0").strip().lower() or "0",
+    # gfx10x rank-ordered all-reduce through host memory for TP groups without
+    # GPU P2P (vllm/distributed/device_communicators/rdna_host_all_reduce.py).
+    # Default off. "1" takes the fp32/bf16/fp16 messages rdna_ar does not, up
+    # to VLLM_RDNA_HOST_AR_SLOT_MB (32); deterministic, not bit-equal to RCCL.
+    # Related: VLLM_RDNA_HOST_AR_TIMEOUT_S (600), VLLM_RDNA_HOST_AR_BLOCKS (72).
+    "VLLM_RDNA_HOST_AR": lambda: os.getenv("VLLM_RDNA_HOST_AR", "0").strip() == "1",
     # Hierarchical rdna_ar for a group that spans two PCIe switch islands of
     # equal size (TP8 on 2 x 4 V620). "auto" (default) turns it on for a group
     # of 8 ranks that forms two equal islands and is silent elsewhere; "1" turns

@@ -280,6 +280,18 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "-> Tensor");
   rocm_ops.impl("rdna_se_down_gated", torch::kCUDA, &rdna_se_down_gated);
 
+  // Rank-ordered all-reduce through host memory for TP groups without P2P.
+  rocm_ops.def("rdna_host_ar_register(int addr, int size) -> int",
+               &rdna_host_ar_register);
+  rocm_ops.def("rdna_host_ar_unregister(int addr) -> ()",
+               &rdna_host_ar_unregister);
+  rocm_ops.def(
+      "rdna_host_ar_all_reduce(Tensor value, int seg_dev, int slot_bytes, "
+      "int rank, int world, Tensor(a!) seq, Tensor(b!) err, int budget, "
+      "int blocks) -> Tensor");
+  rocm_ops.impl("rdna_host_ar_all_reduce", torch::kCUDA,
+                &rdna_host_ar_all_reduce);
+
   // T44: push-based one-shot all-reduce for small TP messages on gfx1030
   rocm_ops.def(
       "rdna_ar_init(int rank, int world, Tensor device_ids, int max_bytes, "

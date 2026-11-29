@@ -117,6 +117,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         self.ca_comm: CustomAllreduce | None = None
         self.qr_comm: QuickAllReduce | None = None
         self.rdna_ar_comm = None  # T44: gfx1030 one-shot all-reduce
+        self.rdna_host_ar_comm = None  # gfx10x host-memory ordered all-reduce
         self.symm_mem_comm: SymmMemCommunicator | None = None
         self.fi_ar_comm: FlashInferAllReduce | None = None
         self.fi_pcie_ipc_ar_comm: FlashInferPcieIpcAllReduce | None = None
@@ -220,6 +221,29 @@ class CudaCommunicator(DeviceCommunicatorBase):
                         "rdna_ar: init failed (%s); using stock all-reduce", e
                     )
                     self.rdna_ar_comm = None
+        if (
+            current_platform.is_rocm()
+            and 2 <= self.world_size <= 8
+            and os.getenv("VLLM_RDNA_HOST_AR", "0") == "1"
+        ):
+            # Rank-ordered all-reduce through host memory, for TP groups
+            # without P2P. Opt-in; default off. Takes what rdna_ar does not.
+            from vllm.platforms.rocm import on_gfx10x
+
+            if on_gfx10x():
+                from vllm.distributed.device_communicators.rdna_host_all_reduce import (  # noqa: E501
+                    RdnaHostAllReduce,
+                )
+
+                try:
+                    self.rdna_host_ar_comm = RdnaHostAllReduce(
+                        group=self.cpu_group, device=self.device
+                    )
+                except Exception as e:  # noqa: BLE001
+                    logger.warning(
+                        "rdna_host_ar: init failed (%s); using stock all-reduce", e
+                    )
+                    self.rdna_host_ar_comm = None
         if (
             use_custom_allreduce
             and self.world_size > 1
@@ -422,6 +446,11 @@ class CudaCommunicator(DeviceCommunicatorBase):
         rdna_ar_comm = self.rdna_ar_comm
         if rdna_ar_comm is not None and rdna_ar_comm.should_use(input_):
             return rdna_ar_comm.all_reduce(input_)
+        # Opt-in gfx10x host-memory all-reduce (VLLM_RDNA_HOST_AR=1). Every
+        # rank sees the same tensor shape, so all ranks pick the same backend.
+        rdna_host_ar_comm = self.rdna_host_ar_comm
+        if rdna_host_ar_comm is not None and rdna_host_ar_comm.should_use(input_):
+            return rdna_host_ar_comm.all_reduce(input_)
         fi_ar_comm = self.fi_ar_comm
         use_fi_ar = (
             fi_ar_comm is not None

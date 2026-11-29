@@ -44,6 +44,9 @@ from vllm.distributed.aux_output_connector.worker import (
     get_aux_output_connector,
 )
 from vllm.distributed.device_communicators.rdna_all_reduce import rdna_ar_check
+from vllm.distributed.device_communicators.rdna_host_all_reduce import (
+    rdna_host_ar_check,
+)
 from vllm.distributed.parallel_state import get_dcp_group, get_pp_group
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
@@ -1906,6 +1909,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # (no sync) and fail loudly. No-op unless VLLM_RDNA_AR=1 is active.
         # Ported from leapdragon/vllm-rdna2-qwen T44b (Aron Hsiao).
         rdna_ar_check()
+        # Same for the host-memory all-reduce (VLLM_RDNA_HOST_AR=1).
+        rdna_host_ar_check()
         if phase_timer is not None and not dummy_run:
             phase_timer.begin_step()
         if sync_debug is not None and not dummy_run:

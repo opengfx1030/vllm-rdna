@@ -282,6 +282,13 @@ void paged_attention(
 
 // T44: gfx1030 push-based one-shot all-reduce (opt-in via VLLM_RDNA_AR).
 // Protocol from leapdragon/vllm-rdna2-qwen T44/T44b (Aron Hsiao).
+int64_t rdna_host_ar_register(int64_t addr, int64_t size);
+void rdna_host_ar_unregister(int64_t addr);
+torch::Tensor rdna_host_ar_all_reduce(const torch::Tensor& value,
+                                      int64_t seg_dev, int64_t slot_bytes,
+                                      int64_t rank, int64_t world,
+                                      torch::Tensor& seq, torch::Tensor& err,
+                                      int64_t budget, int64_t blocks);
 at::Tensor rdna_ar_init(int64_t rank, int64_t world,
                         const at::Tensor& device_ids, int64_t max_bytes,
                         const std::string& shm_name, int64_t gate_bytes);

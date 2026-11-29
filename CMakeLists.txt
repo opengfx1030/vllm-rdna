@@ -1738,6 +1738,7 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
     "csrc/rocm/attention_dispatch.cu"
     ${VLLM_ATTENTION_PAGED_ATTN_SRC}
     "csrc/rocm/rdna_allreduce.cu"
+    "csrc/rocm/rdna_host_allreduce.cu"
     "csrc/rocm/rdna_expert_cache.cu")
 
   # Compress the offloaded device binaries. The 9-arch release build packs
