@@ -85,14 +85,21 @@ __device__ __forceinline__ int32_t sdot4u(uint32_t a, uint32_t b, int32_t c) {
 }
 
 // ---------------------------------------------------------------------------
-// Kernel 1: Dynamic per-token symmetric INT8 quantization (fp16 -> int8 + f32)
+// Kernel 1: Dynamic per-token INT8 quantization (fp16 -> int8 + f32 scale/base)
 // 1 block (256 threads) per row m. K must be a multiple of 8 (guaranteed: %64).
 // Fast single-pass path when K <= 4096 (<= 2 uint4 loads/thread kept in regs).
+//
+// `asym` uses the row [min, max] range with a zero point so a one-sided
+// activation (the silu output) does not waste half the int8 codes; the GEMM
+// epilogue adds `a_base[m] * colsum(w)` back. Otherwise the row absmax
+// symmetric rule is used and `a_base` is zero.
 // ---------------------------------------------------------------------------
 __global__ void __launch_bounds__(256)
     w8a8_act_quant_per_token_k(const _Float16* __restrict__ x,
                                int8_t* __restrict__ a_i8,
-                               float* __restrict__ a_scale, int M, int K) {
+                               float* __restrict__ a_scale,
+                               float* __restrict__ a_base, int M, int K,
+                               bool asym) {
   const int m = blockIdx.x;
   if (m >= M) return;
   const int tid = threadIdx.x;
@@ -100,37 +107,32 @@ __global__ void __launch_bounds__(256)
   const uint4* x_row = reinterpret_cast<const uint4*>(x + (int64_t)m * K);
   uint2* out_row = reinterpret_cast<uint2*>(a_i8 + (int64_t)m * K);
 
-  float local_max = 0.0f;
+  float local_lo = 1e30f;
+  float local_hi = -1e30f;
+  auto scan = [&](const uint4& v) {
+    const __half2* h2 = reinterpret_cast<const __half2*>(&v);
+  #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      float2 f = __half22float2(h2[j]);
+      local_lo = fminf(local_lo, fminf(f.x, f.y));
+      local_hi = fmaxf(local_hi, fmaxf(f.x, f.y));
+    }
+  };
   uint4 reg_v[2];
   const bool single_pass = (nvec <= 512);
   if (single_pass) {
     if (tid < nvec) {
       reg_v[0] = x_row[tid];
-      const __half2* h2 = reinterpret_cast<const __half2*>(&reg_v[0]);
-  #pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        float2 f = __half22float2(h2[j]);
-        local_max = fmaxf(local_max, fmaxf(fabsf(f.x), fabsf(f.y)));
-      }
+      scan(reg_v[0]);
     }
     if (tid + 256 < nvec) {
       reg_v[1] = x_row[tid + 256];
-      const __half2* h2 = reinterpret_cast<const __half2*>(&reg_v[1]);
-  #pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        float2 f = __half22float2(h2[j]);
-        local_max = fmaxf(local_max, fmaxf(fabsf(f.x), fabsf(f.y)));
-      }
+      scan(reg_v[1]);
     }
   } else {
     for (int i = tid; i < nvec; i += 256) {
       uint4 v = x_row[i];
-      const __half2* h2 = reinterpret_cast<const __half2*>(&v);
-  #pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        float2 f = __half22float2(h2[j]);
-        local_max = fmaxf(local_max, fmaxf(fabsf(f.x), fabsf(f.y)));
-      }
+      scan(v);
     }
   }
 
@@ -139,27 +141,53 @@ __global__ void __launch_bounds__(256)
   const int wave = tid >> 5;
   #pragma unroll
   for (int off = 16; off > 0; off >>= 1) {
-    local_max = fmaxf(local_max, __shfl_xor(local_max, off, 32));
+    local_lo = fminf(local_lo, __shfl_xor(local_lo, off, 32));
+    local_hi = fmaxf(local_hi, __shfl_xor(local_hi, off, 32));
   }
 
+  __shared__ float smin[8];
   __shared__ float smax[8];
-  if (lane == 0) smax[wave] = local_max;
+  if (lane == 0) {
+    smin[wave] = local_lo;
+    smax[wave] = local_hi;
+  }
   __syncthreads();
 
-  float row_max = (tid < 8) ? smax[tid] : 0.0f;
+  float row_lo = (tid < 8) ? smin[tid] : 1e30f;
+  float row_hi = (tid < 8) ? smax[tid] : -1e30f;
   if (wave == 0) {
   #pragma unroll
     for (int off = 4; off > 0; off >>= 1) {
-      row_max = fmaxf(row_max, __shfl_xor(row_max, off, 32));
+      row_lo = fminf(row_lo, __shfl_xor(row_lo, off, 32));
+      row_hi = fmaxf(row_hi, __shfl_xor(row_hi, off, 32));
     }
-    if (lane == 0) smax[0] = row_max;
+    if (lane == 0) {
+      smin[0] = row_lo;
+      smax[0] = row_hi;
+    }
   }
   __syncthreads();
 
-  row_max = smax[0];
-  const float scale = (row_max > 0.0f) ? (row_max * (1.0f / 127.0f)) : 0.0f;
-  const float inv_scale = (row_max > 0.0f) ? (127.0f / row_max) : 0.0f;
-  if (tid == 0) a_scale[m] = scale;
+  row_lo = smin[0];
+  row_hi = smax[0];
+  float scale, inv_scale, shift, base;
+  if (asym) {
+    const float range = row_hi - row_lo;
+    scale = (range > 0.0f) ? (range * (1.0f / 255.0f)) : 0.0f;
+    inv_scale = (range > 0.0f) ? (255.0f / range) : 0.0f;
+    shift = -row_lo * inv_scale - 128.0f;
+    base = scale * 128.0f + row_lo;
+  } else {
+    const float amax = fmaxf(row_hi, -row_lo);
+    scale = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+    inv_scale = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    shift = 0.0f;
+    base = 0.0f;
+  }
+  if (tid == 0) {
+    a_scale[m] = scale;
+    a_base[m] = base;
+  }
 
   auto quant_store = [&](int idx, const uint4& v) {
     const __half2* h2 = reinterpret_cast<const __half2*>(&v);
@@ -168,9 +196,9 @@ __global__ void __launch_bounds__(256)
     for (int j = 0; j < 4; ++j) {
       float2 f = __half22float2(h2[j]);
       uint32_t q0 = static_cast<uint8_t>(static_cast<int8_t>(
-          max(-127, min(127, __float2int_rn(f.x * inv_scale)))));
+          max(-128, min(127, __float2int_rn(f.x * inv_scale + shift)))));
       uint32_t q1 = static_cast<uint8_t>(static_cast<int8_t>(
-          max(-127, min(127, __float2int_rn(f.y * inv_scale)))));
+          max(-128, min(127, __float2int_rn(f.y * inv_scale + shift)))));
       p[j >> 1] |= (q0 | (q1 << 8)) << ((j & 1) * 16);
     }
     out_row[idx] = make_uint2(p[0], p[1]);
@@ -196,6 +224,8 @@ template <class P>
 __global__ void __launch_bounds__(P::T)
     gemm_w8a8_i8_kernel(const char* __restrict__ A, const char* __restrict__ W,
                         const float* __restrict__ a_scale,
+                        const float* __restrict__ a_base,
+                        const int32_t* __restrict__ w_colsum,
                         const _Float16* __restrict__ w_scale,
                         const _Float16* __restrict__ bias,
                         _Float16* __restrict__ Cout, int M, int N, int K) {
@@ -352,17 +382,19 @@ __global__ void __launch_bounds__(P::T)
 
   // Epilogue: single float scale multiply + optional bias -> fp16
   if (!wave_live) return;
-  float asc[TM], wsc[TN], bi[TN];
+  float asc[TM], ab[TM], wsc[TN], bi[TN], cs[TN];
   #pragma unroll
   for (int i = 0; i < TM; ++i) {
     const int row = m0 + ty + TY * i;
     asc[i] = (row < M) ? a_scale[row] : 0.0f;
+    ab[i] = (row < M && a_base) ? a_base[row] : 0.0f;
   }
   #pragma unroll
   for (int j = 0; j < TN; ++j) {
     const int col = n0 + tx + TX * j;
     wsc[j] = (col < N) ? static_cast<float>(w_scale[col]) : 0.0f;
     bi[j] = (bias && col < N) ? static_cast<float>(bias[col]) : 0.0f;
+    cs[j] = (w_colsum && col < N) ? static_cast<float>(w_colsum[col]) : 0.0f;
   }
   #pragma unroll
   for (int i = 0; i < TM; ++i) {
@@ -373,7 +405,8 @@ __global__ void __launch_bounds__(P::T)
     for (int j = 0; j < TN; ++j) {
       const int col = n0 + tx + TX * j;
       if (col < N) {
-        float val = static_cast<float>(acc[i][j]) * asc[i] * wsc[j] + bi[j];
+        float val = static_cast<float>(acc[i][j]) * asc[i] + ab[i] * cs[j];
+        val = val * wsc[j] + bi[j];
         out_r[col] = static_cast<_Float16>(val);
       }
     }
@@ -383,12 +416,14 @@ __global__ void __launch_bounds__(P::T)
 #else  // non-RDNA2 device pass: signature parity, empty body.
 
 __global__ void __launch_bounds__(256)
-    w8a8_act_quant_per_token_k(const _Float16*, int8_t*, float*, int, int) {}
+    w8a8_act_quant_per_token_k(const _Float16*, int8_t*, float*, float*, int,
+                               int, bool) {}
 
 template <class P>
 __global__ void __launch_bounds__(P::T)
-    gemm_w8a8_i8_kernel(const char*, const char*, const float*, const _Float16*,
-                        const _Float16*, _Float16*, int, int, int) {}
+    gemm_w8a8_i8_kernel(const char*, const char*, const float*, const float*,
+                        const int32_t*, const _Float16*, const _Float16*,
+                        _Float16*, int, int, int) {}
 
 #endif  // __HIP__RDNA2_W8A8__ || !__HIP_DEVICE_COMPILE__
 
@@ -417,7 +452,7 @@ void get_scratch(int dev, int64_t M, int64_t K, torch::Tensor& a_i8,
   }
   if (s.cap_rows < M) {
     s.a_scale = torch::empty(
-        {M}, torch::TensorOptions().dtype(torch::kFloat32).device(device));
+        {2 * M}, torch::TensorOptions().dtype(torch::kFloat32).device(device));
     s.cap_rows = M;
   }
   a_i8 = s.a_i8;
@@ -426,6 +461,7 @@ void get_scratch(int dev, int64_t M, int64_t K, torch::Tensor& a_i8,
 
 template <class P>
 void launch_i8(const int8_t* A, const int8_t* W, const float* a_scale,
+               const float* a_base, const int32_t* w_colsum,
                const _Float16* w_scale, const _Float16* bias, _Float16* C,
                int64_t M, int64_t N, int64_t K, hipStream_t stream) {
   const int64_t ntm = (M + P::BM - 1) / P::BM;
@@ -433,8 +469,8 @@ void launch_i8(const int8_t* A, const int8_t* W, const float* a_scale,
   gemm_w8a8_i8_kernel<P>
       <<<dim3(static_cast<unsigned>(ntm * ntn)), dim3(P::T), 0, stream>>>(
           reinterpret_cast<const char*>(A), reinterpret_cast<const char*>(W),
-          a_scale, w_scale, bias, C, static_cast<int>(M), static_cast<int>(N),
-          static_cast<int>(K));
+          a_scale, a_base, w_colsum, w_scale, bias, C, static_cast<int>(M),
+          static_cast<int>(N), static_cast<int>(K));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -446,7 +482,9 @@ void launch_i8(const int8_t* A, const int8_t* W, const float* a_scale,
 at::Tensor gemm_w8a8_i8_rdna2(const at::Tensor& x, const at::Tensor& w_i8,
                               const at::Tensor& w_scale,
                               const std::optional<at::Tensor>& bias,
-                              int64_t design) {
+                              int64_t design,
+                              const std::optional<at::Tensor>& w_colsum,
+                              bool asym) {
   TORCH_CHECK(x.is_cuda() && w_i8.is_cuda() && w_scale.is_cuda(),
               "gemm_w8a8_i8_rdna2: tensors must be on CUDA/HIP");
   TORCH_CHECK(x.dtype() == torch::kFloat16,
@@ -466,6 +504,12 @@ at::Tensor gemm_w8a8_i8_rdna2(const at::Tensor& x, const at::Tensor& w_i8,
   TORCH_CHECK(K % 64 == 0, "gemm_w8a8_i8_rdna2: K must be a multiple of 64");
   TORCH_CHECK(M * K <= INT32_MAX && N * K <= INT32_MAX,
               "gemm_w8a8_i8_rdna2: tensor element count exceeds int32 buffer");
+  TORCH_CHECK(!asym || (w_colsum.has_value() && w_colsum->defined()),
+              "gemm_w8a8_i8_rdna2: asym needs the int8 weight column sums");
+  TORCH_CHECK(!w_colsum.has_value() || !w_colsum->defined() ||
+                  (w_colsum->dtype() == torch::kInt32 &&
+                   w_colsum->numel() == N && w_colsum->is_cuda()),
+              "gemm_w8a8_i8_rdna2: w_colsum must be int32 [N]");
 
   const at::Tensor x_c = x.contiguous();
   const at::Tensor w_c = w_i8.contiguous();
@@ -478,6 +522,12 @@ at::Tensor gemm_w8a8_i8_rdna2(const at::Tensor& x, const at::Tensor& w_i8,
     b_c = bias->contiguous();
     bias_ptr = reinterpret_cast<const _Float16*>(b_c.data_ptr());
   }
+  const int32_t* cs_ptr = nullptr;
+  at::Tensor cs_c;
+  if (asym && w_colsum.has_value() && w_colsum->defined()) {
+    cs_c = w_colsum->contiguous();
+    cs_ptr = cs_c.data_ptr<int32_t>();
+  }
 
   c10::cuda::CUDAGuard device_guard(x_c.device());
   hipStream_t stream = at::cuda::getCurrentCUDAStream().stream();
@@ -488,12 +538,14 @@ at::Tensor gemm_w8a8_i8_rdna2(const at::Tensor& x, const at::Tensor& w_i8,
   torch::Tensor a_i8, a_scale;
   vllm::gemm_w8a8_i8_rdna2::get_scratch(x_c.device().index(), M, K, a_i8,
                                         a_scale, x_c.device());
+  float* asc_ptr = a_scale.data_ptr<float>();
+  float* abase_ptr = asc_ptr + M;
 
   vllm::gemm_w8a8_i8_rdna2::w8a8_act_quant_per_token_k<<<
       dim3(static_cast<unsigned>(M)), dim3(256), 0, stream>>>(
       reinterpret_cast<const _Float16*>(x_c.data_ptr()),
-      a_i8.data_ptr<int8_t>(), a_scale.data_ptr<float>(), static_cast<int>(M),
-      static_cast<int>(K));
+      a_i8.data_ptr<int8_t>(), asc_ptr, abase_ptr, static_cast<int>(M),
+      static_cast<int>(K), asym);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 
   int pick = static_cast<int>(design);
@@ -508,22 +560,26 @@ at::Tensor gemm_w8a8_i8_rdna2(const at::Tensor& x, const at::Tensor& w_i8,
 
   const int8_t* a_ptr = a_i8.data_ptr<int8_t>();
   const int8_t* w_ptr = w_c.data_ptr<int8_t>();
-  const float* asc_ptr = a_scale.data_ptr<float>();
   const _Float16* wsc_ptr = reinterpret_cast<const _Float16*>(s_c.data_ptr());
+  const float* gemm_abase = asym ? abase_ptr : nullptr;
   _Float16* out_ptr = reinterpret_cast<_Float16*>(out.data_ptr());
 
   if (pick == 1) {
     vllm::gemm_w8a8_i8_rdna2::launch_i8<vllm::gemm_w8a8_i8_rdna2::D4_I8>(
-        a_ptr, w_ptr, asc_ptr, wsc_ptr, bias_ptr, out_ptr, M, N, K, stream);
+        a_ptr, w_ptr, asc_ptr, gemm_abase, cs_ptr, wsc_ptr, bias_ptr, out_ptr,
+        M, N, K, stream);
   } else if (pick == 2) {
     vllm::gemm_w8a8_i8_rdna2::launch_i8<vllm::gemm_w8a8_i8_rdna2::D6_I8>(
-        a_ptr, w_ptr, asc_ptr, wsc_ptr, bias_ptr, out_ptr, M, N, K, stream);
+        a_ptr, w_ptr, asc_ptr, gemm_abase, cs_ptr, wsc_ptr, bias_ptr, out_ptr,
+        M, N, K, stream);
   } else if (pick == 3) {
     vllm::gemm_w8a8_i8_rdna2::launch_i8<vllm::gemm_w8a8_i8_rdna2::D7_I8>(
-        a_ptr, w_ptr, asc_ptr, wsc_ptr, bias_ptr, out_ptr, M, N, K, stream);
+        a_ptr, w_ptr, asc_ptr, gemm_abase, cs_ptr, wsc_ptr, bias_ptr, out_ptr,
+        M, N, K, stream);
   } else {
     vllm::gemm_w8a8_i8_rdna2::launch_i8<vllm::gemm_w8a8_i8_rdna2::D1_I8>(
-        a_ptr, w_ptr, asc_ptr, wsc_ptr, bias_ptr, out_ptr, M, N, K, stream);
+        a_ptr, w_ptr, asc_ptr, gemm_abase, cs_ptr, wsc_ptr, bias_ptr, out_ptr,
+        M, N, K, stream);
   }
   return out;
 }
@@ -549,7 +605,8 @@ __device__ __forceinline__ float hc_sigmoid_f(float x) {
 __global__ void __launch_bounds__(128)
     hc_silu_quant_k(const _Float16* __restrict__ dai, int ld_dai,
                     int8_t* __restrict__ lora_i8,
-                    float* __restrict__ lora_scale, int M, int R) {
+                    float* __restrict__ lora_scale,
+                    float* __restrict__ lora_base, int M, int R, bool asym) {
   const int m = blockIdx.x;
   if (m >= M) return;
   const int tid = threadIdx.x;
@@ -557,24 +614,29 @@ __global__ void __launch_bounds__(128)
   const _Float16* row_in = dai + (int64_t)m * ld_dai;
   uint2* row_out = reinterpret_cast<uint2*>(lora_i8 + (int64_t)m * R);
 
-  float local_max = 0.0f;
+  float local_lo = 1e30f;
+  float local_hi = -1e30f;
   float reg_y[8];
   const bool single_pass = (nvec <= 128);
+  auto scan = [&](const uint4& v) {
+    const __half2* h2 = reinterpret_cast<const __half2*>(&v);
+  #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      float2 f = __half22float2(h2[j]);
+      float x0 = f.x * 0.25f;
+      float x1 = f.y * 0.25f;
+      float y0 = x0 * hc_sigmoid_f(x0);
+      float y1 = x1 * hc_sigmoid_f(x1);
+      reg_y[2 * j + 0] = y0;
+      reg_y[2 * j + 1] = y1;
+      local_lo = fminf(local_lo, fminf(y0, y1));
+      local_hi = fmaxf(local_hi, fmaxf(y0, y1));
+    }
+  };
   if (single_pass) {
     if (tid < nvec) {
       uint4 v = reinterpret_cast<const uint4*>(row_in)[tid];
-      const __half2* h2 = reinterpret_cast<const __half2*>(&v);
-  #pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        float2 f = __half22float2(h2[j]);
-        float x0 = f.x * 0.25f;
-        float x1 = f.y * 0.25f;
-        float y0 = x0 * hc_sigmoid_f(x0);
-        float y1 = x1 * hc_sigmoid_f(x1);
-        reg_y[2 * j + 0] = y0;
-        reg_y[2 * j + 1] = y1;
-        local_max = fmaxf(local_max, fmaxf(fabsf(y0), fabsf(y1)));
-      }
+      scan(v);
     }
   } else {
     for (int i = tid; i < nvec; i += 128) {
@@ -587,7 +649,8 @@ __global__ void __launch_bounds__(128)
         float x1 = f.y * 0.25f;
         float y0 = x0 * hc_sigmoid_f(x0);
         float y1 = x1 * hc_sigmoid_f(x1);
-        local_max = fmaxf(local_max, fmaxf(fabsf(y0), fabsf(y1)));
+        local_lo = fminf(local_lo, fminf(y0, y1));
+        local_hi = fmaxf(local_hi, fmaxf(y0, y1));
       }
     }
   }
@@ -595,35 +658,66 @@ __global__ void __launch_bounds__(128)
   const int lane = tid & 31;
   const int wave = tid >> 5;
   #pragma unroll
-  for (int off = 16; off > 0; off >>= 1)
-    local_max = fmaxf(local_max, __shfl_xor(local_max, off, 32));
+  for (int off = 16; off > 0; off >>= 1) {
+    local_lo = fminf(local_lo, __shfl_xor(local_lo, off, 32));
+    local_hi = fmaxf(local_hi, __shfl_xor(local_hi, off, 32));
+  }
+  __shared__ float smin[4];
   __shared__ float smax[4];
-  if (lane == 0) smax[wave] = local_max;
+  if (lane == 0) {
+    smin[wave] = local_lo;
+    smax[wave] = local_hi;
+  }
   __syncthreads();
-  float row_max = (tid < 4) ? smax[tid] : 0.0f;
+  float row_lo = (tid < 4) ? smin[tid] : 1e30f;
+  float row_hi = (tid < 4) ? smax[tid] : -1e30f;
   if (wave == 0) {
-    row_max = fmaxf(row_max, __shfl_xor(row_max, 2, 32));
-    row_max = fmaxf(row_max, __shfl_xor(row_max, 1, 32));
-    if (lane == 0) smax[0] = row_max;
+    row_lo = fminf(row_lo, __shfl_xor(row_lo, 2, 32));
+    row_lo = fminf(row_lo, __shfl_xor(row_lo, 1, 32));
+    row_hi = fmaxf(row_hi, __shfl_xor(row_hi, 2, 32));
+    row_hi = fmaxf(row_hi, __shfl_xor(row_hi, 1, 32));
+    if (lane == 0) {
+      smin[0] = row_lo;
+      smax[0] = row_hi;
+    }
   }
   __syncthreads();
 
-  row_max = smax[0];
-  const float scale = (row_max > 0.0f) ? (row_max * (1.0f / 127.0f)) : 0.0f;
-  const float inv_scale = (row_max > 0.0f) ? (127.0f / row_max) : 0.0f;
-  if (tid == 0) lora_scale[m] = scale;
+  row_lo = smin[0];
+  row_hi = smax[0];
+  float scale, inv_scale, shift, base;
+  if (asym) {
+    const float range = row_hi - row_lo;
+    scale = (range > 0.0f) ? (range * (1.0f / 255.0f)) : 0.0f;
+    inv_scale = (range > 0.0f) ? (255.0f / range) : 0.0f;
+    shift = -row_lo * inv_scale - 128.0f;
+    base = scale * 128.0f + row_lo;
+  } else {
+    const float amax = fmaxf(row_hi, -row_lo);
+    scale = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+    inv_scale = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    shift = 0.0f;
+    base = 0.0f;
+  }
+  if (tid == 0) {
+    lora_scale[m] = scale;
+    lora_base[m] = base;
+  }
+
+  auto quant_store = [&](uint32_t q[2], int j, float y0, float y1) {
+    uint32_t q0 = static_cast<uint8_t>(static_cast<int8_t>(
+        max(-128, min(127, __float2int_rn(y0 * inv_scale + shift)))));
+    uint32_t q1 = static_cast<uint8_t>(static_cast<int8_t>(
+        max(-128, min(127, __float2int_rn(y1 * inv_scale + shift)))));
+    q[j >> 1] |= (q0 | (q1 << 8)) << ((j & 1) * 16);
+  };
 
   if (single_pass) {
     if (tid < nvec) {
       uint32_t p[2] = {0u, 0u};
   #pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        uint32_t q0 = static_cast<uint8_t>(static_cast<int8_t>(
-            max(-127, min(127, __float2int_rn(reg_y[2 * j + 0] * inv_scale)))));
-        uint32_t q1 = static_cast<uint8_t>(static_cast<int8_t>(
-            max(-127, min(127, __float2int_rn(reg_y[2 * j + 1] * inv_scale)))));
-        p[j >> 1] |= (q0 | (q1 << 8)) << ((j & 1) * 16);
-      }
+      for (int j = 0; j < 4; ++j)
+        quant_store(p, j, reg_y[2 * j + 0], reg_y[2 * j + 1]);
       row_out[tid] = make_uint2(p[0], p[1]);
     }
   } else {
@@ -638,11 +732,7 @@ __global__ void __launch_bounds__(128)
         float x1 = f.y * 0.25f;
         float y0 = x0 * hc_sigmoid_f(x0);
         float y1 = x1 * hc_sigmoid_f(x1);
-        uint32_t q0 = static_cast<uint8_t>(static_cast<int8_t>(
-            max(-127, min(127, __float2int_rn(y0 * inv_scale)))));
-        uint32_t q1 = static_cast<uint8_t>(static_cast<int8_t>(
-            max(-127, min(127, __float2int_rn(y1 * inv_scale)))));
-        p[j >> 1] |= (q0 | (q1 << 8)) << ((j & 1) * 16);
+        quant_store(p, j, y0, y1);
       }
       row_out[i] = make_uint2(p[0], p[1]);
     }
@@ -653,8 +743,10 @@ __global__ void __launch_bounds__(128)
 // TY=16, TM=8 -> BM=128; TX=16, HH=2 -> BH=32, BN=128; kKT=64 int8 (16 dwords).
 __global__ void __launch_bounds__(256) hc_up_mix_prefill_i8_k(
     const int8_t* __restrict__ lora_i8, const float* __restrict__ lora_scale,
-    const int8_t* __restrict__ w_up_i8, const _Float16* __restrict__ w_up_scale,
-    const half* __restrict__ xn, half* __restrict__ out, int M, int H, int R) {
+    const float* __restrict__ lora_base, const int8_t* __restrict__ w_up_i8,
+    const int32_t* __restrict__ w_colsum,
+    const _Float16* __restrict__ w_up_scale, const half* __restrict__ xn,
+    half* __restrict__ out, int M, int H, int R) {
   constexpr int kHC = 4;
   constexpr int kThreads = 256;
   constexpr int TY = 16, TM = 8, HH = 2;
@@ -764,25 +856,30 @@ __global__ void __launch_bounds__(256) hc_up_mix_prefill_i8_k(
 
   // Epilogue: dequant -> sigmoid -> gated mean over 4 HC streams
   const int h = h0 + tx * HH;
-  float wsc[kHC][HH];
+  float wsc[kHC][HH], cs[kHC][HH];
   #pragma unroll
   for (int c = 0; c < kHC; ++c) {
     wsc[c][0] = static_cast<float>(w_up_scale[c * H + h + 0]);
     wsc[c][1] = static_cast<float>(w_up_scale[c * H + h + 1]);
+    cs[c][0] = w_colsum ? static_cast<float>(w_colsum[c * H + h + 0]) : 0.0f;
+    cs[c][1] = w_colsum ? static_cast<float>(w_colsum[c * H + h + 1]) : 0.0f;
   }
   #pragma unroll
   for (int i = 0; i < TM; ++i) {
     const int row = m0 + ty * TM + i;
     if (row >= M) continue;
     const float asc = lora_scale[row];
+    const float ab = lora_base ? lora_base[row] : 0.0f;
     const half* xr = xn + (size_t)row * HCH + h;
     float mix0 = 0.0f, mix1 = 0.0f;
   #pragma unroll
     for (int c = 0; c < kHC; ++c) {
       const float2 xv =
           __half22float2(*reinterpret_cast<const half2*>(xr + c * H));
-      const float g0 = static_cast<float>(acc[i][c][0]) * asc * wsc[c][0];
-      const float g1 = static_cast<float>(acc[i][c][1]) * asc * wsc[c][1];
+      const float g0 =
+          (static_cast<float>(acc[i][c][0]) * asc + ab * cs[c][0]) * wsc[c][0];
+      const float g1 =
+          (static_cast<float>(acc[i][c][1]) * asc + ab * cs[c][1]) * wsc[c][1];
       mix0 += hc_sigmoid_f(g0) * xv.x;
       mix1 += hc_sigmoid_f(g1) * xv.y;
     }
@@ -794,23 +891,23 @@ __global__ void __launch_bounds__(256) hc_up_mix_prefill_i8_k(
 #else  // non-RDNA2 device pass: signature parity, empty body.
 
 __global__ void __launch_bounds__(128)
-    hc_silu_quant_k(const _Float16*, int, int8_t*, float*, int, int) {}
+    hc_silu_quant_k(const _Float16*, int, int8_t*, float*, float*, int, int,
+                    bool) {}
 
 __global__ void __launch_bounds__(256)
-    hc_up_mix_prefill_i8_k(const int8_t*, const float*, const int8_t*,
-                           const _Float16*, const half*, half*, int, int, int) {
-}
+    hc_up_mix_prefill_i8_k(const int8_t*, const float*, const float*,
+                           const int8_t*, const int32_t*, const _Float16*,
+                           const half*, half*, int, int, int) {}
 
 #endif  // __HIP__RDNA2_W8A8__ || !__HIP_DEVICE_COMPILE__
 
 }  // namespace gemm_w8a8_i8_rdna2
 }  // namespace vllm
 
-at::Tensor rdna_hc_up_gate_mix_prefill_i8(const at::Tensor& dai,
-                                          const at::Tensor& w_up_i8,
-                                          const at::Tensor& w_up_scale,
-                                          const at::Tensor& xn,
-                                          int64_t lora_rank, int64_t hc_count) {
+at::Tensor rdna_hc_up_gate_mix_prefill_i8(
+    const at::Tensor& dai, const at::Tensor& w_up_i8,
+    const at::Tensor& w_up_scale, const at::Tensor& xn, int64_t lora_rank,
+    int64_t hc_count, const std::optional<at::Tensor>& w_colsum, bool asym) {
   TORCH_CHECK(hc_count == 4, "rdna_hc_up_gate_mix_prefill_i8: hc_count == 4");
   TORCH_CHECK(dai.dtype() == torch::kFloat16 && xn.dtype() == torch::kFloat16,
               "rdna_hc_up_gate_mix_prefill_i8: dai and xn must be fp16");
@@ -821,6 +918,7 @@ at::Tensor rdna_hc_up_gate_mix_prefill_i8(const at::Tensor& dai,
   const int64_t ld_dai = dai.stride(0);
   const int64_t R = lora_rank;
   const int64_t H = xn.size(1) / hc_count;
+  const int64_t N = w_up_i8.size(0);
   TORCH_CHECK(R % 64 == 0 && H % 32 == 0,
               "rdna_hc_up_gate_mix_prefill_i8: R%64==0, H%32==0");
   TORCH_CHECK(dai.dim() == 2 && dai.stride(1) == 1 && ld_dai % 8 == 0,
@@ -830,6 +928,13 @@ at::Tensor rdna_hc_up_gate_mix_prefill_i8(const at::Tensor& dai,
                   w_up_scale.is_contiguous(),
               "rdna_hc_up_gate_mix_prefill_i8: xn, w_up_i8, w_up_scale must be "
               "contiguous");
+  TORCH_CHECK(!asym || (w_colsum.has_value() && w_colsum->defined()),
+              "rdna_hc_up_gate_mix_prefill_i8: asym needs the weight column "
+              "sums");
+  TORCH_CHECK(!w_colsum.has_value() || !w_colsum->defined() ||
+                  (w_colsum->dtype() == torch::kInt32 &&
+                   w_colsum->numel() == N && w_colsum->is_cuda()),
+              "rdna_hc_up_gate_mix_prefill_i8: w_colsum must be int32 [N]");
 
   using namespace vllm::gemm_w8a8_i8_rdna2;
   c10::cuda::CUDAGuard device_guard(dai.device());
@@ -838,20 +943,30 @@ at::Tensor rdna_hc_up_gate_mix_prefill_i8(const at::Tensor& dai,
   at::Tensor out = at::empty({M, H}, xn.options());
   if (M == 0) return out;
 
+  const int32_t* cs_ptr = nullptr;
+  at::Tensor cs_c;
+  if (asym && w_colsum.has_value() && w_colsum->defined()) {
+    cs_c = w_colsum->contiguous();
+    cs_ptr = cs_c.data_ptr<int32_t>();
+  }
+
   torch::Tensor lora_i8, lora_scale;
   get_scratch(dai.device().index(), M, R, lora_i8, lora_scale, dai.device());
+  float* lsc_ptr = lora_scale.data_ptr<float>();
+  float* lbase_ptr = lsc_ptr + M;
 
   hc_silu_quant_k<<<dim3(static_cast<unsigned>(M)), dim3(128), 0, stream>>>(
       reinterpret_cast<const _Float16*>(dai.data_ptr()),
-      static_cast<int>(ld_dai), lora_i8.data_ptr<int8_t>(),
-      lora_scale.data_ptr<float>(), static_cast<int>(M), static_cast<int>(R));
+      static_cast<int>(ld_dai), lora_i8.data_ptr<int8_t>(), lsc_ptr, lbase_ptr,
+      static_cast<int>(M), static_cast<int>(R), asym);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 
+  const float* mix_lbase = asym ? lbase_ptr : nullptr;
   const dim3 grid(static_cast<unsigned>(H / 32),
                   static_cast<unsigned>((M + 127) / 128));
   hc_up_mix_prefill_i8_k<<<grid, dim3(256), 0, stream>>>(
-      lora_i8.data_ptr<int8_t>(), lora_scale.data_ptr<float>(),
-      w_up_i8.data_ptr<int8_t>(),
+      lora_i8.data_ptr<int8_t>(), lsc_ptr, mix_lbase,
+      w_up_i8.data_ptr<int8_t>(), cs_ptr,
       reinterpret_cast<const _Float16*>(w_up_scale.data_ptr()),
       reinterpret_cast<const half*>(xn.data_ptr()),
       reinterpret_cast<half*>(out.data_ptr()), static_cast<int>(M),

@@ -183,6 +183,8 @@ class GatedResidual(nn.Module):
                 getattr(up, "weight_i8_scale", None),
                 self.hc_lowrank,
                 self.hc_count,
+                getattr(lin, "weight_i8_colsum", None),
+                getattr(up, "weight_i8_colsum", None),
             )
             injection = inj if self.use_combine else None
             if os.environ.get("VLLM_HC_NAN_DEBUG") == "1" and not (
@@ -267,6 +269,8 @@ class GatedResidual(nn.Module):
                 getattr(up, "weight_i8_scale", None),
                 self.hc_lowrank,
                 self.hc_count,
+                getattr(lin, "weight_i8_colsum", None),
+                getattr(up, "weight_i8_colsum", None),
             )
             injection = inj if self.use_combine else None
             if os.environ.get("VLLM_HC_NAN_DEBUG") == "1" and not (

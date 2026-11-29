@@ -169,6 +169,8 @@ class Qwen2MoeMLP(nn.Module):
                 getattr(d, "weight_i8", None),
                 getattr(d, "weight_i8_scale", None),
                 e.weight.reshape(-1),
+                getattr(g, "weight_i8_colsum", None),
+                getattr(d, "weight_i8_colsum", None),
             )
             if d.reduce_results and d.tp_size > 1:
                 out = tensor_model_parallel_all_reduce(out)

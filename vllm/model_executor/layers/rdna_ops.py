@@ -36,6 +36,12 @@ _W8A8_PREFILL_MIN = int(os.environ.get("VLLM_RDNA_DENSE_W8A8_MIN_ROWS", "64") or
 _W8A8_PREFILL_EN = os.environ.get("VLLM_RDNA_DENSE_W8A8_PREFILL", "0") == "1"
 _HC_W8A8_DOWN_EN = os.environ.get("VLLM_RDNA_HC_W8A8_DOWN", "0") == "1"
 _HC_W8A8_UP_EN = os.environ.get("VLLM_RDNA_HC_W8A8_UP", "0") == "1"
+# Dynamic per-token int8 activation scale. Asymmetric (row min/max + zero point,
+# added back through the int8 weight column sum) by default; set to 0 for the old
+# symmetric absmax rule. Only the prefill activation quantizer is affected.
+_W8A8_ASYM = os.environ.get("VLLM_RDNA_W8A8_ASYM", "1") != "0"
+_hc_up_asym = os.environ.get("VLLM_RDNA_HC_W8A8_UP_ASYM")
+_HC_UP_ASYM = _W8A8_ASYM if _hc_up_asym is None else _hc_up_asym != "0"
 _W8A8_PREFILL_AVAIL: bool | None = None
 
 
@@ -90,6 +96,7 @@ def _rdna_dense_gemm(
     weight_i8: torch.Tensor,
     scale: torch.Tensor,
     bias: torch.Tensor | None,
+    colsum: torch.Tensor | None = None,
 ) -> torch.Tensor:
     n = _ntok(x)
     if 0 < n <= _DECODE_I8_MAX and x.dtype == torch.float16:
@@ -102,7 +109,14 @@ def _rdna_dense_gemm(
         from vllm import _custom_ops as ops
 
         x2 = x.reshape(-1, x.size(-1)).contiguous()
-        out = ops.gemm_w8a8_i8_rdna2(x2, weight_i8, scale, bias)
+        out = ops.gemm_w8a8_i8_rdna2(
+            x2,
+            weight_i8,
+            scale,
+            bias,
+            w_colsum=colsum,
+            asym=_W8A8_ASYM and colsum is not None,
+        )
         return out.reshape(*x.shape[:-1], weight_i8.shape[0])
     from vllm.model_executor.layers.rdna_dense_int8 import is_released, linear_released
 
@@ -111,7 +125,7 @@ def _rdna_dense_gemm(
     return F.linear(x, weight, bias)
 
 
-def _rdna_dense_gemm_fake(x, weight, weight_i8, scale, bias):
+def _rdna_dense_gemm_fake(x, weight, weight_i8, scale, bias, colsum=None):
     return x.new_empty((*x.shape[:-1], weight_i8.shape[0]))
 
 
@@ -131,6 +145,8 @@ def _rdna_hc_mix(
     s_up: torch.Tensor | None,
     lora_rank: int,
     hc_count: int,
+    w_down_colsum: torch.Tensor | None = None,
+    w_up_colsum: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Returns (block_input [M, H], injection [M, n_inj]).
 
@@ -167,7 +183,14 @@ def _rdna_hc_mix(
     ):
         from vllm import _custom_ops as ops
 
-        dai = ops.gemm_w8a8_i8_rdna2(xn, w_down_i8, s_down, None)
+        dai = ops.gemm_w8a8_i8_rdna2(
+            xn,
+            w_down_i8,
+            s_down,
+            None,
+            w_colsum=w_down_colsum,
+            asym=_W8A8_ASYM and w_down_colsum is not None,
+        )
         if (
             _HC_W8A8_UP_EN
             and w_up_i8 is not None
@@ -182,7 +205,14 @@ def _rdna_hc_mix(
             and dai.stride(0) % 8 == 0
         ):
             block_input = ops.rdna_hc_up_gate_mix_prefill_i8(
-                dai, w_up_i8, s_up, xn, lora_rank, hc_count
+                dai,
+                w_up_i8,
+                s_up,
+                xn,
+                lora_rank,
+                hc_count,
+                w_colsum=w_up_colsum,
+                asym=_HC_UP_ASYM and w_up_colsum is not None,
             )
         else:
             w_up = weight_for_gemm(w_up, w_up_i8, s_up)
@@ -311,7 +341,17 @@ def _linear_padded_m(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
 
 
 def _rdna_hc_mix_fake(
-    xn, w_down, w_down_i8, s_down, w_up, w_up_i8, s_up, lora_rank, hc_count
+    xn,
+    w_down,
+    w_down_i8,
+    s_down,
+    w_up,
+    w_up_i8,
+    s_up,
+    lora_rank,
+    hc_count,
+    w_down_colsum=None,
+    w_up_colsum=None,
 ):
     m = xn.shape[0]
     n_down = w_down_i8.shape[0] if w_down_i8 is not None else w_down.shape[0]
@@ -331,6 +371,8 @@ def _rdna_shared_expert(
     w2_i8: torch.Tensor | None,
     s2: torch.Tensor | None,
     w_gate: torch.Tensor,
+    w1_colsum: torch.Tensor | None = None,
+    w2_colsum: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Per-rank partial of sigmoid(w_gate.x) * down(silu(gate)*up); caller reduces."""
     n = _ntok(x)
@@ -374,10 +416,24 @@ def _rdna_shared_expert(
         from vllm import _custom_ops as ops
 
         x2 = x.reshape(-1, x.size(-1)).contiguous()
-        gu = ops.gemm_w8a8_i8_rdna2(x2, w1_i8, s1, None)
+        gu = ops.gemm_w8a8_i8_rdna2(
+            x2,
+            w1_i8,
+            s1,
+            None,
+            w_colsum=w1_colsum,
+            asym=_W8A8_ASYM and w1_colsum is not None,
+        )
         half = gu.shape[-1] // 2
         act = (F.silu(gu[..., :half]) * gu[..., half:]).contiguous()
-        out = ops.gemm_w8a8_i8_rdna2(act, w2_i8, s2, None)
+        out = ops.gemm_w8a8_i8_rdna2(
+            act,
+            w2_i8,
+            s2,
+            None,
+            w_colsum=w2_colsum,
+            asym=_W8A8_ASYM and w2_colsum is not None,
+        )
         out = out.reshape(*x.shape[:-1], out.shape[-1])
         return torch.sigmoid(F.linear(x, w_gate.reshape(1, -1))) * out
     from vllm.model_executor.layers.rdna_dense_int8 import weight_for_gemm
@@ -391,7 +447,9 @@ def _rdna_shared_expert(
     return torch.sigmoid(F.linear(x, w_gate.reshape(1, -1))) * out
 
 
-def _rdna_shared_expert_fake(x, w1, w1_i8, s1, w2, w2_i8, s2, w_gate):
+def _rdna_shared_expert_fake(
+    x, w1, w1_i8, s1, w2, w2_i8, s2, w_gate, w1_colsum=None, w2_colsum=None
+):
     n_out = w2_i8.shape[0] if w2_i8 is not None else w2.shape[0]
     return x.new_empty((*x.shape[:-1], n_out))
 

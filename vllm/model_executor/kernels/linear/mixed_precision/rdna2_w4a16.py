@@ -267,6 +267,10 @@ def _awq_w8a8_prefill_min() -> int:
     return int(os.environ.get("VLLM_RDNA_DENSE_W8A8_MIN_ROWS", "33") or 33)
 
 
+def _awq_w8a8_asym() -> bool:
+    return os.environ.get("VLLM_RDNA_W8A8_ASYM", "1") != "0"
+
+
 def _has_awq_w8a8_ops() -> bool:
     return (
         hasattr(torch.ops, "_rocm_C")
@@ -285,7 +289,7 @@ def _convert_w4_to_int8(
     group_size: int,
     zero_offset: int,
     n_chunk: int = 256,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Unpack 4-bit GPTQ/AWQ weights in chunks -> symmetric per-channel int8.
 
     Inputs:
@@ -293,7 +297,7 @@ def _convert_w4_to_int8(
       w_s:            [G, N] fp16
       w_zp:           [G, N // 8] int32
     Returns:
-      (weight_i8 [N, K] int8, scale_i8 [N] fp16)
+      (weight_i8 [N, K] int8, scale_i8 [N] fp16, colsum_i8 [N] int32)
     """
     dev = w_q_unshuffled.device
     groups = k // group_size
@@ -324,7 +328,8 @@ def _convert_w4_to_int8(
     # large-pool fragmentation does not eat into KV cache profiling headroom.
     if dev.type == "cuda":
         torch.accelerator.empty_cache()
-    return w_i8, w_i8_scale.contiguous()
+    w_i8_colsum = w_i8.sum(dim=1, dtype=torch.int32).contiguous()
+    return w_i8, w_i8_scale.contiguous(), w_i8_colsum
 
 
 def _rdna2_awq_w8a8_only_gemm(
@@ -332,13 +337,21 @@ def _rdna2_awq_w8a8_only_gemm(
     w_i8: torch.Tensor,
     w_i8_scale: torch.Tensor,
     bias: torch.Tensor | None = None,
+    w_i8_colsum: torch.Tensor | None = None,
 ) -> torch.Tensor:
     m = x_2d.size(0)
     x_c = x_2d.contiguous()
     if 0 < m <= _awq_w8a8_decode_max():
         return ops.gemv_i8_rdna2(x_c, w_i8, w_i8_scale, bias)
     if m >= _awq_w8a8_prefill_min():
-        return ops.gemm_w8a8_i8_rdna2(x_c, w_i8, w_i8_scale, bias)
+        return ops.gemm_w8a8_i8_rdna2(
+            x_c,
+            w_i8,
+            w_i8_scale,
+            bias,
+            w_colsum=w_i8_colsum,
+            asym=_awq_w8a8_asym() and w_i8_colsum is not None,
+        )
     # Between decode max and prefill min (if overridden > decode max + 1),
     # fall back cleanly via released-style dequant + linear.
     from vllm.model_executor.layers.rdna_dense_int8 import linear_released
@@ -351,6 +364,7 @@ def _rdna2_awq_w8a8_only_gemm_fake(
     w_i8: torch.Tensor,
     w_i8_scale: torch.Tensor,
     bias: torch.Tensor | None = None,
+    w_i8_colsum: torch.Tensor | None = None,
 ) -> torch.Tensor:
     return x_2d.new_empty((x_2d.size(0), w_i8.size(0)))
 
@@ -375,9 +389,17 @@ def _rdna2_awq_w8a8_prefill_gemm(
     size_bits: int,
     group_size: int,
     bias: torch.Tensor | None = None,
+    w_i8_colsum: torch.Tensor | None = None,
 ) -> torch.Tensor:
     if x_2d.size(0) >= _awq_w8a8_prefill_min():
-        return ops.gemm_w8a8_i8_rdna2(x_2d.contiguous(), w_i8, w_i8_scale, bias)
+        return ops.gemm_w8a8_i8_rdna2(
+            x_2d.contiguous(),
+            w_i8,
+            w_i8_scale,
+            bias,
+            w_colsum=w_i8_colsum,
+            asym=_awq_w8a8_asym() and w_i8_colsum is not None,
+        )
     out = _rdna2_w4a16_gemm(
         x_2d,
         w_q,
@@ -408,6 +430,7 @@ def _rdna2_awq_w8a8_prefill_gemm_fake(
     size_bits: int,
     group_size: int,
     bias: torch.Tensor | None = None,
+    w_i8_colsum: torch.Tensor | None = None,
 ) -> torch.Tensor:
     return x_2d.new_empty((x_2d.size(0), n))
 
@@ -575,7 +598,7 @@ class RDNA2W4A16LinearKernel(MPLinearKernel):
             w_s_t = getattr(layer, self.w_s_name).data
             w_zp_t = getattr(layer, self.w_zp_name).data
             zero_offset = 0 if c.weight_type == scalar_types.uint4 else 1
-            w_i8, s_i8 = _convert_w4_to_int8(
+            w_i8, s_i8, colsum_i8 = _convert_w4_to_int8(
                 w_q_unshuf,
                 w_s_t,
                 w_zp_t,
@@ -586,6 +609,7 @@ class RDNA2W4A16LinearKernel(MPLinearKernel):
             )
             layer.awq_weight_i8 = w_i8
             layer.awq_weight_i8_scale = s_i8
+            layer.awq_weight_i8_colsum = colsum_i8
 
         if awq_w8a8_mode == "only":
             # INT8 completely replaces the packed INT4 weights/scales/zeros.
@@ -635,6 +659,7 @@ class RDNA2W4A16LinearKernel(MPLinearKernel):
                 layer.awq_weight_i8,
                 layer.awq_weight_i8_scale,
                 bias,
+                getattr(layer, "awq_weight_i8_colsum", None),
             )
             return output.reshape(out_shape)
 
@@ -659,6 +684,7 @@ class RDNA2W4A16LinearKernel(MPLinearKernel):
                 c.weight_type.size_bits,
                 c.group_size,
                 bias,
+                getattr(layer, "awq_weight_i8_colsum", None),
             )
             return output.reshape(out_shape)
 
