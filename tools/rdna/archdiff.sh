@@ -4,8 +4,9 @@
 #
 # archdiff.sh: per-arch disassembly diff of the device code two revisions of
 # csrc compile to. It serves the contribution contract: for csrc changes,
-# compile for gfx90a;gfx942;gfx950;gfx1030;gfx1100;gfx1200, diff the
+# compile for gfx1030;gfx1100;gfx1200 (RDNA2/RDNA3/RDNA4), diff the
 # disassembly per function, and let only the intended functions differ.
+# Pass ARCHES=... to include non-RDNA targets when preparing upstream patches.
 # CPU only: no GPU is touched.
 #
 #   BASE=origin/rdna_extras HEAD=my-branch bash tools/rdna/archdiff.sh
@@ -49,7 +50,7 @@ with `git archive`); an existing directory is used as a source tree as it is.
 
 Environment:
   BASE, HEAD    git rev or source tree directory (required)
-  ARCHES        default "gfx90a;gfx942;gfx950;gfx1030;gfx1100;gfx1200"
+  ARCHES        default "gfx1030;gfx1100;gfx1200" (pass explicitly for gfx9xx)
   TUS           space separated repo-relative csrc files to build, instead of the
                 automatic selection (changed files + every ROCm TU including one)
   ALL           1: build every csrc TU of the ROCm targets (exclusive with TUS)
@@ -108,7 +109,7 @@ if [[ -z $BASE || -z $HEAD ]]; then
     die "BASE and HEAD are required"
 fi
 
-ARCHES=${ARCHES:-gfx90a;gfx942;gfx950;gfx1030;gfx1100;gfx1200}
+ARCHES=${ARCHES:-gfx1030;gfx1100;gfx1200}
 ARCHES=$(printf '%s' "$ARCHES" | tr ', ' ';;' | tr -s ';')
 ARCHES=${ARCHES#;}
 ARCHES=${ARCHES%;}
