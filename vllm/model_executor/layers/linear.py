@@ -258,6 +258,7 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 layer.weight_i8_scale,
                 bias,
                 getattr(layer, "weight_i8_colsum", None),
+                getattr(layer, "prefix", ""),
             )
         return self._gemm_impl(layer, x, layer.weight, bias)
 

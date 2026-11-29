@@ -99,6 +99,7 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
                 layer.weight_i8_scale,
                 bias,
                 getattr(layer, "weight_i8_colsum", None),
+                getattr(layer, "prefix", "") or "lm_head",
             )
         return dispatch_unquantized_gemm()(layer, x, layer.weight, bias)
 

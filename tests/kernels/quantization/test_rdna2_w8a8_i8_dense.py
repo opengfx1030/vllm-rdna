@@ -144,3 +144,166 @@ def test_gemm_w8a8_i8_default_is_symmetric(m: int) -> None:
     ref = _ref_gemm(x.float(), w_i8, ws, colsum, False)
     out = torch.ops._rocm_C.gemm_w8a8_i8_rdna2(x, w_i8, ws, None, -1)
     _check(out, ref)
+
+
+@pytest.mark.parametrize("m", [64, 257])
+@pytest.mark.parametrize("asym", [False, True])
+def test_gemm_w8a8_i8_channel_shift(m: int, asym: bool) -> None:
+    """Per-channel shift is folded into the epilogue bias, exactly."""
+    n, k = 384, 1024
+    w_i8, ws, colsum = _quant_weight(n, k, m + 7)
+    g = torch.Generator().manual_seed(m + 8)
+    x = torch.randn(m, k, generator=g, dtype=torch.float16).cuda()
+    z = torch.randn(k, generator=g).cuda()
+    bias = (z @ (w_i8.float() * ws.float()[:, None]).T).half()
+
+    ref = _ref_gemm((x.float() - z), w_i8, ws, colsum, asym) + bias.float()
+    out = torch.ops._rocm_C.gemm_w8a8_i8_rdna2(x, w_i8, ws, bias, -1, colsum, asym, z)
+    _check(out, ref)
+
+
+@pytest.mark.parametrize("m", [128, 257])
+def test_hc_up_channel_shift_bias(m: int) -> None:
+    hc, h, r = 4, 96, 320
+    w_i8, ws, colsum = _quant_weight(hc * h, r, m + 3)
+    g = torch.Generator().manual_seed(m + 4)
+    dai = torch.randn(m, r + 16, generator=g, dtype=torch.float16).cuda()
+    xn = torch.randn(m, hc * h, generator=g, dtype=torch.float16).cuda()
+    z = torch.randn(r, generator=g).cuda()
+    bias = torch.randn(hc * h, generator=g).cuda()
+
+    lora = torch.nn.functional.silu(dai[:, :r].float() / hc) - z
+    gate = (_ref_gemm(lora, w_i8, ws, colsum, True) + bias.float()).view(m, hc, h)
+    xv = xn.float().view(m, hc, h)
+    ref = (torch.sigmoid(gate) * xv).sum(dim=1) * (1.0 / hc)
+
+    out = torch.ops._rocm_C.rdna_hc_up_gate_mix_prefill_i8(
+        dai, w_i8, ws, xn, r, hc, colsum, True, z, bias
+    )
+    _check(out, ref)
+
+
+def test_h64_rotation_is_orthonormal() -> None:
+    from vllm.model_executor.layers.rdna_w8a8_rot import h64
+
+    g = torch.Generator().manual_seed(7)
+    x = torch.randn(5, 256, generator=g)
+    y = h64(x)
+    assert torch.allclose(y.norm(dim=1), x.norm(dim=1), atol=1e-5)
+    assert torch.allclose(h64(y), x, atol=1e-5)
+
+
+@pytest.mark.parametrize("m", [128, 257])
+def test_hc_up_rot64(m: int) -> None:
+    from vllm.model_executor.layers.rdna_w8a8_rot import h64
+
+    hc, h, r = 4, 96, 320
+    n = hc * h
+    ge = torch.Generator().manual_seed(m + 31)
+    wr = h64(torch.randn(n, r, generator=ge, dtype=torch.float16).cuda().float())
+    si = (wr.abs().amax(dim=1) / 127).clamp_min(1e-8)
+    w_i8 = torch.round(wr / si[:, None]).clamp_(-127, 127).to(torch.int8)
+    ws = si.half()
+    colsum = w_i8.sum(1, dtype=torch.int32)
+    dai = torch.randn(m, r + 16, generator=ge, dtype=torch.float16).cuda()
+    xn = torch.randn(m, n, generator=ge, dtype=torch.float16).cuda()
+
+    lora = h64(torch.nn.functional.silu(dai[:, :r].float() / hc))
+    gate = _ref_gemm(lora, w_i8, ws, colsum, True).float().view(m, hc, h)
+    ref = (torch.sigmoid(gate) * xn.float().view(m, hc, h)).sum(1) / hc
+
+    out = torch.ops._rocm_C.rdna_hc_up_gate_mix_prefill_i8(
+        dai, w_i8, ws, xn, r, hc, colsum.cuda(), True, None, None, 64
+    )
+    _check(out, ref)
+
+
+def test_rot_select() -> None:
+    """The prefill selection prefers the registered rotated copy; decode keeps
+    `weight_i8`, and an unregistered key falls back to the plain triple."""
+    from vllm.model_executor.layers import rdna_w8a8_rot as rot
+
+    plain = (
+        torch.zeros(2, dtype=torch.int8),
+        torch.zeros(2, dtype=torch.float16),
+        torch.zeros(2, dtype=torch.int32),
+    )
+    try:
+        w, s, c, r = rot.select("no.such.key", *plain)
+        assert r == 0 and w is plain[0] and s is plain[1] and c is plain[2]
+        w, s, c, r = rot.select("", *plain)
+        assert r == 0 and w is plain[0]
+
+        rotated = (
+            torch.ones(2, dtype=torch.int8),
+            torch.ones(2, dtype=torch.float16),
+            torch.ones(2, dtype=torch.int32),
+        )
+        rot.register("hc.up", *rotated)
+        w, s, c, r = rot.select("hc.up", *plain)
+        assert r == rot.ROT and w is rotated[0] and s is rotated[1]
+        assert c is rotated[2] and w is not plain[0]
+    finally:
+        rot._rot.pop("hc.up", None)
+
+
+@pytest.mark.parametrize("with_shift", [False, True])
+@pytest.mark.parametrize("r", [64, 320])
+def test_hc_up_rot_full(r: int, with_shift: bool) -> None:
+    """Sign-flipped D*H64 + cross-block Householder (rot=65) is orthogonal and
+    matches the HIP quantizer with and without calibrated channel shift."""
+    from vllm.model_executor.layers import rdna_w8a8_rot as rot
+
+    eye = torch.eye(r, dtype=torch.float32, device="cuda")
+    q = rot.rotate(eye, rot.FULL)
+    assert (q @ q.T - eye).abs().max().item() < 1e-5
+
+    m, hc, h = 64, 4, 96
+    n = hc * h
+    ge = torch.Generator().manual_seed(r + (17 if with_shift else 3))
+    w_raw = torch.randn(n, r, generator=ge, dtype=torch.float16).cuda().float()
+    wr = rot.rotate(w_raw, rot.FULL)
+    si = (wr.abs().amax(dim=1) / 127).clamp_min(1e-8)
+    w_i8 = torch.round(wr / si[:, None]).clamp_(-127, 127).to(torch.int8)
+    ws = si.half()
+    colsum = w_i8.sum(1, dtype=torch.int32)
+    dai = torch.randn(m, r + 16, generator=ge, dtype=torch.float16).cuda()
+    xn = torch.randn(m, n, generator=ge, dtype=torch.float16).cuda()
+    z = torch.randn(r, generator=ge).cuda() if with_shift else None
+    bias = torch.randn(n, generator=ge).cuda() if with_shift else None
+
+    raw_lora = torch.nn.functional.silu(dai[:, :r].float() / hc)
+    if z is not None:
+        raw_lora = raw_lora - z
+    lora = rot.rotate(raw_lora, rot.FULL)
+    gate = _ref_gemm(lora, w_i8, ws, colsum, True).float()
+    if bias is not None:
+        gate = gate + bias.float()
+    ref = (torch.sigmoid(gate.view(m, hc, h)) * xn.float().view(m, hc, h)).sum(1) / hc
+
+    out = torch.ops._rocm_C.rdna_hc_up_gate_mix_prefill_i8(
+        dai, w_i8, ws, xn, r, hc, colsum.cuda(), True, z, bias, rot.FULL
+    )
+    _check(out, ref)
+
+
+def test_hc_up_multipass_channel_shift() -> None:
+    """R > 1024 takes the two-pass quantizer; the shift must reach both passes."""
+    hc, h, r = 4, 64, 2048
+    n = hc * h
+    w_i8, ws, colsum = _quant_weight(n, r, 41)
+    g = torch.Generator().manual_seed(42)
+    dai = torch.randn(64, r + 16, generator=g, dtype=torch.float16).cuda()
+    xn = torch.randn(64, n, generator=g, dtype=torch.float16).cuda()
+    z = torch.randn(r, generator=g).cuda()
+    bias = torch.randn(n, generator=g).cuda()
+
+    lora = torch.nn.functional.silu(dai[:, :r].float() / hc) - z
+    gate = _ref_gemm(lora, w_i8, ws, colsum, True).float() + bias.float()
+    ref = torch.sigmoid(gate.view(64, hc, h)) * xn.float().view(64, hc, h)
+    ref = ref.sum(1) / hc
+
+    out = torch.ops._rocm_C.rdna_hc_up_gate_mix_prefill_i8(
+        dai, w_i8, ws, xn, r, hc, colsum, True, z, bias, 0
+    )
+    _check(out, ref)

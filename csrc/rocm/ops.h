@@ -51,11 +51,14 @@ at::Tensor gemm_w8a8_i8_rdna2(const at::Tensor& x, const at::Tensor& w_i8,
                               const std::optional<at::Tensor>& bias,
                               int64_t design,
                               const std::optional<at::Tensor>& w_colsum,
-                              bool asym);
+                              bool asym,
+                              const std::optional<at::Tensor>& shift);
 at::Tensor rdna_hc_up_gate_mix_prefill_i8(
     const at::Tensor& dai, const at::Tensor& w_up_i8,
     const at::Tensor& w_up_scale, const at::Tensor& xn, int64_t lora_rank,
-    int64_t hc_count, const std::optional<at::Tensor>& w_colsum, bool asym);
+    int64_t hc_count, const std::optional<at::Tensor>& w_colsum, bool asym,
+    const std::optional<at::Tensor>& shift,
+    const std::optional<at::Tensor>& bias, int64_t rot);
 // int8 shadow -> fp16 weight, bit-identical to torch.mul(w, scale[:, None]).
 void dequant_i8_f16_rdna2(const at::Tensor& weight_i8, const at::Tensor& scale,
                           at::Tensor& out);
