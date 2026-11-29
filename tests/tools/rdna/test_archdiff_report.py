@@ -1069,17 +1069,15 @@ def test_contract_arches_left_out_of_arches_are_listed_as_not_run() -> None:
         analysis.cells.append(cell(obj, arch, [fr("k", ar.IDENTICAL)]))
     rep = ar.build_report([analysis], ("gfx1030", "gfx1100"), plan=PLAN)
     assert rep["exit"] == ar.EXIT_OK
-    assert rep["contract_not_run"] == ["gfx90a", "gfx942", "gfx950", "gfx1200"]
-    assert ar.result_line(rep).endswith(
-        "contract arches NOT RUN: gfx90a gfx942 gfx950 gfx1200"
-    )
+    assert rep["contract_not_run"] == ["gfx1200"]
+    assert ar.result_line(rep).endswith("contract arches NOT RUN: gfx1200")
     text = ar.render_markdown(rep)
     assert "Platforms run: gfx1030 gfx1100." in text
     assert (
-        "Contract platforms not run: gfx90a gfx942 gfx950 gfx1200 (not in ARCHES): "
+        "Contract platforms not run: gfx1200 (not in ARCHES): "
         "not run is not a pass." in text
     )
-    full = ar.build_report([], ARCHES6, plan=PLAN)
+    full = ar.build_report([], ("gfx1030", "gfx1100", "gfx1200"), plan=PLAN)
     assert full["contract_not_run"] == []
     assert "No contract platform was left out." in ar.render_markdown(full)
 

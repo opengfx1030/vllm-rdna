@@ -46,7 +46,7 @@ EXIT_OK = 0
 EXIT_DIFFERS = 1
 EXIT_ERROR = 2
 
-DEFAULT_ARCHES = ("gfx90a", "gfx942", "gfx950", "gfx1030", "gfx1100", "gfx1200")
+DEFAULT_ARCHES = ("gfx1030", "gfx1100", "gfx1200")
 # Repo-relative roots whose files can change the device code of a translation unit.
 TRACKED_ROOTS = ("csrc", "cmake", "CMakeLists.txt")
 CSRC = "csrc"

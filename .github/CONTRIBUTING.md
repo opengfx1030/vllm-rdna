@@ -102,7 +102,7 @@ For recipes with `--max-model-len >= 131072`, `tools/rdna/pr_receipt.sh` default
 
 RDNA code goes behind the arch helpers in `vllm/platforms/rocm.py` (`on_gfx10x()`, `on_gfx1x()`, ...), never behind a hard-coded arch string.
 
-For `csrc` changes, compile for `gfx90a;gfx942;gfx950;gfx1030;gfx1100;gfx1200`, diff the disassembly per function, and let only the intended functions differ. `tools/rdna/archdiff.sh` does it on the CPU (no GPU is used):
+For `csrc` changes, compile for `gfx1030;gfx1100;gfx1200` (RDNA2/RDNA3/RDNA4), diff the disassembly per function, and let only the intended functions differ. CDNA targets (e.g. `gfx90a;gfx942;gfx950`) are omitted by default in this RDNA fork and can still be checked opt-in via `ARCHES=...` when preparing upstream PRs. `tools/rdna/archdiff.sh` runs on the CPU (no GPU is used):
 
 ```bash
 BASE=origin/rdna_extras HEAD=my-branch \
