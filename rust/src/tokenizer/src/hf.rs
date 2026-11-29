@@ -17,9 +17,10 @@ use tokenizers::{
 };
 use tracing::{info, warn};
 
-use crate::byte_level_decode::decode_byte_level;
+use crate::byte_level_decode::{ByteLevelVocab, decode_byte_level};
 use crate::hf::added_tokens::load_tokenizer_json_with_extra_tokens;
-use crate::{Result, Tokenizer};
+use crate::incremental::{ByteLevelDecodeStream, DecodeStream};
+use crate::{IncrementalDecoder, Result, Tokenizer};
 
 mod added_tokens;
 
@@ -28,9 +29,9 @@ static EMPTY_HF_ADDED_VOCABULARY: LazyLock<AddedVocabulary> = LazyLock::new(Adde
 enum Backend {
     Hf(Box<HfTokenizer>),
     Fastokens(Box<FastokensTokenizer>),
-    /// Fastokens tokenizer whose decoder is pure GPT-2 byte-level, so we can
-    /// bypass `Decoder::decode`'s `Vec<String>`/`join("")` assembly.
-    FastokensByteLevel(Box<FastokensTokenizer>),
+    /// Fastokens tokenizer whose decoder is pure GPT-2 byte-level, paired with
+    /// a pre-decoded byte arena for O(1) batch and streaming detokenization.
+    FastokensByteLevel(Box<FastokensTokenizer>, Arc<ByteLevelVocab>),
 }
 
 /// True if `dec` is effectively a single `ByteLevel` stage — one `ByteLevel`
@@ -219,7 +220,18 @@ impl HuggingFaceTokenizer {
                 .filter(|(token, _)| tokenizer.model().token_to_id(token).is_none())
                 .count();
         let backend = if byte_level {
-            Backend::FastokensByteLevel(Box::new(tokenizer))
+            let max_added_span = tokenizer
+                .added_tokens()
+                .into_iter()
+                .flat_map(|added_tokens| added_tokens.iter())
+                .map(|token| token.id as usize + 1)
+                .max()
+                .unwrap_or(0);
+            let total_span = tokenizer.model().vocab_size().max(max_added_span);
+            let vocab = Arc::new(ByteLevelVocab::build(total_span, |id| {
+                tokenizer.id_to_token(id).map(|tok| (tok, tokenizer.is_special_token(id)))
+            }));
+            Backend::FastokensByteLevel(Box::new(tokenizer), vocab)
         } else {
             Backend::Fastokens(Box::new(tokenizer))
         };
@@ -282,7 +294,7 @@ impl Tokenizer for HuggingFaceTokenizer {
                     .map_err(|error| backend!("encoding failed: {}", error.as_report()))?;
                 Ok(encoding.get_ids().to_vec())
             }
-            Backend::Fastokens(t) | Backend::FastokensByteLevel(t) => t
+            Backend::Fastokens(t) | Backend::FastokensByteLevel(t, _) => t
                 .encode_with_special_tokens(text, add_special_tokens)
                 .map_err(|error| backend!("encoding failed: {}", error.as_report())),
         }
@@ -292,7 +304,7 @@ impl Tokenizer for HuggingFaceTokenizer {
         match &self.backend {
             Backend::Hf(tokenizer) => encode_hf_ordinary(tokenizer, text)
                 .map_err(|error| backend!("encoding failed: {}", error.as_report())),
-            Backend::Fastokens(tokenizer) | Backend::FastokensByteLevel(tokenizer) => {
+            Backend::Fastokens(tokenizer) | Backend::FastokensByteLevel(tokenizer, _) => {
                 encode_fastokens_ordinary(tokenizer, text)
                     .map_err(|error| backend!("encoding failed: {}", error.as_report()))
             }
@@ -307,8 +319,11 @@ impl Tokenizer for HuggingFaceTokenizer {
             Backend::Fastokens(t) => t
                 .decode(token_ids, skip_special_tokens)
                 .map_err(|error| backend!("decoding failed: {}", error.as_report())),
-            Backend::FastokensByteLevel(t) => {
-                decode_fastokens_byte_level(t, token_ids, skip_special_tokens)
+            Backend::FastokensByteLevel(t, vocab) => {
+                vocab.decode(token_ids, skip_special_tokens).map_or_else(
+                    || decode_fastokens_byte_level(t, token_ids, skip_special_tokens),
+                    Ok,
+                )
             }
         }
     }
@@ -316,7 +331,7 @@ impl Tokenizer for HuggingFaceTokenizer {
     fn token_to_id(&self, token: &str) -> Option<u32> {
         match &self.backend {
             Backend::Hf(t) => t.token_to_id(token),
-            Backend::Fastokens(t) | Backend::FastokensByteLevel(t) => t.token_to_id(token),
+            Backend::Fastokens(t) | Backend::FastokensByteLevel(t, _) => t.token_to_id(token),
         }
     }
 
@@ -327,7 +342,7 @@ impl Tokenizer for HuggingFaceTokenizer {
     fn id_to_token(&self, id: u32) -> Option<String> {
         match &self.backend {
             Backend::Hf(t) => t.id_to_token(id),
-            Backend::Fastokens(t) | Backend::FastokensByteLevel(t) => {
+            Backend::Fastokens(t) | Backend::FastokensByteLevel(t, _) => {
                 t.id_to_token(id).map(ToOwned::to_owned)
             }
         }
@@ -339,6 +354,30 @@ impl Tokenizer for HuggingFaceTokenizer {
 
     fn is_special_id(&self, token_id: u32) -> bool {
         self.special_token_ids.binary_search(&token_id).is_ok()
+    }
+
+    fn create_decode_stream(
+        &self,
+        prompt_token_ids: &[u32],
+        skip_special_tokens: bool,
+        min_bytes_to_buffer: usize,
+    ) -> Box<dyn IncrementalDecoder + '_> {
+        if let Backend::FastokensByteLevel(_, vocab) = &self.backend
+            && let Some(stream) = ByteLevelDecodeStream::try_new(
+                Arc::clone(vocab),
+                prompt_token_ids,
+                skip_special_tokens,
+                min_bytes_to_buffer,
+            )
+        {
+            return Box::new(stream);
+        }
+        Box::new(DecodeStream::new(
+            self,
+            prompt_token_ids,
+            skip_special_tokens,
+            min_bytes_to_buffer,
+        ))
     }
 }
 
@@ -509,7 +548,7 @@ mod tests {
         let tokenizer = constructor(&added_path).expect("load tokenizer with added tokens");
         let added_empty = constructor(&empty_path).expect("load tokenizer with empty added tokens");
 
-        if let super::Backend::Fastokens(inner) | super::Backend::FastokensByteLevel(inner) =
+        if let super::Backend::Fastokens(inner) | super::Backend::FastokensByteLevel(inner, _) =
             &tokenizer.backend
         {
             assert_eq!(super::fastokens_fused_split(inner).is_some(), fused);
@@ -603,7 +642,7 @@ mod tests {
         let fastokens = HuggingFaceTokenizer::new_fastokens(&path).expect("load fastokens wrapper");
         assert!(matches!(
             fastokens.backend,
-            super::Backend::FastokensByteLevel(_)
+            super::Backend::FastokensByteLevel(_, _)
         ));
         let hf = HuggingFaceTokenizer::new_hf(&path).expect("load hf wrapper");
         for wrapper in [fastokens, hf] {
@@ -704,7 +743,7 @@ mod tests {
             .expect("load wrapper with fastokens backend");
         assert!(matches!(
             wrapper.backend,
-            super::Backend::Fastokens(_) | super::Backend::FastokensByteLevel(_),
+            super::Backend::Fastokens(_) | super::Backend::FastokensByteLevel(_, _),
         ));
         let special_id = wrapper.token_to_id("<|im_end|>").expect("resolve added special token id");
         assert!(wrapper.is_special_id(special_id));
@@ -841,7 +880,7 @@ mod tests {
         let wrapper = HuggingFaceTokenizer::from_fastokens_backend(tiny_byte_level_bpe());
         assert!(matches!(
             wrapper.backend,
-            super::Backend::FastokensByteLevel(_)
+            super::Backend::FastokensByteLevel(_, _)
         ));
 
         let mut stream = wrapper.create_decode_stream(&[], false, 0);
@@ -871,5 +910,151 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// Tokenizer whose vocab spans ASCII, GPT-2 space/byte tokens (including
+    /// split UTF-8 bytes of '€' and '你'), empty tokens, invalid single bytes,
+    /// special tokens, and non-GPT-2 verbatim added tokens.
+    fn rich_byte_level_bpe() -> fastokens::Tokenizer {
+        let raw = r#"{
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [
+                {"id": 0, "content": "<|endoftext|>", "single_word": false,
+                 "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 20, "content": "\n</custom_tag>", "single_word": false,
+                 "lstrip": false, "rstrip": false, "normalized": false, "special": false}
+            ],
+            "normalizer": null,
+            "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false,
+                              "trim_offsets": true, "use_regex": true},
+            "post_processor": null,
+            "decoder": {"type": "ByteLevel", "add_prefix_space": false,
+                        "trim_offsets": true, "use_regex": true},
+            "model": {
+                "type": "BPE",
+                "dropout": null,
+                "unk_token": null,
+                "continuing_subword_prefix": null,
+                "end_of_word_suffix": null,
+                "fuse_unk": false,
+                "byte_fallback": false,
+                "ignore_merges": false,
+                "vocab": {
+                    "<|endoftext|>": 0,
+                    "a": 1,
+                    "Hello": 2,
+                    "Ġworld": 3,
+                    "â": 4,
+                    "Ĥ": 5,
+                    "¬": 6,
+                    "ä": 7,
+                    "½": 8,
+                    "ł": 9,
+                    "ÿ": 10,
+                    "Ã": 11,
+                    "©": 12,
+                    "｜": 13
+                },
+                "merges": []
+            }
+        }"#;
+        let value: serde_json::Value = serde_json::from_str(raw).expect("parse tokenizer json");
+        fastokens::Tokenizer::from_json(value).expect("build rich fastokens tokenizer")
+    }
+
+    #[test]
+    fn byte_level_vocab_and_stream_match_reference_decode_stream() {
+        use crate::IncrementalDecoder as _;
+        use crate::incremental::DecodeStream;
+
+        let wrapper = HuggingFaceTokenizer::from_fastokens_backend(rich_byte_level_bpe());
+        // Include an undefined sparse gap (id 15, id 999) + special (0) +
+        // split 3-byte '€' (4,5,6) + split 3-byte '你' (7,8,9) + invalid byte
+        // 0xFF (10) + valid UTF-8 follow-up + truncated trailing UTF-8 prefix (11).
+        let prompts: &[&[u32]] = &[&[], &[2, 3], &[2, 3, 10, 1], &[11], &[11, 0], &[2, 3, 999]];
+        let generated: &[&[u32]] = &[
+            &[2, 3, 13, 0, 1],
+            &[4, 5, 6, 3, 7, 8, 9],
+            &[10, 10, 1, 0, 11, 12],
+            &[15, 0, 4, 5, 20, 999, 6, 1],
+            &[11, 0, 1],
+            &[12, 2, 11],
+        ];
+        for &prompt in prompts {
+            for &seq in generated {
+                for &skip_special in &[false, true] {
+                    assert_eq!(
+                        wrapper.decode(seq, skip_special).expect("fast decode"),
+                        DecodeStream::new(&wrapper, &[], skip_special, 0)
+                            .flush(None)
+                            .map(|_| {
+                                let mut s = DecodeStream::new(&wrapper, &[], skip_special, 0);
+                                for &id in seq {
+                                    s.push_token(id).unwrap();
+                                }
+                                s.flush(None).unwrap().1.text
+                            })
+                            .unwrap()
+                    );
+                    for &min_buf in &[0usize, 4] {
+                        let trunc_cases: &[Option<usize>] = if min_buf == 0 {
+                            &[None]
+                        } else {
+                            &[None, Some(2)]
+                        };
+                        for &trim_back in trunc_cases {
+                            let mut ref_stream =
+                                DecodeStream::new(&wrapper, prompt, skip_special, min_buf);
+                            let mut fast_stream =
+                                wrapper.create_decode_stream(prompt, skip_special, min_buf);
+
+                            let mut full_ref = String::new();
+                            let mut full_fast = String::new();
+                            for &id in seq {
+                                let r_n = ref_stream.push_token(id).expect("ref push");
+                                let f_n = fast_stream.push_token(id).expect("fast push");
+                                assert_eq!(
+                                    f_n, r_n,
+                                    "push len mismatch prompt={prompt:?} seq={seq:?} id={id} skip={skip_special}"
+                                );
+                                assert_eq!(fast_stream.output(), ref_stream.output());
+                                let r_chunk = ref_stream.next_chunk();
+                                let f_chunk = fast_stream.next_chunk();
+                                assert_eq!(
+                                    f_chunk, r_chunk,
+                                    "next_chunk mismatch prompt={prompt:?} seq={seq:?} id={id} skip={skip_special} buf={min_buf}"
+                                );
+                                if let Some(c) = r_chunk {
+                                    full_ref.push_str(&c.text);
+                                }
+                                if let Some(c) = f_chunk {
+                                    full_fast.push_str(&c.text);
+                                }
+                            }
+                            let trunc = trim_back.map(|delta| {
+                                ref_stream.output().floor_char_boundary(
+                                    ref_stream.output().len().saturating_sub(delta),
+                                )
+                            });
+                            let r_flush = ref_stream.flush(trunc).expect("ref flush");
+                            let f_flush = fast_stream.flush(trunc).expect("fast flush");
+                            assert_eq!(
+                                f_flush, r_flush,
+                                "flush mismatch prompt={prompt:?} seq={seq:?} skip={skip_special} buf={min_buf} trunc={trunc:?}"
+                            );
+                            if let Some(c) = r_flush.0 {
+                                full_ref.push_str(&c.text);
+                            }
+                            if let Some(c) = f_flush.0 {
+                                full_fast.push_str(&c.text);
+                            }
+                            assert_eq!(full_fast, full_ref);
+                        }
+                    }
+                }
+            }
+        }
     }
 }

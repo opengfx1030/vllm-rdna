@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::sync::Arc;
+
+use crate::byte_level_decode::ByteLevelVocab;
 use crate::{Result, Tokenizer};
 
 mod attribution;
@@ -256,6 +259,157 @@ impl<T: Tokenizer + ?Sized> IncrementalDecoder for DecodeStream<'_, T> {
         self.prefix.clear();
         self.prefix_index = 0;
         self.prefix_seeded = true;
+        if let Some(truncate_output_to) = truncate_output_to {
+            self.decoded.truncate(truncate_output_to);
+        }
+        Ok(self.decoded.finish())
+    }
+
+    fn output(&self) -> &str {
+        self.decoded.text()
+    }
+}
+
+/// Fast O(1) [`IncrementalDecoder`] over a pre-decoded [`ByteLevelVocab`].
+///
+/// Keeps attribution and U+FFFD pending-group splitting exact with
+/// [`DecodeStream`] while avoiding per-token string assembly, prompt `Vec<u32>`
+/// cloning, and repeated full-buffer `decode()` calls on every streamed step.
+pub(crate) struct ByteLevelDecodeStream {
+    vocab: Arc<ByteLevelVocab>,
+    skip_special_tokens: bool,
+    min_bytes_to_buffer: usize,
+    pending_bytes: Vec<u8>,
+    pending_lossy: Option<String>,
+    decoded: AttributedTextBuffer,
+}
+
+impl ByteLevelDecodeStream {
+    /// Construct a fast stream if the prompt tail lands cleanly on a UTF-8
+    /// boundary (checked in O(1) without scanning or cloning the whole prompt).
+    pub(crate) fn try_new(
+        vocab: Arc<ByteLevelVocab>,
+        prompt_token_ids: &[u32],
+        skip_special_tokens: bool,
+        min_bytes_to_buffer: usize,
+    ) -> Option<Self> {
+        if !vocab.covers_all_defined()
+            && prompt_token_ids
+                .iter()
+                .rev()
+                .take(SAFE_SUFFIX_MAX)
+                .any(|&id| (id as usize) >= vocab.len())
+        {
+            return None;
+        }
+        // Check only up to the last non-empty visible token in the prompt tail:
+        // a valid self-contained UTF-8 token can never combine with earlier bytes
+        // to leave an incomplete trailing UTF-8 sequence.
+        for &id in prompt_token_ids.iter().rev() {
+            let Some(tok) = vocab.get(id) else {
+                continue;
+            };
+            if skip_special_tokens && tok.is_special {
+                continue;
+            }
+            if tok.bytes.is_empty() {
+                continue;
+            }
+            if !tok.is_valid_utf8 {
+                return None;
+            }
+            break;
+        }
+        Some(Self {
+            vocab,
+            skip_special_tokens,
+            min_bytes_to_buffer,
+            pending_bytes: Vec::new(),
+            pending_lossy: None,
+            decoded: AttributedTextBuffer::default(),
+        })
+    }
+}
+
+impl IncrementalDecoder for ByteLevelDecodeStream {
+    fn push_token(&mut self, token_id: u32) -> Result<usize> {
+        let Some(tok) = self.vocab.get(token_id) else {
+            self.decoded.record_zero_width_token(token_id);
+            return Ok(0);
+        };
+        if self.skip_special_tokens && tok.is_special {
+            self.decoded.record_zero_width_token(token_id);
+            return Ok(0);
+        }
+        if tok.bytes.is_empty() {
+            self.decoded.record_pending_token(token_id);
+            return Ok(0);
+        }
+
+        // Fast path: no incomplete UTF-8 pending bytes and token slice is valid UTF-8.
+        if self.pending_bytes.is_empty() && tok.is_valid_utf8 {
+            let s = std::str::from_utf8(tok.bytes).expect("prevalidated UTF-8 token slice");
+            self.decoded.record_pending_token(token_id);
+            self.decoded.append_visible_text(s);
+            return Ok(s.len());
+        }
+
+        // Slow path: incomplete UTF-8 sequences or invalid byte fallback tokens.
+        self.pending_bytes.extend_from_slice(tok.bytes);
+        let lossy = String::from_utf8_lossy(&self.pending_bytes);
+        let produced_text = !lossy.is_empty() && !lossy.ends_with('\u{FFFD}');
+        if !produced_text {
+            self.decoded.record_pending_token(token_id);
+            self.pending_lossy = Some(lossy.into_owned());
+            return Ok(0);
+        }
+
+        let new_len = lossy.len();
+        let pending = self.pending_lossy.take();
+        let split = pending.as_deref().and_then(|pending_chunk| {
+            if pending_chunk.is_empty() || !lossy.starts_with(pending_chunk) {
+                return None;
+            }
+            let own = String::from_utf8_lossy(tok.bytes);
+            let independent = !own.is_empty()
+                && new_len == pending_chunk.len() + own.len()
+                && lossy.ends_with(own.as_ref());
+            independent.then_some(pending_chunk.len())
+        });
+        match split {
+            Some(split) => {
+                self.decoded.append_visible_text(&lossy[..split]);
+                self.decoded.record_pending_token(token_id);
+                self.decoded.append_visible_text(&lossy[split..]);
+            }
+            None => {
+                self.decoded.record_pending_token(token_id);
+                self.decoded.append_visible_text(&lossy);
+            }
+        }
+        self.pending_bytes.clear();
+        Ok(new_len)
+    }
+
+    fn next_chunk(&mut self) -> Option<DecodedText> {
+        let cutoff = self.decoded.len().saturating_sub(self.min_bytes_to_buffer);
+        let cutoff = self.decoded.text().floor_char_boundary(cutoff);
+        self.decoded.take_ready(cutoff)
+    }
+
+    fn flush(
+        &mut self,
+        truncate_output_to: Option<usize>,
+    ) -> Result<(Option<DecodedText>, DecodedText)> {
+        if !self.pending_bytes.is_empty() {
+            let tail = String::from_utf8_lossy(&self.pending_bytes);
+            if !tail.is_empty() {
+                self.decoded.append_visible_text(&tail);
+            }
+            self.pending_bytes.clear();
+        }
+        self.decoded.resolve_pending_zero_width();
+        self.pending_lossy = None;
         if let Some(truncate_output_to) = truncate_output_to {
             self.decoded.truncate(truncate_output_to);
         }

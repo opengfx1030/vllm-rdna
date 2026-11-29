@@ -121,5 +121,38 @@ fn bench_decode(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_encode, bench_decode);
+fn bench_decode_stream(c: &mut Criterion) {
+    let fixture = BenchFixture::load();
+    let split = (fixture.token_ids.len() / 2).max(1);
+    let (prompt, generated) = fixture.token_ids.split_at(split);
+    let mut group = c.benchmark_group("tokenizer_decode_stream");
+    group.throughput(Throughput::Elements(generated.len() as u64));
+
+    group.bench_function("fastokens", |b| {
+        b.iter(|| {
+            let mut stream =
+                fixture.fastokens.create_decode_stream(black_box(prompt), black_box(false), 0);
+            for &id in black_box(generated) {
+                stream.push_token(id).expect("push token");
+                black_box(stream.next_chunk());
+            }
+            black_box(stream.flush(None).expect("flush"))
+        })
+    });
+    group.bench_function("hf_tokenizers", |b| {
+        b.iter(|| {
+            let mut stream =
+                fixture.hf.create_decode_stream(black_box(prompt), black_box(false), 0);
+            for &id in black_box(generated) {
+                stream.push_token(id).expect("push token");
+                black_box(stream.next_chunk());
+            }
+            black_box(stream.flush(None).expect("flush"))
+        })
+    });
+
+    group.finish();
+}
+
+criterion_group!(benches, bench_encode, bench_decode, bench_decode_stream);
 criterion_main!(benches);
