@@ -42,13 +42,17 @@ __all__ = [
     "canonicalize_stack",
     "codebook_fp16",
     "dequantize_stored_rows",
+    "dequantize_stored_rows_i8_blane",
     "group_rows_by_nbits",
     "pack_cb3_perm",
+    "pack_codebooks_i8",
     "part_rows",
     "parse_tensor_name",
     "reference_moe",
+    "reference_moe_a8",
     "repack_int3_soa",
     "repack_kfirst",
+    "repack_kfirst_i8_blane",
     "rot_activation_1d",
     "slice_stack",
     "softcapped_swiglu",
@@ -533,6 +537,191 @@ def pack_cb3_perm(
     return packed.view(torch.int32).reshape(total_slices, 4).contiguous()
 
 
+def _pack_bytes_le_i32(b4: torch.Tensor) -> torch.Tensor:
+    """Pack ``[..., 4]`` byte values ``0..255`` into little-endian ``int32`` words."""
+    u = b4.to(torch.int64) & 0xFF
+    w = u[..., 0] | (u[..., 1] << 8) | (u[..., 2] << 16) | (u[..., 3] << 24)
+    return torch.where(w >= (1 << 31), w - (1 << 32), w).to(torch.int32)
+
+
+def pack_codebooks_i8(
+    cb2: torch.Tensor | None,
+    cb3: torch.Tensor | None,
+    cb4: torch.Tensor | None,
+    row_scale: torch.Tensor,
+    part_off: torch.Tensor,
+    width_off: torch.Tensor,
+    total_slices: int,
+    device: torch.device | str,
+    *,
+    codebook: str = "gauss_lm",
+) -> dict[str, torch.Tensor]:
+    """Quantize per-slice codebooks to signed ``int8`` ``[-127, 127]`` for ``sdot4``.
+
+    Fold each slice/width codebook's ``max_abs / 127.0`` factor directly into
+    ``row_scale_i8`` (float32) so ``sdot4`` kernels run purely in integer domain
+    and scale once in the epilogue.
+    """
+    raw_cbs = {2: cb2, 3: cb3, 4: cb4}
+    packed_cbs: dict[str, torch.Tensor] = {}
+    max_abs_by_nb: dict[int, torch.Tensor] = {}
+
+    for nb in (2, 3, 4):
+        n_lvl = 1 << nb
+        src = raw_cbs[nb]
+        if src is None or src.numel() == 0:
+            tab = (
+                codebook_fp16(nb, kind=codebook, device=device)
+                .float()
+                .unsqueeze(0)
+                .expand(total_slices, n_lvl)
+                .contiguous()
+            )
+        else:
+            tab = (
+                src.to(device=device, dtype=torch.float16)
+                .float()
+                .reshape(total_slices, n_lvl)
+            )
+        max_cb = tab.abs().amax(dim=-1).clamp(min=1e-8)  # [S]
+        q_i8 = (
+            (tab / max_cb.unsqueeze(-1) * 127.0)
+            .round()
+            .clamp(-127.0, 127.0)
+            .to(torch.int8)
+        )
+        raw_u32 = (
+            q_i8.contiguous().view(torch.uint8).reshape(total_slices, n_lvl // 4, 4)
+        )
+        words = _pack_bytes_le_i32(raw_u32)  # [S, n_lvl // 4]
+        if nb == 2:
+            packed_cbs["cb2_i8"] = words.reshape(total_slices).contiguous()
+        elif nb == 3:
+            packed_cbs["cb3_i8"] = words.reshape(total_slices, 2).contiguous()
+        else:
+            packed_cbs["cb4_i8"] = words.reshape(total_slices, 4).contiguous()
+        max_abs_by_nb[nb] = max_cb
+
+    rs_f32 = row_scale.to(device=device, dtype=torch.float32).clone()
+    po = part_off.tolist()
+    wo = width_off.tolist()
+    inv127 = 1.0 / 127.0
+    m3 = (max_abs_by_nb[3] * inv127).tolist()
+    m4 = (max_abs_by_nb[4] * inv127).tolist()
+    m2 = (max_abs_by_nb[2] * inv127).tolist()
+    for s in range(total_slices):
+        r0 = po[s]
+        c3 = wo[s][1]
+        c4 = wo[s][2] - wo[s][1]
+        c2 = wo[s][3] - wo[s][2]
+        if c3 > 0:
+            rs_f32[r0 : r0 + c3] *= m3[s]
+        if c4 > 0:
+            rs_f32[r0 + c3 : r0 + c3 + c4] *= m4[s]
+        if c2 > 0:
+            rs_f32[r0 + c3 + c4 : r0 + c3 + c4 + c2] *= m2[s]
+
+    return {
+        **packed_cbs,
+        "row_scale_i8": rs_f32.contiguous(),
+    }
+
+
+def repack_kfirst_i8_blane(t: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Repack width-grouped SoA stack into zero-LDS byte-lane-interleaved ``kcodes_i8``.
+
+    Shapes match :func:`repack_kfirst` exactly, but bits inside each word are
+    laid out for direct ``v_perm_b32`` extraction in ``sdot4`` kernels:
+      * INT3: 32 consecutive codes ``[8, 4]`` (quad 0..7, byte lane 0..3) packed
+        across ``w0, w1, w2`` with zero LDS and zero integer multiply.
+      * INT4: 8 consecutive codes ``[0..7]`` packed as nibbles ``[0,4,1,5,2,6,3,7]``.
+      * INT2: 16 consecutive codes ``[4, 4]`` (quad 0..3, byte lane 0..3) packed
+        4x2b per byte lane.
+    """
+    if "width_off" not in t:
+        raise ValueError(
+            "repack_kfirst_i8_blane requires width_off from group_rows_by_nbits"
+        )
+    codes = t["codes"].contiguous()
+    dev = codes.device
+    k = infer_k(t)
+    ng3 = k // 32
+    nw4 = k // 8
+    nw2 = k // 16
+
+    po = t["part_off"].tolist()
+    wo = t["width_off"].tolist()
+    co = t["code_off"].tolist()
+    num_slices = len(po) - 1
+
+    bucket_off_rows: list[list[int]] = []
+    off = 0
+    for s in range(num_slices):
+        c3 = wo[s][1]
+        c4 = wo[s][2] - wo[s][1]
+        c2 = wo[s][3] - wo[s][2]
+        c3_p = (c3 + 3) & ~3
+        c4_p = (c4 + 3) & ~3
+        c2_p = (c2 + 3) & ~3
+        w3 = ng3 * 3 * c3_p
+        w4 = nw4 * c4_p
+        w2 = nw2 * c2_p
+        bucket_off_rows.append([off, off + w3, off + w3 + w4, off + w3 + w4 + w2])
+        off += w3 + w4 + w2
+
+    kcodes_i8 = torch.zeros(off, dtype=torch.int32, device=dev)
+    for s in range(num_slices):
+        r_base = po[s]
+        b0, b1, b2, b3 = bucket_off_rows[s]
+        c3 = wo[s][1]
+        c4 = wo[s][2] - wo[s][1]
+        c2 = wo[s][3] - wo[s][2]
+        if c3 > 0:
+            c3_p = (c3 + 3) & ~3
+            src = codes[co[r_base] : co[r_base + c3]].view(c3, 3, ng3)
+            soa_rows = src.reshape(c3, 3 * ng3)
+            lc = _unpack_int3(soa_rows, int3_soa=True).reshape(c3, ng3, 8, 4)
+            w0_b = lc[:, :, 0, :] | (lc[:, :, 1, :] << 3) | ((lc[:, :, 2, :] & 3) << 6)
+            w1_b = (
+                (lc[:, :, 2, :] >> 2)
+                | (lc[:, :, 3, :] << 1)
+                | (lc[:, :, 4, :] << 4)
+                | ((lc[:, :, 5, :] & 1) << 7)
+            )
+            w2_b = (lc[:, :, 5, :] >> 1) | (lc[:, :, 6, :] << 2) | (lc[:, :, 7, :] << 5)
+            w0 = _pack_bytes_le_i32(w0_b)
+            w1 = _pack_bytes_le_i32(w1_b)
+            w2 = _pack_bytes_le_i32(w2_b)
+            blane = torch.stack([w0, w1, w2], dim=-1).permute(1, 2, 0).contiguous()
+            kcodes_i8[b0:b1].view(ng3, 3, c3_p)[:, :, :c3].copy_(blane)
+        if c4 > 0:
+            c4_p = (c4 + 3) & ~3
+            r4 = r_base + wo[s][1]
+            src = codes[co[r4] : co[r4 + c4]].view(c4, nw4)
+            lc = _unpack_lsb(src, 4).reshape(c4, nw4, 8)
+            bytes4 = lc[:, :, :4] | (lc[:, :, 4:] << 4)
+            w4_bl = _pack_bytes_le_i32(bytes4).transpose(0, 1).contiguous()
+            kcodes_i8[b1:b2].view(nw4, c4_p)[:, :c4].copy_(w4_bl)
+        if c2 > 0:
+            c2_p = (c2 + 3) & ~3
+            r2 = r_base + wo[s][2]
+            src = codes[co[r2] : co[r2 + c2]].view(c2, nw2)
+            lc = _unpack_lsb(src, 2).reshape(c2, nw2, 4, 4)
+            bytes2 = (
+                lc[:, :, 0, :]
+                | (lc[:, :, 1, :] << 2)
+                | (lc[:, :, 2, :] << 4)
+                | (lc[:, :, 3, :] << 6)
+            )
+            w2_bl = _pack_bytes_le_i32(bytes2).transpose(0, 1).contiguous()
+            kcodes_i8[b2:b3].view(nw2, c2_p)[:, :c2].copy_(w2_bl)
+
+    out = {k_name: v for k_name, v in t.items() if k_name not in ("codes", "code_off")}
+    out["kcodes_i8"] = kcodes_i8
+    out["bucket_off"] = torch.tensor(bucket_off_rows, dtype=torch.int32, device=dev)
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Pure-torch reference decode & MoE oracle (accepts interleaved or SoA)
 # ---------------------------------------------------------------------------
@@ -801,6 +990,195 @@ def reference_moe(
             int3_soa=int3_soa,
         ).float()
         cur = F.linear(act_rot, w_down)
+        cur = cur * top_k_weights[token_idx, top_k_pos, None].float()
+        final.index_add_(0, token_idx, cur)
+    return final.to(hidden_states.dtype)
+
+
+def _quant_pertok_sym_i8(x_rot: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-token symmetric dynamic ``int8`` quantization ``[-127, 127]``."""
+    xf = x_rot.float()
+    am = xf.abs().amax(dim=-1, keepdim=True)
+    inv = torch.where(am > 0.0, 127.0 / am, torch.zeros_like(am))
+    q = (xf * inv).round().clamp(-127.0, 127.0).to(torch.int8)
+    sc = (am / 127.0).squeeze(-1).contiguous()
+    return q, sc
+
+
+def _unpack_blane_words(words: torch.Tensor, nbits: int) -> torch.Tensor:
+    """Inverse of byte-lane-interleaved packing in :func:`repack_kfirst_i8_blane`."""
+    dev = words.device
+    u = words.to(torch.int64) & 0xFFFFFFFF
+    b_shifts = torch.arange(0, 32, 8, dtype=torch.int64, device=dev)
+    bytes_u = (u.unsqueeze(-1) >> b_shifts) & 0xFF  # [..., nw, 4]
+    if nbits == 2:
+        q0 = bytes_u & 3
+        q1 = (bytes_u >> 2) & 3
+        q2 = (bytes_u >> 4) & 3
+        q3 = (bytes_u >> 6) & 3
+        return torch.stack([q0, q1, q2, q3], dim=-2).reshape(
+            *words.shape[:-1], words.shape[-1] * 16
+        )
+    if nbits == 4:
+        lo = bytes_u & 0xF
+        hi = (bytes_u >> 4) & 0xF
+        return torch.cat([lo, hi], dim=-1).reshape(
+            *words.shape[:-1], words.shape[-1] * 8
+        )
+    if nbits == 3:
+        ng = words.shape[-1] // 3
+        grp = bytes_u.reshape(*words.shape[:-1], ng, 3, 4)
+        w0, w1, w2 = grp[..., 0, :], grp[..., 1, :], grp[..., 2, :]
+        q0 = w0 & 7
+        q1 = (w0 >> 3) & 7
+        q2 = ((w0 >> 6) & 3) | ((w1 & 1) << 2)
+        q3 = (w1 >> 1) & 7
+        q4 = (w1 >> 4) & 7
+        q5 = ((w1 >> 7) & 1) | ((w2 & 3) << 1)
+        q6 = (w2 >> 2) & 7
+        q7 = (w2 >> 5) & 7
+        return torch.stack([q0, q1, q2, q3, q4, q5, q6, q7], dim=-2).reshape(
+            *words.shape[:-1], ng * 32
+        )
+    raise ValueError(f"Unsupported nbits={nbits}")
+
+
+def _unpack_cb_i8(cb_words: torch.Tensor, nbits: int) -> torch.Tensor:
+    return cb_words.reshape(-1).contiguous().view(torch.int8).reshape(-1, 1 << nbits)
+
+
+def dequantize_stored_rows_i8_blane(
+    t: dict[str, torch.Tensor],
+    r0: int,
+    r1: int,
+    part_idx: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Decode ``kcodes_i8`` rows ``[r0, r1)`` to ``(w_i8, row_scale_i8)``."""
+    k = infer_k(t)
+    nrows = r1 - r0
+    kc = t["kcodes_i8"]
+    dev = kc.device
+    w_i8 = torch.zeros(nrows, k, dtype=torch.int8, device=dev)
+    rs_all = t["row_scale_i8"][r0:r1].float()
+    wo = t["width_off"][part_idx].tolist()
+    bo = t["bucket_off"][part_idx].tolist()
+    ng3, nw4, nw2 = k // 32, k // 8, k // 16
+    c3, c4, c2 = wo[1], wo[2] - wo[1], wo[3] - wo[2]
+    cb_i8_map = {
+        3: _unpack_cb_i8(t["cb3_i8"][part_idx], 3),
+        4: _unpack_cb_i8(t["cb4_i8"][part_idx], 4),
+        2: _unpack_cb_i8(t["cb2_i8"][part_idx], 2),
+    }
+    specs = (
+        (3, 0, c3, bo[0], bo[1], ng3),
+        (4, wo[1], c4, bo[1], bo[2], nw4),
+        (2, wo[2], c2, bo[2], bo[3], nw2),
+    )
+    for nbits, start, cnt, b_lo, b_hi, nw in specs:
+        if cnt <= 0:
+            continue
+        cnt_p = (cnt + 3) & ~3
+        if nbits == 3:
+            words = (
+                kc[b_lo:b_hi]
+                .view(nw, 3, cnt_p)[:, :, :cnt]
+                .permute(2, 0, 1)
+                .reshape(cnt, 3 * nw)
+            )
+        else:
+            words = kc[b_lo:b_hi].view(nw, cnt_p)[:, :cnt].transpose(0, 1).contiguous()
+        codes = _unpack_blane_words(words, nbits)
+        cb = cb_i8_map[nbits][0]
+        w_i8[start : start + cnt] = cb[codes]
+    row_id = t.get("row_id")
+    if row_id is not None and row_id.numel() > 0:
+        orig_w = torch.empty_like(w_i8)
+        orig_rs = torch.empty_like(rs_all)
+        idx = row_id[r0:r1].to(torch.int64)
+        orig_w[idx] = w_i8
+        orig_rs[idx] = rs_all
+        return orig_w, orig_rs
+    return w_i8, rs_all
+
+
+def reference_moe_a8(
+    hidden_states: torch.Tensor,
+    top_k_index: torch.Tensor,
+    top_k_weights: torch.Tensor,
+    w13: dict[str, torch.Tensor],
+    w2: dict[str, torch.Tensor],
+    gate_softcap: float,
+    up_softcap: float,
+    *,
+    experts: int,
+    col_seed: int = SEED_COL,
+    w13_col_off: int = 0,
+    w2_col_off: int = 0,
+    w2_act_offset: int = 0,
+) -> torch.Tensor:
+    """Pure-torch HI2 A8 ``pertok`` MoE reference matching ``sdot4`` integer math."""
+    final = torch.zeros(
+        hidden_states.shape, dtype=torch.float32, device=hidden_states.device
+    )
+    po13 = w13["part_off"].to(torch.int64)
+    po2 = w2["part_off"].to(torch.int64)
+    cs13 = w13.get("col_scale")
+    if cs13 is not None and cs13.numel() == 0:
+        cs13 = None
+    cs2 = w2.get("col_scale")
+    if cs2 is not None and cs2.numel() == 0:
+        cs2 = None
+    k2 = infer_k(w2)
+
+    for e in torch.unique(top_k_index).tolist():
+        if e < 0 or e >= experts:
+            continue
+        top_k_pos, token_idx = torch.where((top_k_index == e).t())
+        if token_idx.numel() == 0:
+            continue
+        x = hidden_states[token_idx]
+        x_rot = rot_activation_1d(
+            x.to(torch.float16).float(),
+            None if cs13 is None else cs13[e],
+            col_seed=col_seed,
+            col_off=w13_col_off,
+        )
+        x_i8, x_sc = _quant_pertok_sym_i8(x_rot)
+
+        w_gate_i8, rs_gate = dequantize_stored_rows_i8_blane(
+            w13, int(po13[2 * e]), int(po13[2 * e + 1]), 2 * e
+        )
+        w_up_i8, rs_up = dequantize_stored_rows_i8_blane(
+            w13, int(po13[2 * e + 1]), int(po13[2 * e + 2]), 2 * e + 1
+        )
+        gate_i = F.linear(x_i8.to(torch.float64), w_gate_i8.to(torch.float64)).float()
+        up_i = F.linear(x_i8.to(torch.float64), w_up_i8.to(torch.float64)).float()
+        gate = (gate_i * (x_sc.unsqueeze(-1) * rs_gate.unsqueeze(0))).to(torch.float16)
+        up = (up_i * (x_sc.unsqueeze(-1) * rs_up.unsqueeze(0))).to(torch.float16)
+        act = softcapped_swiglu(gate, up, gate_softcap, up_softcap)
+
+        act_len = act.shape[-1]
+        if w2_act_offset > 0 or act_len < k2:
+            act_pad = act.new_zeros(act.shape[0], k2)
+            act_pad[:, w2_act_offset : w2_act_offset + act_len] = act
+        else:
+            act_pad = act
+        act_rot = rot_activation_1d(
+            act_pad,
+            None if cs2 is None else cs2[e],
+            col_seed=col_seed,
+            col_off=w2_col_off,
+        )
+        a_i8, a_sc = _quant_pertok_sym_i8(act_rot)
+        w_down_i8, rs_down = dequantize_stored_rows_i8_blane(
+            w2, int(po2[e]), int(po2[e + 1]), e
+        )
+        cur_i = F.linear(a_i8.to(torch.float64), w_down_i8.to(torch.float64)).float()
+        cur = (
+            (cur_i * (a_sc.unsqueeze(-1) * rs_down.unsqueeze(0)))
+            .to(torch.float16)
+            .float()
+        )
         cur = cur * top_k_weights[token_idx, top_k_pos, None].float()
         final.index_add_(0, token_idx, cur)
     return final.to(hidden_states.dtype)

@@ -783,6 +783,14 @@ _HI2_PREFILL_MIN_TOKENS = int(
 )
 
 
+def _hi2_act_mode(env: Any = None) -> Literal["a8", "a16"]:
+    src = os.environ if env is None else env
+    mode = src.get("VLLM_RDNA2_HI2_ACT_MODE", "a8").strip().lower() or "a8"
+    if mode not in ("a8", "a16"):
+        raise ValueError(f"VLLM_RDNA2_HI2_ACT_MODE must be 'a8' or 'a16', got {mode!r}")
+    return mode  # type: ignore[return-value]
+
+
 _ANNOUNCED_MESSAGES: set[tuple[str, tuple[Any, ...]]] = set()
 
 
@@ -858,11 +866,16 @@ class Inkling2LoopMoE(_ExpertsKernel):
         self._visit_misses: list[int] = [0, 0]
         if quant_format == "hi2":
             self.offload_slots = 0
+            self._hi2_act_mode: Literal["a8", "a16"] = _hi2_act_mode()
             self._hi2_staging: dict[str, dict[str, torch.Tensor]] = {}
             self._hi2_weights: dict[str, dict[str, torch.Tensor]] = {}
             self._hi2_col_off: dict[str, int] = {}
             self._hi2_act_offset: dict[str, int] = {}
             self._hi2_k: dict[str, int] = {}
+            self._hi2_max_tiles512: dict[str, int] = {}
+            self._hi2_max_tiles256: dict[str, int] = {}
+            self._hi2_max_tiles128: dict[str, int] = {}
+            self._hi2_max_tiles64: dict[str, int] = {}
             self._expert_names: tuple[str, ...] = ()
             self._processed = False
             return
@@ -1024,18 +1037,57 @@ class Inkling2LoopMoE(_ExpertsKernel):
             self._hi2_col_off[stage] = col_off
             self._hi2_act_offset[stage] = act_offset
             self._hi2_k[stage] = hi2.infer_k(soa)
-            kf = hi2.repack_kfirst(soa)
-            del soa
             dev_map: dict[str, torch.Tensor] = {}
-            for k, v in kf.items():
-                t = v.contiguous()
-                self.register_buffer(f"_hi2_{stage}_{k}", t, persistent=False)
-                dev_map[k] = t
-            for opt in hi2.OPTIONAL_FIELDS:
-                if opt not in dev_map:
+            total_slices = int(soa["part_off"].numel()) - 1
+            if self._hi2_act_mode == "a8":
+                kf = hi2.repack_kfirst_i8_blane(soa)
+                cb_i8 = hi2.pack_codebooks_i8(
+                    kf.get("cb2"),
+                    kf.get("cb3"),
+                    kf.get("cb4"),
+                    kf["row_scale"],
+                    kf["part_off"],
+                    kf["width_off"],
+                    total_slices,
+                    device,
+                )
+                del soa
+                drop_raw = {"row_scale", "cb2", "cb3", "cb4"}
+                for k, v in kf.items():
+                    if k in drop_raw:
+                        continue
+                    t = v.contiguous()
+                    self.register_buffer(f"_hi2_{stage}_{k}", t, persistent=False)
+                    dev_map[k] = t
+                for k, v in cb_i8.items():
+                    t = v.contiguous()
+                    self.register_buffer(f"_hi2_{stage}_{k}", t, persistent=False)
+                    dev_map[k] = t
+                if "col_scale" not in dev_map:
                     empty = torch.empty(0, dtype=torch.float16, device=device)
-                    self.register_buffer(f"_hi2_{stage}_{opt}", empty, persistent=False)
-                    dev_map[opt] = empty
+                    self.register_buffer(
+                        f"_hi2_{stage}_col_scale", empty, persistent=False
+                    )
+                    dev_map["col_scale"] = empty
+            else:
+                kf = hi2.repack_kfirst(soa)
+                del soa
+                for k, v in kf.items():
+                    t = v.contiguous()
+                    self.register_buffer(f"_hi2_{stage}_{k}", t, persistent=False)
+                    dev_map[k] = t
+                for opt in hi2.OPTIONAL_FIELDS:
+                    if opt not in dev_map:
+                        empty = torch.empty(0, dtype=torch.float16, device=device)
+                        self.register_buffer(
+                            f"_hi2_{stage}_{opt}", empty, persistent=False
+                        )
+                        dev_map[opt] = empty
+                cb3_pack = hi2.pack_cb3_perm(dev_map["cb3"], total_slices, device)
+                self.register_buffer(
+                    f"_hi2_{stage}_cb3_pack", cb3_pack, persistent=False
+                )
+                dev_map["cb3_pack"] = cb3_pack
             cs = dev_map["col_scale"]
             inv_cs = (
                 (1.0 / cs.float()).to(torch.float16).contiguous()
@@ -1046,10 +1098,9 @@ class Inkling2LoopMoE(_ExpertsKernel):
                 f"_hi2_{stage}_inv_col_scale", inv_cs, persistent=False
             )
             dev_map["inv_col_scale"] = inv_cs
-            total_slices = int(dev_map["part_off"].numel()) - 1
-            cb3_pack = hi2.pack_cb3_perm(dev_map["cb3"], total_slices, device)
-            self.register_buffer(f"_hi2_{stage}_cb3_pack", cb3_pack, persistent=False)
-            dev_map["cb3_pack"] = cb3_pack
+            empty_i32 = torch.empty(0, dtype=torch.int32, device=device)
+            self.register_buffer(f"_hi2_{stage}_empty_i32", empty_i32, persistent=False)
+            dev_map["empty_i32"] = empty_i32
             wo = dev_map["width_off"]
             c3 = wo[:, 1]
             c4 = wo[:, 2] - wo[:, 1]
@@ -1064,12 +1115,11 @@ class Inkling2LoopMoE(_ExpertsKernel):
                 (c3 + 255) // 256 + (c4 + 255) // 256 + (c2 + 255) // 256
             )
             max_tiles256 = int(tiles256_per_slice.max().item()) if wo.numel() else 0
-            if not hasattr(self, "_hi2_max_tiles256"):
-                self._hi2_max_tiles256: dict[str, int] = {}
-            if not hasattr(self, "_hi2_max_tiles128"):
-                self._hi2_max_tiles128: dict[str, int] = {}
-            if not hasattr(self, "_hi2_max_tiles64"):
-                self._hi2_max_tiles64: dict[str, int] = {}
+            tiles512_per_slice = (
+                (c3 + 511) // 512 + (c4 + 511) // 512 + (c2 + 511) // 512
+            )
+            max_tiles512 = int(tiles512_per_slice.max().item()) if wo.numel() else 0
+            self._hi2_max_tiles512[stage] = max_tiles512
             self._hi2_max_tiles256[stage] = max_tiles256
             self._hi2_max_tiles128[stage] = max_tiles128
             self._hi2_max_tiles64[stage] = max_tiles64
@@ -1616,6 +1666,10 @@ class Inkling2LoopMoE(_ExpertsKernel):
             ignore_invalid_experts=True,
         )
         w13, w2 = self._hi2_weights["w13"], self._hi2_weights["w2"]
+        mt512_13, mt512_2 = (
+            self._hi2_max_tiles512["w13"],
+            self._hi2_max_tiles512["w2"],
+        )
         mt256_13, mt256_2 = (
             self._hi2_max_tiles256["w13"],
             self._hi2_max_tiles256["w2"],
@@ -1627,16 +1681,6 @@ class Inkling2LoopMoE(_ExpertsKernel):
         mt13, mt2 = self._hi2_max_tiles64["w13"], self._hi2_max_tiles64["w2"]
         k13, k2 = self._hi2_k["w13"], self._hi2_k["w2"]
 
-        xp = torch.empty(pairs, k13, dtype=torch.float16, device=device)
-        ops.hi2_moe_transform_rdna2(
-            x,
-            top_k,
-            flat,
-            w13["inv_col_scale"],
-            self._hi2_col_off["w13"],
-            self._hi2_act_offset["w13"],
-            xp,
-        )
         gu = torch.empty(
             pairs, 2 * self.intermediate_dim, dtype=torch.float16, device=device
         )
@@ -1645,72 +1689,176 @@ class Inkling2LoopMoE(_ExpertsKernel):
             if prefill
             else None
         )
-        if cta is not None:
-            ops.hi2_moe_prefill_rdna2(
-                xp,
-                sorted_ids,
-                cta,
-                w13,
-                mt256_13,
-                2,
-                self.intermediate_dim,
-                k13,
-                gu,
-            )
-        else:
-            ops.hi2_moe_gemm_rdna2(
-                xp,
-                sorted_ids,
-                expert_ids,
-                ntpp,
-                w13,
-                mt128_13,
-                mt13,
-                bm,
-                2,
-                self.intermediate_dim,
-                k13,
-                gu,
-            )
-        hp = torch.empty(pairs, k2, dtype=torch.float16, device=device)
-        ops.hi2_moe_swiglu_transform_rdna2(
-            gu,
-            flat,
-            w2["inv_col_scale"],
-            self._hi2_col_off["w2"],
-            self._hi2_act_offset["w2"],
-            self.gate_softcap,
-            self.up_softcap,
-            hp,
-        )
         y = torch.empty(pairs, self.hidden_dim, dtype=torch.float16, device=device)
-        if cta is not None:
-            ops.hi2_moe_prefill_rdna2(
-                hp,
-                sorted_ids,
-                cta,
-                w2,
-                mt256_2,
-                1,
-                self.hidden_dim,
-                k2,
-                y,
+        if self._hi2_act_mode == "a8":
+            has_cs13 = w13["inv_col_scale"].numel() > 0
+            x13_rows = pairs if has_cs13 else tokens
+            x13_sdiv = top_k if has_cs13 else 1
+            x13_eids = flat if has_cs13 else w13["empty_i32"]
+            gemm13_sdiv = 1 if has_cs13 else top_k
+            xp_i8 = torch.empty(x13_rows, k13, dtype=torch.int8, device=device)
+            xp_sc = torch.empty(x13_rows, dtype=torch.float32, device=device)
+            ops.hi2_moe_transform_i8_rdna2(
+                x,
+                x13_sdiv,
+                x13_eids,
+                w13["inv_col_scale"],
+                self._hi2_col_off["w13"],
+                self._hi2_act_offset["w13"],
+                xp_i8,
+                xp_sc,
             )
+            if cta is not None:
+                ops.hi2_moe_prefill_a8_rdna2(
+                    xp_i8,
+                    xp_sc,
+                    gemm13_sdiv,
+                    sorted_ids,
+                    cta,
+                    w13,
+                    mt512_13,
+                    2,
+                    self.intermediate_dim,
+                    k13,
+                    gu,
+                )
+            else:
+                ops.hi2_moe_gemm_a8_rdna2(
+                    xp_i8,
+                    xp_sc,
+                    gemm13_sdiv,
+                    sorted_ids,
+                    expert_ids,
+                    ntpp,
+                    w13,
+                    mt128_13,
+                    mt13,
+                    bm,
+                    2,
+                    self.intermediate_dim,
+                    k13,
+                    gu,
+                )
+            hp_i8 = torch.empty(pairs, k2, dtype=torch.int8, device=device)
+            hp_sc = torch.empty(pairs, dtype=torch.float32, device=device)
+            ops.hi2_moe_swiglu_transform_i8_rdna2(
+                gu,
+                flat,
+                w2["inv_col_scale"],
+                self._hi2_col_off["w2"],
+                self._hi2_act_offset["w2"],
+                self.gate_softcap,
+                self.up_softcap,
+                hp_i8,
+                hp_sc,
+            )
+            if cta is not None:
+                ops.hi2_moe_prefill_a8_rdna2(
+                    hp_i8,
+                    hp_sc,
+                    1,
+                    sorted_ids,
+                    cta,
+                    w2,
+                    mt512_2,
+                    1,
+                    self.hidden_dim,
+                    k2,
+                    y,
+                )
+            else:
+                ops.hi2_moe_gemm_a8_rdna2(
+                    hp_i8,
+                    hp_sc,
+                    1,
+                    sorted_ids,
+                    expert_ids,
+                    ntpp,
+                    w2,
+                    mt128_2,
+                    mt2,
+                    bm,
+                    1,
+                    self.hidden_dim,
+                    k2,
+                    y,
+                )
         else:
-            ops.hi2_moe_gemm_rdna2(
-                hp,
-                sorted_ids,
-                expert_ids,
-                ntpp,
-                w2,
-                mt128_2,
-                mt2,
-                bm,
-                1,
-                self.hidden_dim,
-                k2,
-                y,
+            xp = torch.empty(pairs, k13, dtype=torch.float16, device=device)
+            ops.hi2_moe_transform_rdna2(
+                x,
+                top_k,
+                flat,
+                w13["inv_col_scale"],
+                self._hi2_col_off["w13"],
+                self._hi2_act_offset["w13"],
+                xp,
             )
+            if cta is not None:
+                ops.hi2_moe_prefill_rdna2(
+                    xp,
+                    sorted_ids,
+                    cta,
+                    w13,
+                    mt256_13,
+                    2,
+                    self.intermediate_dim,
+                    k13,
+                    gu,
+                )
+            else:
+                ops.hi2_moe_gemm_rdna2(
+                    xp,
+                    sorted_ids,
+                    expert_ids,
+                    ntpp,
+                    w13,
+                    mt128_13,
+                    mt13,
+                    bm,
+                    2,
+                    self.intermediate_dim,
+                    k13,
+                    gu,
+                )
+            hp = torch.empty(pairs, k2, dtype=torch.float16, device=device)
+            ops.hi2_moe_swiglu_transform_rdna2(
+                gu,
+                flat,
+                w2["inv_col_scale"],
+                self._hi2_col_off["w2"],
+                self._hi2_act_offset["w2"],
+                self.gate_softcap,
+                self.up_softcap,
+                hp,
+            )
+            if cta is not None:
+                ops.hi2_moe_prefill_rdna2(
+                    hp,
+                    sorted_ids,
+                    cta,
+                    w2,
+                    mt256_2,
+                    1,
+                    self.hidden_dim,
+                    k2,
+                    y,
+                )
+            else:
+                ops.hi2_moe_gemm_rdna2(
+                    hp,
+                    sorted_ids,
+                    expert_ids,
+                    ntpp,
+                    w2,
+                    mt128_2,
+                    mt2,
+                    bm,
+                    1,
+                    self.hidden_dim,
+                    k2,
+                    y,
+                )
         out = torch.empty(tokens, self.hidden_dim, dtype=torch.float16, device=device)
         ops.hi2_moe_reduce_rdna2(y, top_k_weights.to(torch.float32).contiguous(), out)
         return out.to(hidden_states.dtype)
@@ -1754,6 +1902,20 @@ class Inkling2LoopMoE(_ExpertsKernel):
             weights = (
                 weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
             ) * self.gate.routed_scaling_factor
+        if "kcodes_i8" in self._hi2_weights["w13"]:
+            return hi2.reference_moe_a8(
+                hidden_states,
+                ids,
+                weights,
+                self._hi2_weights["w13"],
+                self._hi2_weights["w2"],
+                self.gate_softcap,
+                self.up_softcap,
+                experts=self.num_experts,
+                w13_col_off=self._hi2_col_off["w13"],
+                w2_col_off=self._hi2_col_off["w2"],
+                w2_act_offset=self._hi2_act_offset["w2"],
+            )
         return hi2.reference_moe(
             hidden_states,
             ids,
@@ -1782,6 +1944,10 @@ class Inkling2LoopMoE(_ExpertsKernel):
         T, K = x16.shape[0], self.top_k
         step = min(self.max_tokens_per_call, ws.moe_chunk)
         w13, w2 = self._hi2_weights["w13"], self._hi2_weights["w2"]
+        mt512_13, mt512_2 = (
+            self._hi2_max_tiles512["w13"],
+            self._hi2_max_tiles512["w2"],
+        )
         mt256_13, mt256_2 = (
             self._hi2_max_tiles256["w13"],
             self._hi2_max_tiles256["w2"],
@@ -1821,16 +1987,6 @@ class Inkling2LoopMoE(_ExpertsKernel):
                 scale,
             )
             flat = m.topk_ids.reshape(-1)
-            xp = ws.moe_x_view(tc, k13)
-            ops.hi2_moe_transform_rdna2(
-                x,
-                K,
-                flat,
-                w13["inv_col_scale"],
-                self._hi2_col_off["w13"],
-                self._hi2_act_offset["w13"],
-                xp,
-            )
             cta = (
                 ops.moe_prefill_cta_rdna2(
                     m.expert_ids, ws.post_pad, self.num_experts, bm
@@ -1838,64 +1994,168 @@ class Inkling2LoopMoE(_ExpertsKernel):
                 if prefill
                 else None
             )
-            if cta is not None:
-                ops.hi2_moe_prefill_rdna2(
-                    xp,
-                    m.sorted_ids,
-                    cta,
-                    w13,
-                    mt256_13,
-                    2,
-                    self.intermediate_dim,
-                    k13,
-                    m.gu,
-                )
-            else:
-                ops.hi2_moe_gemm_rdna2(
-                    xp,
-                    m.sorted_ids,
-                    m.expert_ids,
-                    ws.post_pad,
-                    w13,
-                    mt128_13,
-                    mt13,
-                    bm,
-                    2,
-                    self.intermediate_dim,
-                    k13,
-                    m.gu,
-                )
-            hp = ws.moe_x_view(tc, k2)
-            ops.hi2_moe_swiglu_transform_rdna2(
-                m.gu,
-                flat,
-                w2["inv_col_scale"],
-                self._hi2_col_off["w2"],
-                self._hi2_act_offset["w2"],
-                self.gate_softcap,
-                self.up_softcap,
-                hp,
-            )
             y = ws.moe_hidden_view(tc)
-            if cta is not None:
-                ops.hi2_moe_prefill_rdna2(
-                    hp, m.sorted_ids, cta, w2, mt256_2, 1, self.hidden_dim, k2, y
+            if self._hi2_act_mode == "a8":
+                has_cs13 = w13["inv_col_scale"].numel() > 0
+                x13_rows = tc * K if has_cs13 else tc
+                x13_sdiv = K if has_cs13 else 1
+                x13_eids = flat if has_cs13 else w13["empty_i32"]
+                gemm13_sdiv = 1 if has_cs13 else K
+                xp_i8 = ws.moe_x_i8_view(x13_rows, k13)
+                xp_sc = ws.moe_x_sc_view(x13_rows)
+                ops.hi2_moe_transform_i8_rdna2(
+                    x,
+                    x13_sdiv,
+                    x13_eids,
+                    w13["inv_col_scale"],
+                    self._hi2_col_off["w13"],
+                    self._hi2_act_offset["w13"],
+                    xp_i8,
+                    xp_sc,
                 )
+                if cta is not None:
+                    ops.hi2_moe_prefill_a8_rdna2(
+                        xp_i8,
+                        xp_sc,
+                        gemm13_sdiv,
+                        m.sorted_ids,
+                        cta,
+                        w13,
+                        mt512_13,
+                        2,
+                        self.intermediate_dim,
+                        k13,
+                        m.gu,
+                    )
+                else:
+                    ops.hi2_moe_gemm_a8_rdna2(
+                        xp_i8,
+                        xp_sc,
+                        gemm13_sdiv,
+                        m.sorted_ids,
+                        m.expert_ids,
+                        ws.post_pad,
+                        w13,
+                        mt128_13,
+                        mt13,
+                        bm,
+                        2,
+                        self.intermediate_dim,
+                        k13,
+                        m.gu,
+                    )
+                hp_i8 = ws.moe_x_i8_view(tc * K, k2)
+                hp_sc = ws.moe_x_sc_view(tc * K)
+                ops.hi2_moe_swiglu_transform_i8_rdna2(
+                    m.gu,
+                    flat,
+                    w2["inv_col_scale"],
+                    self._hi2_col_off["w2"],
+                    self._hi2_act_offset["w2"],
+                    self.gate_softcap,
+                    self.up_softcap,
+                    hp_i8,
+                    hp_sc,
+                )
+                if cta is not None:
+                    ops.hi2_moe_prefill_a8_rdna2(
+                        hp_i8,
+                        hp_sc,
+                        1,
+                        m.sorted_ids,
+                        cta,
+                        w2,
+                        mt512_2,
+                        1,
+                        self.hidden_dim,
+                        k2,
+                        y,
+                    )
+                else:
+                    ops.hi2_moe_gemm_a8_rdna2(
+                        hp_i8,
+                        hp_sc,
+                        1,
+                        m.sorted_ids,
+                        m.expert_ids,
+                        ws.post_pad,
+                        w2,
+                        mt128_2,
+                        mt2,
+                        bm,
+                        1,
+                        self.hidden_dim,
+                        k2,
+                        y,
+                    )
             else:
-                ops.hi2_moe_gemm_rdna2(
-                    hp,
-                    m.sorted_ids,
-                    m.expert_ids,
-                    ws.post_pad,
-                    w2,
-                    mt128_2,
-                    mt2,
-                    bm,
-                    1,
-                    self.hidden_dim,
-                    k2,
-                    y,
+                xp = ws.moe_x_view(tc, k13)
+                ops.hi2_moe_transform_rdna2(
+                    x,
+                    K,
+                    flat,
+                    w13["inv_col_scale"],
+                    self._hi2_col_off["w13"],
+                    self._hi2_act_offset["w13"],
+                    xp,
                 )
+                if cta is not None:
+                    ops.hi2_moe_prefill_rdna2(
+                        xp,
+                        m.sorted_ids,
+                        cta,
+                        w13,
+                        mt256_13,
+                        2,
+                        self.intermediate_dim,
+                        k13,
+                        m.gu,
+                    )
+                else:
+                    ops.hi2_moe_gemm_rdna2(
+                        xp,
+                        m.sorted_ids,
+                        m.expert_ids,
+                        ws.post_pad,
+                        w13,
+                        mt128_13,
+                        mt13,
+                        bm,
+                        2,
+                        self.intermediate_dim,
+                        k13,
+                        m.gu,
+                    )
+                hp = ws.moe_x_view(tc, k2)
+                ops.hi2_moe_swiglu_transform_rdna2(
+                    m.gu,
+                    flat,
+                    w2["inv_col_scale"],
+                    self._hi2_col_off["w2"],
+                    self._hi2_act_offset["w2"],
+                    self.gate_softcap,
+                    self.up_softcap,
+                    hp,
+                )
+                if cta is not None:
+                    ops.hi2_moe_prefill_rdna2(
+                        hp, m.sorted_ids, cta, w2, mt256_2, 1, self.hidden_dim, k2, y
+                    )
+                else:
+                    ops.hi2_moe_gemm_rdna2(
+                        hp,
+                        m.sorted_ids,
+                        m.expert_ids,
+                        ws.post_pad,
+                        w2,
+                        mt128_2,
+                        mt2,
+                        bm,
+                        1,
+                        self.hidden_dim,
+                        k2,
+                        y,
+                    )
             ops.hi2_moe_reduce_rdna2(y, m.topk_w, out)
         return out_all
 

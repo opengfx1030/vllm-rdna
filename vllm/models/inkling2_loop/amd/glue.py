@@ -232,6 +232,7 @@ class Inkling2GlueWorkspace:
             inter_pad = ((inter + 127) // 128 + 1) * 128
             self.f16["moe_x"] = torch.empty(chunk * K * max(H, inter_pad), **f16)
             self.f16["moe_w2"] = torch.empty(chunk * K * H, **f16)
+            self.f32["moe_x_sc"] = torch.empty(chunk * K, **f32)
         # Reusable pinned host buffer + event for MoE expert offload route readback
         # (allocated lazily only when an offloaded MoE layer actually uses it).
         self._offload_host_ids: torch.Tensor | None = None
@@ -403,6 +404,14 @@ class Inkling2GlueWorkspace:
     def moe_x_view(self, tokens: int, width: int) -> torch.Tensor:
         """``[tokens * top_k, width]`` row-major view of the per-pair scratch."""
         return self.f16["moe_x"][: tokens * self.K * width].view(tokens * self.K, width)
+
+    def moe_x_i8_view(self, rows: int, width: int) -> torch.Tensor:
+        """``[rows, width]`` row-major int8 view aliasing ``moe_x``."""
+        return self.f16["moe_x"].view(torch.int8)[: rows * width].view(rows, width)
+
+    def moe_x_sc_view(self, rows: int) -> torch.Tensor:
+        """``[rows]`` float32 activation-scale view of ``moe_x_sc``."""
+        return self.f32["moe_x_sc"][:rows]
 
     # -- per-step views ---------------------------------------------------------------
     def bind(self, T: int) -> SimpleNamespace:
