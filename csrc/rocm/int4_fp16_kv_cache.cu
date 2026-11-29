@@ -8,76 +8,75 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
-#include <algorithm>
 #include <cstdint>
 #include <limits>
+
+#include "int4_kv_layout_common.cuh"
 
 namespace {
 
 constexpr int kPrefillThreads = 128;
-constexpr int kPrefillGroupLanes = 16;
 
-__device__ __forceinline__ float scale_from_bits(uint16_t bits) {
-  return __half2float(__ushort_as_half(bits));
-}
-
-__device__ __forceinline__ int round_scaled(float x, float scale, float inv) {
-  const float magnitude = fabsf(x);
-  int code = static_cast<int>(floorf(magnitude * inv + 0.5f));
-  // FP16 scale has six mantissa bits. These midpoint products are exact in
-  // FP32; correcting an approximate reciprocal preserves half-away ties.
-  if (magnitude < (static_cast<float>(code) - 0.5f) * scale) --code;
-  if (magnitude >= (static_cast<float>(code) + 0.5f) * scale) ++code;
-  return x < 0.0f ? -code : code;
-}
-
-__device__ __forceinline__ bool covers_range(float scale, float range,
-                                             float residual) {
-  const float capacity = scale * 15.0f;
-  return scale >= 1.0e-6f &&
-         (capacity > range || (capacity == range && residual <= 0.0f));
-}
-
-template <int Width = 32>
-__device__ __forceinline__ int quantize_group(float x, uint16_t& scale_bits,
-                                              int& zp, float second,
-                                              float& scale, float& inv) {
-  float lo = fminf(fminf(x, second), 0.0f);
-  float hi = fmaxf(fmaxf(x, second), 0.0f);
+// Quantize one 32-channel Wave32 group to unsigned 4-bit codes with FP16
+// (scale, min) metadata and store the 16-byte payload + 4-byte metadata word.
+__device__ __forceinline__ void quantize_and_store_group32(float x, int lane,
+                                                           int group, int kind,
+                                                           bool use_rht,
+                                                           uint8_t* row,
+                                                           int64_t dim) {
+  if (use_rht && kind == 0) {
+    x = vllm::int4_kv::rdna2_rht32_lane(x, lane, group);
+  }
+  float lo = x;
+  float hi = x;
 #pragma unroll
-  for (int distance = Width / 2; distance; distance >>= 1) {
-    lo = fminf(lo, __shfl_down(lo, distance, Width));
-    hi = fmaxf(hi, __shfl_down(hi, distance, Width));
+  for (int distance = 16; distance > 0; distance >>= 1) {
+    lo = fminf(lo, __shfl_down(lo, distance, 32));
+    hi = fmaxf(hi, __shfl_down(hi, distance, 32));
   }
-  lo = __shfl(lo, 0, Width);
-  hi = __shfl(hi, 0, Width);
-  const float larger = fmaxf(hi, -lo), smaller = fminf(hi, -lo);
-  const float range = larger + smaller;
-  // Two-sum retains a tiny negative endpoint even when FP32 hi-lo rounds to
-  // an exact scale-grid boundary (for example hi=15, lo=-2^-24).
-  const float residual = smaller - (range - larger);
-  const float approx = fmaxf(range * (1.0f / 15.0f), 1.0e-6f);
-  scale_bits = __half_as_ushort(__float2half_rn(approx)) & 0xfff0;
-  scale = scale_from_bits(scale_bits);
-  if (!covers_range(scale, range, residual)) {
-    scale_bits += 16;
-  } else if (scale_bits >= 16 &&
-             covers_range(scale_from_bits(scale_bits - 16), range, residual)) {
-    scale_bits -= 16;
+  lo = __shfl(lo, 0, 32);
+  hi = __shfl(hi, 0, 32);
+
+  const float scale_f = fmaxf((hi - lo) * (1.0f / 15.0f), 1.0e-6f);
+  const half h_scale = __float2half_rn(scale_f);
+  const half h_min = __float2half_rn(lo);
+  const float s = __half2float(h_scale);
+  const float m = __half2float(h_min);
+  const float inv = __builtin_amdgcn_rcpf(s);
+  const int code = min(15, max(0, static_cast<int>(rintf((x - m) * inv))));
+
+  const half2 sm = __halves2half2(h_scale, h_min);
+  uint32_t meta_word;
+  __builtin_memcpy(&meta_word, &sm, sizeof(uint32_t));
+
+  const int even = __shfl(code, lane * 2, 32);
+  const int odd = __shfl(code, lane * 2 + 1, 32);
+  const uint32_t byte_val = static_cast<uint32_t>(even | (odd << 4));
+  const uint32_t b0 = __shfl(byte_val, lane * 4 + 0, 32);
+  const uint32_t b1 = __shfl(byte_val, lane * 4 + 1, 32);
+  const uint32_t b2 = __shfl(byte_val, lane * 4 + 2, 32);
+  const uint32_t b3 = __shfl(byte_val, lane * 4 + 3, 32);
+  const uint32_t w = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+
+  if ((reinterpret_cast<uintptr_t>(row) & 3) == 0) {
+    if (lane < 4) {
+      reinterpret_cast<uint32_t*>(row + group * 16)[lane] = w;
+    }
+    if (lane == 0) {
+      *reinterpret_cast<uint32_t*>(row + dim / 2 + group * 4) = meta_word;
+    }
+  } else {
+    if (lane < 16) {
+      row[group * 16 + lane] = static_cast<uint8_t>(byte_val);
+    }
+    if (lane == 0) {
+      uint8_t* meta_ptr = row + dim / 2 + group * 4;
+      meta_ptr[0] = static_cast<uint8_t>(meta_word & 0xffu);
+      meta_ptr[1] = static_cast<uint8_t>((meta_word >> 8) & 0xffu);
+      meta_ptr[2] = static_cast<uint8_t>((meta_word >> 16) & 0xffu);
+      meta_ptr[3] = static_cast<uint8_t>((meta_word >> 24) & 0xffu);
+    }
   }
-  scale = scale_from_bits(scale_bits);
-  inv = __builtin_amdgcn_rcpf(scale);
-  zp = min(15, max(0, round_scaled(-lo, scale, inv)));
-  // A covered width can span 16 rounded codes only at opposite half ties
-  // exactly 15 scale steps apart. The midpoint products are exact in FP32.
-  if (range == 15.0f * scale && residual == 0.0f &&
-      -lo == (static_cast<float>(zp) - 0.5f) * scale) {
-    scale_bits += 16;
-    scale = scale_from_bits(scale_bits);
-    inv = __builtin_amdgcn_rcpf(scale);
-    zp = min(15, max(0, round_scaled(-lo, scale, inv)));
-  }
-  return min(15, max(0, round_scaled(x, scale, inv) + zp));
 }
 
 // Four independent Wave32 groups per CTA; no LDS, atomics or grid barriers.
@@ -85,18 +84,18 @@ __global__ __launch_bounds__(128) void write_int4_fp16_block_kernel(
     const half* __restrict__ key, const half* __restrict__ value,
     uint8_t* __restrict__ cache, const int64_t* __restrict__ slots,
     int64_t tokens, int64_t heads, int64_t dim, int64_t num_blocks,
-    int64_t block_size, int64_t key_s0, int64_t key_s1, int64_t key_s2,
-    int64_t value_s0, int64_t value_s1, int64_t value_s2, int64_t cache_s0,
-    int64_t cache_s1, int64_t cache_s2, int64_t cache_s3) {
+    int64_t block_size, bool use_rht, int64_t key_s0, int64_t key_s1,
+    int64_t key_s2, int64_t value_s0, int64_t value_s1, int64_t value_s2,
+    int64_t cache_s0, int64_t cache_s1, int64_t cache_s2, int64_t cache_s3) {
   const int lane = threadIdx.x & 31;
   const int64_t wave =
       (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
   const int64_t groups = dim / 32;
   const int64_t groups_per_kind = tokens * heads * groups;
   if (wave >= 2 * groups_per_kind) return;
-  const int64_t kind = wave / groups_per_kind;
+  const int kind = static_cast<int>(wave / groups_per_kind);
   const int64_t local = wave % groups_per_kind;
-  const int64_t group = local % groups;
+  const int group = static_cast<int>(local % groups);
   const int64_t head = (local / groups) % heads;
   const int64_t token = local / (groups * heads);
   const int64_t slot = slots[token];
@@ -107,33 +106,22 @@ __global__ __launch_bounds__(128) void write_int4_fp16_block_kernel(
   const int64_t s2 = kind == 0 ? key_s2 : value_s2;
   const float x =
       __half2float(source[token * s0 + head * s1 + (group * 32 + lane) * s2]);
-  uint16_t scale_bits;
-  int zp;
-  float scale, inv;
-  const int code = quantize_group(x, scale_bits, zp, 0.0f, scale, inv);
-  const int even = __shfl(code, lane * 2, 32);
-  const int odd = __shfl(code, lane * 2 + 1, 32);
   uint8_t* row = cache + kind * cache_s0 + (slot / block_size) * cache_s1 +
                  (slot % block_size) * cache_s2 + head * cache_s3;
-  if (lane < 16) row[group * 16 + lane] = even | (odd << 4);
-  if (lane == 0) {
-    // Byte stores avoid alignment assumptions for padded cache page strides.
-    row[dim / 2 + group * 2] = (scale_bits | zp) & 0xff;
-    row[dim / 2 + group * 2 + 1] = (scale_bits | zp) >> 8;
-  }
+  quantize_and_store_group32(x, lane, group, kind, use_rht, row, dim);
 }
 
 // Large writes amortize CTA scheduling and page/slot calculations over all
 // heads of one token. Head dimension specialization removes integer division
-// from the group-to-head mapping; four waves walk independent groups.
-template <int Dim, int Threads, int Width>
+// from the group-to-head mapping; four Wave32 waves walk independent groups.
+template <int Dim, int Threads>
 __global__ __launch_bounds__(Threads) void write_int4_fp16_prefill_kernel(
     const half* __restrict__ key, const half* __restrict__ value,
     uint8_t* __restrict__ cache, const int64_t* __restrict__ slots,
     int64_t heads, int64_t num_blocks, int64_t block_size, int block_shift,
-    int64_t key_s0, int64_t key_s1, int64_t key_s2, int64_t value_s0,
-    int64_t value_s1, int64_t value_s2, int64_t cache_s0, int64_t cache_s1,
-    int64_t cache_s2, int64_t cache_s3) {
+    bool use_rht, int64_t key_s0, int64_t key_s1, int64_t key_s2,
+    int64_t value_s0, int64_t value_s1, int64_t value_s2, int64_t cache_s0,
+    int64_t cache_s1, int64_t cache_s2, int64_t cache_s3) {
   const int64_t token = blockIdx.x;
   const int64_t slot = slots[token];
   if (slot < 0) return;
@@ -142,8 +130,10 @@ __global__ __launch_bounds__(Threads) void write_int4_fp16_prefill_kernel(
   const int64_t page_slot =
       block_shift >= 0 ? slot & (block_size - 1) : slot % block_size;
   if (page >= num_blocks) return;
-  const int lane = threadIdx.x % Width, wave = threadIdx.x / Width;
+  const int lane = threadIdx.x & 31;
+  const int wave = threadIdx.x >> 5;
   constexpr int groups = Dim / 32;
+  constexpr int waves_per_cta = Threads / 32;
   for (int kind = 0; kind < 2; ++kind) {
     const half* source = kind == 0 ? key : value;
     const int64_t s0 = kind == 0 ? key_s0 : value_s0;
@@ -151,43 +141,26 @@ __global__ __launch_bounds__(Threads) void write_int4_fp16_prefill_kernel(
     const int64_t s2 = kind == 0 ? key_s2 : value_s2;
     uint8_t* token_cache =
         cache + kind * cache_s0 + page * cache_s1 + page_slot * cache_s2;
-    for (int64_t item = wave; item < heads * groups; item += Threads / Width) {
+    for (int64_t item = wave; item < heads * groups; item += waves_per_cta) {
       const int64_t head = item / groups;
-      const int group = item % groups;
-      const int64_t offset =
-          token * s0 + head * s1 + (group * 32 + lane * (32 / Width)) * s2;
+      const int group = static_cast<int>(item % groups);
+      const int64_t offset = token * s0 + head * s1 + (group * 32 + lane) * s2;
       const float x = __half2float(source[offset]);
-      float second = 0.0f;
-      if constexpr (Width == 16) second = __half2float(source[offset + s2]);
-      uint16_t scale_bits;
-      int zp;
-      float scale, inv;
-      const int code =
-          quantize_group<Width>(x, scale_bits, zp, second, scale, inv);
       uint8_t* row = token_cache + head * cache_s3;
-      if constexpr (Width == 16) {
-        const int odd = min(15, max(0, round_scaled(second, scale, inv) + zp));
-        row[group * 16 + lane] = code | (odd << 4);
-      } else {
-        const int even = __shfl(code, lane * 2, 32);
-        const int odd = __shfl(code, lane * 2 + 1, 32);
-        if (lane < 16) row[group * 16 + lane] = even | (odd << 4);
-      }
-      if (lane == 0) {
-        row[Dim / 2 + group * 2] = (scale_bits | zp) & 0xff;
-        row[Dim / 2 + group * 2 + 1] = (scale_bits | zp) >> 8;
-      }
+      quantize_and_store_group32(x, lane, group, kind, use_rht, row, Dim);
     }
   }
 }
 
 }  // namespace
 
-// Cache record: [D/2 payload bytes, D/32 little-endian uint16 scale/zp words].
-// Invalid slots are skipped; callers supply unique slots and finite FP16 input.
+// Cache record: [D/2 payload bytes, D/32 little-endian half2(scale, min)
+// words]. Invalid slots are skipped; callers supply unique slots and finite
+// FP16 input.
 void reshape_and_cache_int4_fp16_rdna2(torch::Tensor key, torch::Tensor value,
                                        torch::Tensor cache,
-                                       torch::Tensor slot_mapping) {
+                                       torch::Tensor slot_mapping,
+                                       bool use_rht) {
   TORCH_CHECK(key.is_cuda() && value.is_cuda() && cache.is_cuda() &&
                   slot_mapping.is_cuda(),
               "INT4 FP16 KV writer requires HIP tensors");
@@ -205,7 +178,7 @@ void reshape_and_cache_int4_fp16_rdna2(torch::Tensor key, torch::Tensor value,
   const int64_t tokens = key.size(0), heads = key.size(1), dim = key.size(2);
   TORCH_CHECK(heads > 0 && dim > 0 && dim % 32 == 0,
               "head dimension must be a positive multiple of 32");
-  const int64_t record_bytes = dim / 2 + 2 * (dim / 32);
+  const int64_t record_bytes = dim / 2 + 4 * (dim / 32);
   TORCH_CHECK(cache.dim() == 5 && cache.size(0) == 2 && cache.size(2) > 0 &&
                   cache.size(3) == heads && cache.size(4) == record_bytes,
               "cache must be [2, pages, block_size, heads, record_bytes]");
@@ -245,12 +218,12 @@ void reshape_and_cache_int4_fp16_rdna2(torch::Tensor key, torch::Tensor value,
             ? __builtin_ctzll(static_cast<unsigned long long>(page_size))
             : -1;
 #define LAUNCH_PREFILL(Dim)                                                   \
-  write_int4_fp16_prefill_kernel<Dim, kPrefillThreads, kPrefillGroupLanes>    \
+  write_int4_fp16_prefill_kernel<Dim, kPrefillThreads>                        \
       <<<static_cast<unsigned>(tokens), kPrefillThreads, 0, stream>>>(        \
           reinterpret_cast<const half*>(key.data_ptr()),                      \
           reinterpret_cast<const half*>(value.data_ptr()),                    \
           cache.data_ptr<uint8_t>(), slot_mapping.data_ptr<int64_t>(), heads, \
-          cache.size(1), cache.size(2), block_shift, key.stride(0),           \
+          cache.size(1), cache.size(2), block_shift, use_rht, key.stride(0),  \
           key.stride(1), key.stride(2), value.stride(0), value.stride(1),     \
           value.stride(2), cache.stride(0), cache.stride(1), cache.stride(2), \
           cache.stride(3))
@@ -268,8 +241,9 @@ void reshape_and_cache_int4_fp16_rdna2(torch::Tensor key, torch::Tensor value,
       reinterpret_cast<const half*>(key.data_ptr()),
       reinterpret_cast<const half*>(value.data_ptr()),
       cache.data_ptr<uint8_t>(), slot_mapping.data_ptr<int64_t>(), tokens,
-      heads, dim, cache.size(1), cache.size(2), key.stride(0), key.stride(1),
-      key.stride(2), value.stride(0), value.stride(1), value.stride(2),
-      cache.stride(0), cache.stride(1), cache.stride(2), cache.stride(3));
+      heads, dim, cache.size(1), cache.size(2), use_rht, key.stride(0),
+      key.stride(1), key.stride(2), value.stride(0), value.stride(1),
+      value.stride(2), cache.stride(0), cache.stride(1), cache.stride(2),
+      cache.stride(3));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

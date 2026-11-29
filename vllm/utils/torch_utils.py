@@ -51,6 +51,7 @@ STR_DTYPE_TO_TORCH_DTYPE = {
     "int4_per_token_head": torch.uint8,
     "int4_fp16_block": torch.uint8,
     "int8_per_token_head": torch.int8,
+    "int8_fp16_block": torch.uint8,
     "fp8_per_token_head": torch.uint8,
     "fp8_inc": torch.float8_e4m3fn,
     "fp8_ds_mla": torch.uint8,

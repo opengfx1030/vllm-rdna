@@ -1045,7 +1045,7 @@ def test_mono_qsa_hip_gate_requires_an_fp16_cache():
     v_cache = torch.zeros(8, PAGE, 1, HD, dtype=torch.float16, device=DEV)
     assert mq._hip_ok(q, k_cache, v_cache, heads)
 
-    record = HD // 2 + 2 * (HD // 32)
+    record = HD // 2 + 4 * (HD // 32)
     packed = torch.zeros(8, PAGE, 1, record, dtype=torch.uint8, device=DEV)
     assert not mq._hip_ok(q, packed, packed, heads)
     assert not mq._hip_ok(q, packed, v_cache, heads)

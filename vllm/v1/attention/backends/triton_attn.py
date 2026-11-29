@@ -411,9 +411,9 @@ class TritonAttentionBackend(AttentionBackend):
         use_mm_prefix: bool,
         device_capability: DeviceCapability,
     ) -> str | None:
-        if kv_cache_dtype != "int4_fp16_block":
+        if kv_cache_dtype not in ("int4_fp16_block", "int8_fp16_block"):
             return None
-        return "int4_fp16_block requires the native RDNA_ATTN backend"
+        return f"{kv_cache_dtype} requires the native RDNA_ATTN backend"
 
     @classmethod
     def supports_mm_prefix(cls) -> bool:
@@ -598,8 +598,11 @@ class TritonAttentionImpl(AttentionImpl):
 
         self._kv_quant_mode = get_kv_quant_mode(kv_cache_dtype)
         self._is_per_token_head_quant = self._kv_quant_mode.is_per_token_head
-        if self._kv_quant_mode == KVQuantMode.INT4_FP16_BLOCK:
-            raise ValueError("int4_fp16_block requires the native RDNA_ATTN backend")
+        if self._kv_quant_mode in (
+            KVQuantMode.INT4_FP16_BLOCK,
+            KVQuantMode.INT8_FP16_BLOCK,
+        ):
+            raise ValueError(f"{kv_cache_dtype} requires the native RDNA_ATTN backend")
 
         # Enable tensor descriptors for Q/K/V load/store on platforms that
         # benefit from HW 2D block reads (Intel XPU).  The dead branch

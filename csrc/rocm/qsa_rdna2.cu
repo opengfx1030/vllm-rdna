@@ -40,8 +40,9 @@
 #include <cuda_fp16.h>
 
 #include "rocm/ops.h"  // paged_mqa_logits_decode_rdna2
-// Packed INT4 + FP16 block-scale KV cache layout and its dequant helpers.
+// Packed INT4 + INT8 FP16 block-scale KV cache layouts and dequant helpers.
 #include "int4_kv_layout_common.cuh"
+#include "int8_kv_layout_common.cuh"
 
 namespace {
 
@@ -1014,7 +1015,8 @@ constexpr int QSA_LDS_DIM_256 = 256 + 8;
 
 __device__ __forceinline__ float qsa_exp2(float x) { return exp2f(x); }
 
-template <int BLOCK_N, int LDS_DIM, typename TIdx, bool IS_INT4 = false>
+template <int BLOCK_N, int LDS_DIM, typename TIdx, bool IS_INT4 = false,
+          bool IS_INT8 = false>
 __global__ void __launch_bounds__(QSA_MAX_THREADS)
     qsa_sparse_paged_gqa_splitk_kernel(
         const half* __restrict__ q, const half* __restrict__ k_cache,
@@ -1031,7 +1033,8 @@ __global__ void __launch_bounds__(QSA_MAX_THREADS)
         int64_t num_cache_blocks, int num_requests, int topk, int page_size,
         int page_table_width, int group_size, int head_dim, int num_query_heads,
         int num_splits, int num_tiles, int single_split, int vec8,
-        vllm::int4_kv::Int4KvArg<IS_INT4> int4 = {}) {
+        vllm::int4_kv::Int4KvArg<IS_INT4> int4 = {},
+        vllm::int8_kv::Int8KvArg<IS_INT8> int8 = {}) {
   const int row = blockIdx.x;
   const int kv_head = blockIdx.y;
   const int split_id = blockIdx.z;
@@ -1057,10 +1060,10 @@ __global__ void __launch_bounds__(QSA_MAX_THREADS)
   // group shares it. Both loops used to redo it per column in every warp.
   __shared__ int64_t s_koff[BLOCK_N];
   __shared__ int64_t s_voff[BLOCK_N];
-  // Scale-tail bases. Only the INT4 path reads them: the FP16 cache has no
+  // Scale-tail bases. Only quantized paths read them: the FP16 cache has no
   // separate scale region, so the arrays stay size 1 there.
-  __shared__ int64_t s_kscale[IS_INT4 ? BLOCK_N : 1];
-  __shared__ int64_t s_vscale[IS_INT4 ? BLOCK_N : 1];
+  __shared__ int64_t s_kscale[(IS_INT4 || IS_INT8) ? BLOCK_N : 1];
+  __shared__ int64_t s_vscale[(IS_INT4 || IS_INT8) ? BLOCK_N : 1];
   // Probabilities, kept as fp16 to match Triton's `probabilities.to(dtype)`.
   __shared__ half s_p[QSA_MAX_GROUP][BLOCK_N];
   // This tile's K and V, staged once and shared by every warp in the group.
@@ -1095,6 +1098,17 @@ __global__ void __launch_bounds__(QSA_MAX_THREADS)
       } else {
         for (int i = lane; i < head_dim; i += 32) {
           s_q[warp][i] = q_row[i];
+        }
+      }
+      if constexpr (IS_INT4) {
+        if (int4.use_rht) {
+          for (int base = 0; base < head_dim; base += 32) {
+            const int d = base + lane;
+            const int g = d >> 5;
+            const float qx = vllm::int4_kv::rdna2_rht32_lane(
+                __half2float(s_q[warp][d]), lane, g);
+            s_q[warp][d] = __float2half_rn(qx);
+          }
         }
       }
     }
@@ -1150,6 +1164,27 @@ __global__ void __launch_bounds__(QSA_MAX_THREADS)
                 valid ? (int64_t)physical_page * int4.scale_stride[1][0] +
                             (int64_t)kv_head * int4.scale_stride[1][1] +
                             (int64_t)page_offset * int4.scale_stride[1][2]
+                      : (int64_t)-1;
+          } else if constexpr (IS_INT8) {
+            s_koff[c] = valid
+                            ? (int64_t)physical_page * int8.data_stride[0][0] +
+                                  (int64_t)kv_head * int8.data_stride[0][1] +
+                                  (int64_t)page_offset * int8.data_stride[0][2]
+                            : (int64_t)-1;
+            s_kscale[c] =
+                valid ? (int64_t)physical_page * int8.scale_stride[0][0] +
+                            (int64_t)kv_head * int8.scale_stride[0][1] +
+                            (int64_t)page_offset * int8.scale_stride[0][2]
+                      : (int64_t)-1;
+            s_voff[c] = valid
+                            ? (int64_t)physical_page * int8.data_stride[1][0] +
+                                  (int64_t)kv_head * int8.data_stride[1][1] +
+                                  (int64_t)page_offset * int8.data_stride[1][2]
+                            : (int64_t)-1;
+            s_vscale[c] =
+                valid ? (int64_t)physical_page * int8.scale_stride[1][0] +
+                            (int64_t)kv_head * int8.scale_stride[1][1] +
+                            (int64_t)page_offset * int8.scale_stride[1][2]
                       : (int64_t)-1;
           } else {
             s_koff[c] = valid ? (int64_t)physical_page * stride_k_block +
@@ -1219,6 +1254,54 @@ __global__ void __launch_bounds__(QSA_MAX_THREADS)
                           reinterpret_cast<const uint8_t*>(v_cache) + voff,
                           int4.scales[1] + s_vscale[c], int4.data_stride[1][3],
                           int4.scale_stride[1][3], d)
+                    : __float2half(0.0f);
+          }
+        }
+      } else if constexpr (IS_INT8) {
+        if (int8.vector4) {
+          const int n8 = head_dim >> 3;
+          const int chunks = BLOCK_N * n8;
+          for (int i = (int)threadIdx.x; i < chunks; i += nthreads) {
+            const int c = i / n8;
+            const int j = i - c * n8;
+            const int d = 8 * j;
+            const int64_t koff = s_koff[c];
+            uint4 kv = make_uint4(0u, 0u, 0u, 0u);
+            if (koff >= 0) {
+              kv = vllm::int8_kv::int8_eight_from_rows(
+                  reinterpret_cast<const uint8_t*>(k_cache) + koff,
+                  int8.scales[0] + s_kscale[c], int8.scale_stride[0][3], d);
+            }
+            *reinterpret_cast<uint4*>(&s_k[c][d]) = kv;
+            const int64_t voff = s_voff[c];
+            uint4 vv = make_uint4(0u, 0u, 0u, 0u);
+            if (voff >= 0) {
+              vv = vllm::int8_kv::int8_eight_from_rows(
+                  reinterpret_cast<const uint8_t*>(v_cache) + voff,
+                  int8.scales[1] + s_vscale[c], int8.scale_stride[1][3], d);
+            }
+            *reinterpret_cast<uint4*>(&s_v[c][d]) = vv;
+          }
+        } else {
+          for (int i = (int)threadIdx.x; i < BLOCK_N * head_dim;
+               i += nthreads) {
+            const int c = i / head_dim;
+            const int d = i - c * head_dim;
+            const int64_t koff = s_koff[c];
+            s_k[c][d] =
+                (koff >= 0)
+                    ? vllm::int8_kv::int8_half_from_rows(
+                          reinterpret_cast<const uint8_t*>(k_cache) + koff,
+                          int8.scales[0] + s_kscale[c], int8.data_stride[0][3],
+                          int8.scale_stride[0][3], d)
+                    : __float2half(0.0f);
+            const int64_t voff = s_voff[c];
+            s_v[c][d] =
+                (voff >= 0)
+                    ? vllm::int8_kv::int8_half_from_rows(
+                          reinterpret_cast<const uint8_t*>(v_cache) + voff,
+                          int8.scales[1] + s_vscale[c], int8.data_stride[1][3],
+                          int8.scale_stride[1][3], d)
                     : __float2half(0.0f);
           }
         }
@@ -1860,12 +1943,13 @@ static int64_t qsa_pipe_pick_splits(int64_t programs, int64_t num_tiles,
 // is loaded straight into LDS, the packed record is dequantized into the
 // same fp16 LDS tile. Everything downstream (dot product, online softmax,
 // split-K merge) is shared.
-template <bool IS_INT4>
+template <bool IS_INT4, bool IS_INT8 = false>
 static torch::Tensor qsa_sparse_paged_attention_rdna2_impl(
     const at::Tensor& q, const at::Tensor& k_cache, const at::Tensor& v_cache,
     const at::Tensor& logical_indices, const at::Tensor& block_table,
     const at::Tensor& token_to_req, c10::optional<at::Tensor> out,
-    const vllm::int4_kv::Int4KvArg<IS_INT4>& int4_layout) {
+    const vllm::int4_kv::Int4KvArg<IS_INT4>& int4_layout,
+    const vllm::int8_kv::Int8KvArg<IS_INT8>& int8_layout = {}) {
   TORCH_CHECK(q.scalar_type() == at::kHalf,
               "qsa_sparse_paged_attention_rdna2: q must be fp16");
   TORCH_CHECK(q.dim() == 3, "qsa_sparse_paged_attention_rdna2: q must be 3D");
@@ -1918,11 +2002,12 @@ static torch::Tensor qsa_sparse_paged_attention_rdna2_impl(
   const int64_t rows = q.size(0);
   if (rows == 0) return result;
 
+  constexpr bool IS_PACKED = IS_INT4 || IS_INT8;
   const int64_t num_query_heads = q.size(1);
   const int64_t head_dim = q.size(2);
-  // The fp16 cache is [blocks, page_size, kv_heads, head_dim]; the packed
-  // cache is [pages, heads, slots, channels] so its head and slot dims swap.
-  const int64_t num_kv_heads = IS_INT4 ? k_cache.size(1) : k_cache.size(2);
+  // The fp16 cache is [blocks, page_size, kv_heads, head_dim]; packed caches
+  // are [pages, heads, slots, channels] so head and slot dims swap.
+  const int64_t num_kv_heads = IS_PACKED ? k_cache.size(1) : k_cache.size(2);
   TORCH_CHECK(
       num_kv_heads > 0 && num_query_heads % num_kv_heads == 0,
       "qsa_sparse_paged_attention_rdna2: query heads must be a multiple "
@@ -1931,7 +2016,7 @@ static torch::Tensor qsa_sparse_paged_attention_rdna2_impl(
   TORCH_CHECK(group_size >= 1,
               "qsa_sparse_paged_attention_rdna2: group_size must be >= 1");
   const int64_t topk = logical_indices.size(1);
-  const int64_t page_size = IS_INT4 ? k_cache.size(2) : k_cache.size(1);
+  const int64_t page_size = IS_PACKED ? k_cache.size(2) : k_cache.size(1);
   const int64_t page_table_width = block_table.size(1);
   const int64_t num_requests = block_table.size(0);
   const int64_t num_cache_blocks = k_cache.size(0);
@@ -1963,7 +2048,7 @@ static torch::Tensor qsa_sparse_paged_attention_rdna2_impl(
   bool vec8 = (head_dim % 8 == 0) && (q.stride(0) % 8 == 0) &&
               (q.stride(1) % 8 == 0) &&
               ((reinterpret_cast<uintptr_t>(q.const_data_ptr()) & 15) == 0);
-  if constexpr (!IS_INT4) {
+  if constexpr (!IS_PACKED) {
     vec8 =
         vec8 && (k_cache.stride(0) % 8 == 0) && (k_cache.stride(1) % 8 == 0) &&
         (k_cache.stride(2) % 8 == 0) && (v_cache.stride(0) % 8 == 0) &&
@@ -1977,7 +2062,7 @@ static torch::Tensor qsa_sparse_paged_attention_rdna2_impl(
   // K and V must share strides so that one 32-bit element offset addresses
   // both caches. VLLM_RDNA_QSA_PIPE=0 restores the legacy kernel.
   bool pipe_ok = false;
-  if constexpr (!IS_INT4) {
+  if constexpr (!IS_PACKED) {
     const int64_t max_elem = (k_cache.size(0) - 1) * k_cache.stride(0) +
                              (k_cache.size(1) - 1) * k_cache.stride(1) +
                              (k_cache.size(2) - 1) * k_cache.stride(2) +
@@ -2060,7 +2145,7 @@ static torch::Tensor qsa_sparse_paged_attention_rdna2_impl(
     using TIdx = decltype(idx_tag);
     auto* idx_ptr =
         reinterpret_cast<const TIdx*>(logical_indices.const_data_ptr());
-    if constexpr (!IS_INT4) {
+    if constexpr (!IS_PACKED) {
       if (use_pipe) {
 #define QSA_PIPE_LAUNCH(NW)                                                  \
   qsa_sparse_paged_gqa_pipe_kernel<NW, TIdx><<<grid, NW * 32, 0, stream>>>(  \
@@ -2087,7 +2172,7 @@ static torch::Tensor qsa_sparse_paged_attention_rdna2_impl(
       }
     }
 #define QSA_ATTN_LAUNCH(BN, LD)                                               \
-  qsa_sparse_paged_gqa_splitk_kernel<BN, LD, TIdx, IS_INT4>                   \
+  qsa_sparse_paged_gqa_splitk_kernel<BN, LD, TIdx, IS_INT4, IS_INT8>          \
       <<<grid, attn_threads, 0, stream>>>(                                    \
           reinterpret_cast<const half*>(q.const_data_ptr()),                  \
           reinterpret_cast<const half*>(k_cache.const_data_ptr()),            \
@@ -2102,7 +2187,7 @@ static torch::Tensor qsa_sparse_paged_attention_rdna2_impl(
           (int)topk, (int)page_size, (int)page_table_width, (int)group_size,  \
           (int)head_dim, (int)num_query_heads, (int)num_splits,               \
           (int)num_tiles, (num_splits == 1) ? 1 : 0, vec8 ? 1 : 0,            \
-          int4_layout)
+          int4_layout, int8_layout)
     if (head_dim <= 128) {
       if (block_n <= 16) {
         QSA_ATTN_LAUNCH(16, QSA_LDS_DIM_128);
@@ -2160,26 +2245,21 @@ torch::Tensor qsa_sparse_paged_attention_rdna2(
       unused);
 }
 
-// Packed INT4 + FP16 block-scale main KV cache. `k_cache`/`v_cache` are the
-// payload views [pages, heads, slots, D/2] and `k_scale`/`v_scale` are the
-// matching scale views [pages, heads, slots, D/32]; the scale words are a
-// window onto the tail of the same physical records, so they carry their own
-// strides. The dequantized values land in the same fp16 LDS tile the fp16
-// path fills, so the attention math is identical.
+// Packed INT4 + FP16 block-(scale, min) main KV cache.
 torch::Tensor qsa_sparse_paged_attention_int4_rdna2(
     const at::Tensor& q, const at::Tensor& k_cache, const at::Tensor& v_cache,
     const at::Tensor& k_scale, const at::Tensor& v_scale,
     const at::Tensor& logical_indices, const at::Tensor& block_table,
-    const at::Tensor& token_to_req, c10::optional<at::Tensor> out) {
+    const at::Tensor& token_to_req, c10::optional<at::Tensor> out,
+    bool use_rht) {
   TORCH_CHECK(
       k_cache.scalar_type() == at::kByte && v_cache.scalar_type() == at::kByte,
       "qsa_sparse_paged_attention_int4_rdna2: packed cache must be "
       "uint8");
-  TORCH_CHECK(k_scale.scalar_type() == torch::kUInt16 ||
-                  k_scale.scalar_type() == torch::kInt16 ||
-                  k_scale.scalar_type() == torch::kHalf,
+  TORCH_CHECK(k_scale.scalar_type() == torch::kInt32 &&
+                  v_scale.scalar_type() == torch::kInt32,
               "qsa_sparse_paged_attention_int4_rdna2: scale words must be "
-              "16-bit raw values");
+              "int32 half2(scale, min) values");
   const int64_t head_dim = q.size(2);
   TORCH_CHECK(k_cache.dim() == 4 && k_cache.sizes() == v_cache.sizes(),
               "qsa_sparse_paged_attention_int4_rdna2: k_cache/v_cache must be "
@@ -2199,8 +2279,50 @@ torch::Tensor qsa_sparse_paged_attention_int4_rdna2(
               "qsa_sparse_paged_attention_int4_rdna2: the scale view must "
               "cover the same pages, heads and slots as the payload");
   const auto layout =
-      vllm::int4_kv::make_layout(k_cache, v_cache, k_scale, v_scale);
-  return qsa_sparse_paged_attention_rdna2_impl<true>(
+      vllm::int4_kv::make_layout(k_cache, v_cache, k_scale, v_scale, use_rht);
+  return qsa_sparse_paged_attention_rdna2_impl<true, false>(
       q, k_cache, v_cache, logical_indices, block_table, token_to_req, out,
       layout);
+}
+
+// Packed asymmetric INT8 + FP16 block-(scale, zero) main KV cache.
+torch::Tensor qsa_sparse_paged_attention_int8_rdna2(
+    const at::Tensor& q, const at::Tensor& k_cache, const at::Tensor& v_cache,
+    const at::Tensor& k_scale, const at::Tensor& v_scale,
+    const at::Tensor& logical_indices, const at::Tensor& block_table,
+    const at::Tensor& token_to_req, c10::optional<at::Tensor> out) {
+  TORCH_CHECK(
+      (k_cache.scalar_type() == at::kChar ||
+       k_cache.scalar_type() == at::kByte) &&
+          (v_cache.scalar_type() == at::kChar ||
+           v_cache.scalar_type() == at::kByte),
+      "qsa_sparse_paged_attention_int8_rdna2: packed cache must be int8/uint8");
+  TORCH_CHECK(k_scale.scalar_type() == torch::kInt32 &&
+                  v_scale.scalar_type() == torch::kInt32,
+              "qsa_sparse_paged_attention_int8_rdna2: scale words must be "
+              "int32 half2(scale, zero) values");
+  const int64_t head_dim = q.size(2);
+  TORCH_CHECK(k_cache.dim() == 4 && k_cache.sizes() == v_cache.sizes(),
+              "qsa_sparse_paged_attention_int8_rdna2: k_cache/v_cache must be "
+              "4D and share a shape");
+  TORCH_CHECK(k_scale.dim() == 4 && k_scale.sizes() == v_scale.sizes(),
+              "qsa_sparse_paged_attention_int8_rdna2: k_scale/v_scale must be "
+              "4D and share a shape");
+  TORCH_CHECK(k_cache.size(3) == head_dim,
+              "qsa_sparse_paged_attention_int8_rdna2: packed cache must hold "
+              "D payload bytes per record");
+  TORCH_CHECK(k_scale.size(3) == head_dim / 32,
+              "qsa_sparse_paged_attention_int8_rdna2: scale view must hold "
+              "D/32 scale words per record");
+  TORCH_CHECK(k_cache.size(0) == k_scale.size(0) &&
+                  k_cache.size(1) == k_scale.size(1) &&
+                  k_cache.size(2) == k_scale.size(2),
+              "qsa_sparse_paged_attention_int8_rdna2: the scale view must "
+              "cover the same pages, heads and slots as the payload");
+  vllm::int4_kv::NoInt4KvLayout unused{};
+  const auto layout =
+      vllm::int8_kv::make_layout(k_cache, v_cache, k_scale, v_scale);
+  return qsa_sparse_paged_attention_rdna2_impl<false, true>(
+      q, k_cache, v_cache, logical_indices, block_table, token_to_req, out,
+      unused, layout);
 }
