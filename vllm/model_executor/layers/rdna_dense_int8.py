@@ -18,6 +18,11 @@ copy: ~2 GB/rank less than shadow+fp16. Prefill-shaped calls (M > 8) then dequan
 shadow on the fly (`dequant`) into a transient fp16 [N, K] for the rocBLAS GEMM -- a
 per-call cost of one N*K*3-byte pass, ~0.3 % of a 2048-token chunk. Layers whose shadow
 is skipped (tiny / K % 16 != 0) keep their fp16 weight and are unaffected.
+
+The dequant runs the gfx1030 HIP kernel `dequant_i8_f16_rdna2`
+(csrc/rocm/dequant_i8_f16_rdna2.cu) by default, bit-identical to the
+`torch.mul` it replaces. VLLM_RDNA_DENSE_INT8_DEQUANT_HIP=0 restores `torch.mul`
+for the rollback A/B.
 """
 
 import os
@@ -72,6 +77,54 @@ def is_released(weight: torch.Tensor) -> bool:
 
 _SCRATCH: dict[tuple, torch.Tensor] = {}
 
+_DEQUANT_HIP: bool | None = None
+_DEQUANT_HIP_AVAIL: bool | None = None
+
+
+def _dequant_hip_enabled() -> bool:
+    """VLLM_RDNA_DENSE_INT8_DEQUANT_HIP=0 restores the torch.mul fallback."""
+    global _DEQUANT_HIP
+    if _DEQUANT_HIP is None:
+        _DEQUANT_HIP = os.getenv("VLLM_RDNA_DENSE_INT8_DEQUANT_HIP", "1") != "0"
+    return _DEQUANT_HIP
+
+
+def _dequant_hip_available() -> bool:
+    global _DEQUANT_HIP_AVAIL
+    if _DEQUANT_HIP_AVAIL is None:
+        from vllm.platforms.rdna import on_rdna2
+
+        available = False
+        if on_rdna2():
+            import vllm._custom_ops  # noqa: F401
+
+            available = hasattr(
+                getattr(torch.ops, "_rocm_C", None), "dequant_i8_f16_rdna2"
+            )
+        _DEQUANT_HIP_AVAIL = available
+        logger.info(
+            "dense int8 prefill dequant: %s",
+            "HIP dequant_i8_f16_rdna2" if available else "torch.mul",
+        )
+    return _DEQUANT_HIP_AVAIL
+
+
+def _dequant_hip_ok(weight_i8: torch.Tensor, scale: torch.Tensor) -> bool:
+    """True when the HIP kernel covers this call; everything else uses torch.mul."""
+    return (
+        _dequant_hip_enabled()
+        and weight_i8.is_cuda
+        and weight_i8.dim() == 2
+        and weight_i8.dtype == torch.int8
+        and weight_i8.is_contiguous()
+        and scale.dtype == torch.float16
+        and scale.is_contiguous()
+        and scale.device == weight_i8.device
+        and weight_i8.shape[1] % 16 == 0
+        and weight_i8.data_ptr() % 16 == 0
+        and _dequant_hip_available()
+    )
+
 
 def dequant(weight_i8: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     """fp16 [N, K] view of the per-channel int8 shadow, in a persistent scratch.
@@ -91,7 +144,10 @@ def dequant(weight_i8: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     if buf is None:
         buf = torch.empty((n, k), dtype=torch.float16, device=weight_i8.device)
         _SCRATCH[key] = buf
-    torch.mul(weight_i8, scale[:, None], out=buf)
+    if _dequant_hip_ok(weight_i8, scale):
+        torch.ops._rocm_C.dequant_i8_f16_rdna2(weight_i8, scale, buf)
+    else:
+        torch.mul(weight_i8, scale[:, None], out=buf)
     return buf
 
 
