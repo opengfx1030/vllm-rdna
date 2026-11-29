@@ -231,7 +231,21 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         if prefill_batch_desc.cg_mode == CUDAGraphMode.FULL:
             # Replay the full graph for draft prefill.
             assert self.prefill_cudagraph_manager is not None
-            self.prefill_cudagraph_manager.run_fullgraph(prefill_batch_desc)
+            if self.prefill_cudagraph_manager.expert_cache_graphs:
+                with set_forward_context(
+                    attn_metadata,
+                    self.vllm_config,
+                    num_tokens=prefill_batch_desc.num_tokens,
+                    cudagraph_runtime_mode=CUDAGraphMode.FULL,
+                    num_tokens_across_dp=num_tokens_across_dp,
+                    slot_mapping=slot_mappings,
+                    batch_descriptor=BatchDescriptor(
+                        num_tokens=prefill_batch_desc.num_tokens
+                    ),
+                ):
+                    self.prefill_cudagraph_manager.run_fullgraph(prefill_batch_desc)
+            else:
+                self.prefill_cudagraph_manager.run_fullgraph(prefill_batch_desc)
         else:
             # The target model's attention metadata and slot mappings
             # can directly be used for draft prefill, because of the
