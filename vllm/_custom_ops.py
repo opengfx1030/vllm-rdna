@@ -1557,6 +1557,85 @@ def rdna_hint_flex_moe_gemm_rdna2(
     )  # fmt: skip
 
 
+def hi2_moe_transform_rdna2(
+    x: torch.Tensor,
+    src_div: int,
+    expert_ids_flat: torch.Tensor,
+    col_scale: torch.Tensor,
+    col_off: int,
+    act_offset: int,
+    out: torch.Tensor,
+) -> None:
+    """Wave32 zero-LDS 1D FWHT-128 activation transform for HI2 MoE."""
+    torch.ops._rocm_C.hi2_moe_transform_rdna2(
+        x, src_div, expert_ids_flat, col_scale, col_off, act_offset, out
+    )
+
+
+def hi2_moe_swiglu_transform_rdna2(
+    gate_up: torch.Tensor,
+    expert_ids_flat: torch.Tensor,
+    col_scale: torch.Tensor,
+    col_off: int,
+    act_offset: int,
+    gate_softcap: float,
+    up_softcap: float,
+    out: torch.Tensor,
+) -> None:
+    """Fused softcapped SwiGLU + wave32 1D FWHT-128 transform for HI2 MoE."""
+    torch.ops._rocm_C.hi2_moe_swiglu_transform_rdna2(
+        gate_up,
+        expert_ids_flat,
+        col_scale,
+        col_off,
+        act_offset,
+        gate_softcap,
+        up_softcap,
+        out,
+    )
+
+
+def hi2_moe_gemm_rdna2(
+    x_rot: torch.Tensor,
+    sorted_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    ntpp: torch.Tensor,
+    w: dict[str, torch.Tensor],
+    block_size_m: int,
+    num_parts: int,
+    rows_per_part: int,
+    k: int,
+    out: torch.Tensor,
+) -> None:
+    """Grouped HI2 MoE GEMM (SoA INT3, LDS LUTs, hoisted row_scale)."""
+    torch.ops._rocm_C.hi2_moe_gemm_rdna2(
+        x_rot,
+        sorted_ids,
+        expert_ids,
+        ntpp,
+        w["codes"],
+        w["code_off"],
+        w["row_scale"],
+        w["row_nbits"],
+        w["part_off"],
+        w["cb2"],
+        w["cb3"],
+        w["cb4"],
+        block_size_m,
+        num_parts,
+        rows_per_part,
+        k,
+        out,
+    )
+
+
+def hi2_moe_reduce_rdna2(
+    rows: torch.Tensor, topk_w: torch.Tensor, out: torch.Tensor
+) -> None:
+    """Deterministic ascending-k fp32 top-k weighted reduction -> fp16."""
+    torch.ops._rocm_C.hi2_moe_reduce_rdna2(rows, topk_w, out)
+
+
 def rdna_hint_flex_act_quant_rdna2(
     x: torch.Tensor,
     col_scale: torch.Tensor,
@@ -1779,6 +1858,27 @@ if hasattr(torch.ops, "_rocm_C") and hasattr(
 
 # Own guards: a _rocm_C built before these ops existed still has the ops above, and
 # register_fake on a missing op raises at import, which would break every model.
+if hasattr(torch.ops, "_rocm_C") and hasattr(
+    torch.ops._rocm_C, "hi2_moe_transform_rdna2"
+):
+
+    @register_fake("_rocm_C::hi2_moe_transform_rdna2")
+    def _hi2_moe_transform_rdna2_fake(*args) -> None:
+        return
+
+    @register_fake("_rocm_C::hi2_moe_swiglu_transform_rdna2")
+    def _hi2_moe_swiglu_transform_rdna2_fake(*args) -> None:
+        return
+
+    @register_fake("_rocm_C::hi2_moe_gemm_rdna2")
+    def _hi2_moe_gemm_rdna2_fake(*args) -> None:
+        return
+
+    @register_fake("_rocm_C::hi2_moe_reduce_rdna2")
+    def _hi2_moe_reduce_rdna2_fake(*args) -> None:
+        return
+
+
 if hasattr(torch.ops, "_rocm_C") and hasattr(
     torch.ops._rocm_C, "rdna_hint_flex_dense_gemm_rdna2"
 ):

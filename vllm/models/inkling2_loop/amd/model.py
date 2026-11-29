@@ -29,7 +29,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces import SupportsMultiModal
 
 from ..configs import Inkling2LoopConfig, Inkling2LoopTextConfig
-from . import blocks, fuse_chain, loader
+from . import blocks, fuse_chain, hi2, loader
 from .attention import (
     Inkling2Attention,
     StaticSconv,
@@ -202,7 +202,11 @@ class Inkling2DecoderLayer(nn.Module):
         self.mlp_input = blocks.BlockAttentionResidual(config)
         self.self_attn = Inkling2Attention(config, layer_idx, tp)
         self.mlp = Inkling2LoopMoE(
-            config, quant_format, prefix=f"{prefix}.mlp", tp_size=tp.size
+            config,
+            quant_format,
+            prefix=f"{prefix}.mlp",
+            tp_size=tp.size,
+            tp_rank=tp.rank,
         )
         if self.is_full:
             self.q_input_layernorm = blocks.Inkling2RMSNorm(H, eps)
@@ -1205,6 +1209,11 @@ def _check_expert(name: str, src: torch.Tensor, target: torch.Tensor) -> None:
         )
 
 
+def serving_checkpoint_name(name: str) -> str:
+    """Map top-level ``lm_head.weight`` to ``model.llm.unembed.weight``."""
+    return "model.llm.unembed.weight" if name == "lm_head.weight" else name
+
+
 class Inkling2LoopTextForCausalLM(nn.Module):
     """Text model of Inkling-2-Mini; the served class adds the vision tower (below).
 
@@ -1632,6 +1641,7 @@ class Inkling2LoopTextForCausalLM(nn.Module):
             self._max_tokens,
             device,
             tp_size=self.tp.size,
+            hi2=any(m.quant_format == "hi2" for m in self._moe_modules),
             tap_dtype=torch.bfloat16 if self._has_spec_config else torch.float32,
         )
         workspace = torch.accelerator.memory_allocated(device) - before
@@ -1689,6 +1699,8 @@ class Inkling2LoopTextForCausalLM(nn.Module):
             return "model.norm.weight"
         if name == "model.llm.unembed.weight":
             return "lm_head.weight"
+        if name == "model.llm.message_input.query":
+            return "model.message_input.query"
         if name == "model.llm.attn_res.output_query":
             return "model.final_input.query"
         m = re.match(r"^model\.llm\.attn_res\.mlp_queries\.(\d+)$", name)
@@ -1754,6 +1766,18 @@ class Inkling2LoopTextForCausalLM(nn.Module):
         for name, tensor in weights:
             if name.startswith("mtp."):
                 continue
+            if name.startswith("model.language_model."):
+                parsed = hi2.parse_tensor_name(name)
+                if parsed is not None:
+                    layer, group, field = parsed
+                    self.model.layers[layer].mlp.load_hi2_field(group, field, tensor)
+                    loaded.add(f"model.layers.{layer}.mlp.experts.{group}.{field}")
+                    continue
+                served = loader.hf_to_serving(name)
+                if served is None:
+                    raise KeyError(f"unmapped Inkling-2 HI2 v4 tensor {name!r}")
+                name = served
+            name = serving_checkpoint_name(name)
             if name in (
                 "model.llm.middle_cycle_cross_pass_queries",
                 "model.llm.middle_cycle_cross_pass_kv_queries",

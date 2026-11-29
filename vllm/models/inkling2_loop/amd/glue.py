@@ -126,6 +126,7 @@ class Inkling2GlueWorkspace:
         max_tokens: int,
         device: torch.device | str,
         tp_size: int = 1,
+        hi2: bool = False,
         tap_dtype: torch.dtype = torch.float32,
     ) -> None:
         if max_tokens < 1:
@@ -224,6 +225,13 @@ class Inkling2GlueWorkspace:
         self.post_pad = torch.empty(1, **i32)
         self.route_counters = torch.zeros(chunk + 1, **i32)  # zero ONCE
         self.no_weights = torch.empty(0, **f32)
+        self.hi2 = hi2
+        if hi2:
+            # Pad width >= max(H, 128-aligned TP inter) so both w13 (H) and
+            # overlap-tiled w2 ((inter/128 + 1) * 128) fit cleanly.
+            inter_pad = ((inter + 127) // 128 + 1) * 128
+            self.f16["moe_x"] = torch.empty(chunk * K * max(H, inter_pad), **f16)
+            self.f16["moe_w2"] = torch.empty(chunk * K * H, **f16)
         # Reusable pinned host buffer + event for MoE expert offload route readback
         # (allocated lazily only when an offloaded MoE layer actually uses it).
         self._offload_host_ids: torch.Tensor | None = None
@@ -385,6 +393,16 @@ class Inkling2GlueWorkspace:
             )
             self._moe_views[key] = views
         return views
+
+    def moe_hidden_view(self, tokens: int) -> torch.Tensor:
+        """``[tokens * top_k, H]`` w2 output scratch (fp16, preallocated)."""
+        return self.f16["moe_w2"][: tokens * self.K * self.H].view(
+            tokens * self.K, self.H
+        )
+
+    def moe_x_view(self, tokens: int, width: int) -> torch.Tensor:
+        """``[tokens * top_k, width]`` row-major view of the per-pair scratch."""
+        return self.f16["moe_x"][: tokens * self.K * width].view(tokens * self.K, width)
 
     # -- per-step views ---------------------------------------------------------------
     def bind(self, T: int) -> SimpleNamespace:

@@ -1837,6 +1837,29 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
                 &rdna_hint_flex_moe_gemm_rdna2);
   rocm_ops.impl("rdna_hint_flex_gemv_i8_rdna2", torch::kCUDA,
                 &rdna_hint_flex_gemv_i8_rdna2);
+
+  rocm_ops.def(
+      "hi2_moe_transform_rdna2(Tensor x, int src_div, "
+      "Tensor expert_ids_flat, Tensor col_scale, int col_off, int act_offset, "
+      "Tensor! out) -> ()");
+  rocm_ops.impl("hi2_moe_transform_rdna2", torch::kCUDA,
+                &hi2_moe_transform_rdna2);
+  rocm_ops.def(
+      "hi2_moe_swiglu_transform_rdna2(Tensor gate_up, "
+      "Tensor expert_ids_flat, Tensor col_scale, int col_off, int act_offset, "
+      "float gate_softcap, float up_softcap, Tensor! out) -> ()");
+  rocm_ops.impl("hi2_moe_swiglu_transform_rdna2", torch::kCUDA,
+                &hi2_moe_swiglu_transform_rdna2);
+  rocm_ops.def(
+      "hi2_moe_gemm_rdna2(Tensor x_rot, Tensor sorted_ids, "
+      "Tensor expert_ids, Tensor ntpp, Tensor codes, Tensor code_off, "
+      "Tensor row_scale, Tensor row_nbits, Tensor part_off, "
+      "Tensor cb2, Tensor cb3, Tensor cb4, int block_size_m, "
+      "int num_parts, int rows_per_part, int k, Tensor! out) -> ()");
+  rocm_ops.impl("hi2_moe_gemm_rdna2", torch::kCUDA, &hi2_moe_gemm_rdna2);
+  rocm_ops.def(
+      "hi2_moe_reduce_rdna2(Tensor rows, Tensor topk_w, Tensor! out) -> ()");
+  rocm_ops.impl("hi2_moe_reduce_rdna2", torch::kCUDA, &hi2_moe_reduce_rdna2);
 #endif
 
   // EXL3 (QTIP-style bitshift trellis) kernels are RDNA-generic

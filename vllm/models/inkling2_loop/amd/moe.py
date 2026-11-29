@@ -53,6 +53,7 @@ from torch import nn
 
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 
+from . import hi2
 from .glue import FUSE_GLUE
 
 __all__ = [
@@ -818,9 +819,10 @@ class Inkling2LoopMoE(_ExpertsKernel):
     def __init__(
         self,
         config: Any,
-        quant_format: Literal["nvfp4", "mxfp8"],
+        quant_format: Literal["nvfp4", "mxfp8", "hi2"],
         prefix: str = "",
         tp_size: int = 1,
+        tp_rank: int = 0,
         *,
         offload_slots: int | None = None,
         offload_copy: str | None = None,
@@ -830,7 +832,7 @@ class Inkling2LoopMoE(_ExpertsKernel):
         offload_prefetch_topk: int | None = None,
         offload_prefetch_max: int | None = None,
     ) -> None:
-        if quant_format not in ("nvfp4", "mxfp8"):
+        if quant_format not in ("nvfp4", "mxfp8", "hi2"):
             raise ValueError(f"unsupported quant_format {quant_format!r}")
         super().__init__(config)
         if config.intermediate_size % tp_size:
@@ -838,6 +840,27 @@ class Inkling2LoopMoE(_ExpertsKernel):
                 f"intermediate_size {config.intermediate_size} is not divisible by "
                 f"tensor parallel size {tp_size}"
             )
+        self.tp_size = tp_size
+        self.tp_rank = int(tp_rank)
+        self.config_intermediate = int(config.intermediate_size)
+        self.intermediate_dim = config.intermediate_size // tp_size
+        self.quant_format: Literal["nvfp4", "mxfp8", "hi2"] = quant_format
+        self.prefix = prefix
+        self.top_k = config.num_experts_per_tok
+        self.gate = _MoEGate(config)
+        self.expert_cache: Any = None
+        self._visit_demands: list[int] = [0, 0]
+        self._visit_misses: list[int] = [0, 0]
+        if quant_format == "hi2":
+            self.offload_slots = 0
+            self._hi2_staging: dict[str, dict[str, torch.Tensor]] = {}
+            self._hi2_weights: dict[str, dict[str, torch.Tensor]] = {}
+            self._hi2_col_off: dict[str, int] = {}
+            self._hi2_act_offset: dict[str, int] = {}
+            self._hi2_k: dict[str, int] = {}
+            self._expert_names: tuple[str, ...] = ()
+            self._processed = False
+            return
         env_slots, env_copy, env_policy, env_decay = moe_offload_config()
         env_pref, env_pref_topk, env_pref_max = moe_offload_prefetch_config()
         self.offload_slots = env_slots if offload_slots is None else int(offload_slots)
@@ -875,15 +898,6 @@ class Inkling2LoopMoE(_ExpertsKernel):
                 )
             if self.offload_decay <= 0:
                 raise ValueError(f"offload_decay must be > 0, got {self.offload_decay}")
-        self.tp_size = tp_size
-        self.intermediate_dim = config.intermediate_size // tp_size
-        self.quant_format = quant_format
-        self.prefix = prefix
-        self.top_k = config.num_experts_per_tok
-        self.gate = _MoEGate(config)
-        self.expert_cache: Any = None
-        self._visit_demands: list[int] = [0, 0]
-        self._visit_misses: list[int] = [0, 0]
 
         num_e, hidden, inter = self.num_experts, self.hidden_dim, self.intermediate_dim
         fp8 = torch.float8_e4m3fn
@@ -950,8 +964,79 @@ class Inkling2LoopMoE(_ExpertsKernel):
         self.gate.e_score_correction_bias.data.copy_(bias)
 
     @torch.no_grad()
+    def load_hi2_field(self, group: str, field: str, tensor: torch.Tensor) -> None:
+        """Stage one stacked HI2 field (``gate_up`` / ``down``) on CPU."""
+        if self.quant_format != "hi2":
+            raise RuntimeError(
+                f"{self.prefix}: unexpected HI2 field on {self.quant_format} MoE"
+            )
+        if group not in hi2.STACK_GROUPS:
+            raise ValueError(f"{self.prefix}: unknown HI2 stack group {group!r}")
+        if field not in hi2.STACK_FIELDS:
+            raise ValueError(f"{self.prefix}: unknown HI2 field {field!r}")
+        self._hi2_staging.setdefault(group, {})[field] = tensor.detach().cpu()
+
+    @torch.no_grad()
+    def _finalize_hi2(self) -> None:
+        """Validate, TP-slice (128-tile aligned), repack INT3->SoA, stage on GPU."""
+        device = self.gate.weight.device
+        lo = self.tp_rank * self.intermediate_dim
+        hi = (self.tp_rank + 1) * self.intermediate_dim
+        req = set(hi2.FIELDS) | {"part_off"}
+        for group, (stage, nparts) in hi2.STACK_GROUPS.items():
+            raw_dict = self._hi2_staging.get(group)
+            if not raw_dict:
+                raise RuntimeError(f"{self.prefix}: missing HI2 group {group!r}")
+            missing = req - set(raw_dict)
+            if missing:
+                raise RuntimeError(
+                    f"{self.prefix}.{group}: missing HI2 fields {sorted(missing)}"
+                )
+            raw = {
+                k: v.to(device).contiguous()
+                for k, v in hi2.canonicalize_stack(raw_dict).items()
+            }
+            raw_dict.clear()
+            rows_per_part = (
+                self.config_intermediate if stage == "w13" else self.hidden_dim
+            )
+            k_full = self.hidden_dim if stage == "w13" else self.config_intermediate
+            sliced, col_off, act_offset = hi2.slice_stack(
+                raw,
+                stage,
+                parts=nparts,
+                rows_per_part=rows_per_part,
+                k=k_full,
+                lo=lo,
+                hi=hi,
+                experts=self.num_experts,
+            )
+            del raw
+            soa = hi2.repack_int3_soa(sliced)
+            del sliced
+            self._hi2_col_off[stage] = col_off
+            self._hi2_act_offset[stage] = act_offset
+            self._hi2_k[stage] = hi2.infer_k(soa)
+            dev_map: dict[str, torch.Tensor] = {}
+            for k, v in soa.items():
+                t = v.contiguous()
+                self.register_buffer(f"_hi2_{stage}_{k}", t, persistent=False)
+                dev_map[k] = t
+            for opt in hi2.OPTIONAL_FIELDS:
+                if opt not in dev_map:
+                    empty = torch.empty(0, dtype=torch.float16, device=device)
+                    self.register_buffer(f"_hi2_{stage}_{opt}", empty, persistent=False)
+                    dev_map[opt] = empty
+            self._hi2_weights[stage] = dev_map
+        self._hi2_staging.clear()
+        self._processed = True
+
+    @torch.no_grad()
     def process_weights_after_loading(self) -> None:
         if self._processed:
+            return
+        if self.quant_format == "hi2":
+            self._finalize_hi2()
             return
         device = self.gate.weight.device
         step = self.repack_chunk_experts
@@ -1433,6 +1518,218 @@ class Inkling2LoopMoE(_ExpertsKernel):
                 self.up_softcap,
             )
 
+    @staticmethod
+    def _require_gfx10x(where: str) -> None:
+        from vllm.platforms.rocm import on_gfx10x
+
+        if not on_gfx10x():
+            raise RuntimeError(f"{where}: the HI2 v4 expert GEMMs need gfx1030 (RDNA2)")
+
+    def _forward_chunk_hi2(
+        self,
+        hidden_states: torch.Tensor,
+        top_k_index: torch.Tensor,
+        top_k_weights: torch.Tensor,
+        block_size_m: int | None = None,
+    ) -> torch.Tensor:
+        self._require_gfx10x(f"{self.prefix}: HI2 eager experts")
+        from vllm import _custom_ops as ops
+        from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
+            moe_align_block_size,
+        )
+
+        tokens, top_k = top_k_index.shape
+        device = hidden_states.device
+        pairs = tokens * top_k
+        x = hidden_states.to(torch.float16).contiguous()
+        flat = top_k_index.to(torch.int32).reshape(-1).contiguous()
+        bm = (
+            _block_size_m(tokens, top_k, self.num_experts)
+            if block_size_m is None
+            else block_size_m
+        )
+        sorted_ids, expert_ids, ntpp = moe_align_block_size(
+            flat.view(pairs, 1),
+            bm,
+            self.num_experts,
+            pad_sorted_ids=True,
+            ignore_invalid_experts=True,
+        )
+        w13, w2 = self._hi2_weights["w13"], self._hi2_weights["w2"]
+        k13, k2 = self._hi2_k["w13"], self._hi2_k["w2"]
+
+        xp = torch.empty(pairs, k13, dtype=torch.float16, device=device)
+        ops.hi2_moe_transform_rdna2(
+            x,
+            top_k,
+            flat,
+            w13["col_scale"],
+            self._hi2_col_off["w13"],
+            self._hi2_act_offset["w13"],
+            xp,
+        )
+        gu = torch.empty(
+            pairs, 2 * self.intermediate_dim, dtype=torch.float16, device=device
+        )
+        ops.hi2_moe_gemm_rdna2(
+            xp, sorted_ids, expert_ids, ntpp, w13, bm, 2, self.intermediate_dim, k13, gu
+        )
+        hp = torch.empty(pairs, k2, dtype=torch.float16, device=device)
+        ops.hi2_moe_swiglu_transform_rdna2(
+            gu,
+            flat,
+            w2["col_scale"],
+            self._hi2_col_off["w2"],
+            self._hi2_act_offset["w2"],
+            self.gate_softcap,
+            self.up_softcap,
+            hp,
+        )
+        y = torch.empty(pairs, self.hidden_dim, dtype=torch.float16, device=device)
+        ops.hi2_moe_gemm_rdna2(
+            hp, sorted_ids, expert_ids, ntpp, w2, bm, 1, self.hidden_dim, k2, y
+        )
+        out = torch.empty(tokens, self.hidden_dim, dtype=torch.float16, device=device)
+        ops.hi2_moe_reduce_rdna2(y, top_k_weights.to(torch.float32).contiguous(), out)
+        return out.to(hidden_states.dtype)
+
+    def _hi2_kernel_forward(
+        self,
+        hidden_states: torch.Tensor,
+        top_k_index: torch.Tensor,
+        top_k_weights: torch.Tensor,
+    ) -> torch.Tensor:
+        out = torch.empty_like(hidden_states)
+        step = self.max_tokens_per_call
+        for start in range(0, hidden_states.shape[0], step):
+            end = min(start + step, hidden_states.shape[0])
+            out[start:end] = self._forward_chunk_hi2(
+                hidden_states[start:end],
+                top_k_index[start:end],
+                top_k_weights[start:end],
+            )
+        return out
+
+    @torch.no_grad()
+    def forward_reference(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Pure-torch float64/float32 HI2 correctness oracle (CPU or GPU)."""
+        if not self._processed or self.quant_format != "hi2":
+            raise RuntimeError(
+                f"{self.prefix}: forward_reference requires processed hi2 weights"
+            )
+        if hasattr(self.gate, "weight"):
+            _, weights, ids = self.gate(hidden_states)
+        else:
+            flat = hidden_states.float().reshape(-1, self.hidden_dim)
+            scores = torch.sigmoid(F.linear(flat, self.router_w.float()))
+            ids = torch.topk(
+                scores + self.gate.e_score_correction_bias,
+                self.top_k,
+                dim=-1,
+                sorted=False,
+            ).indices
+            weights = scores.gather(1, ids)
+            weights = (
+                weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
+            ) * self.gate.routed_scaling_factor
+        return hi2.reference_moe(
+            hidden_states,
+            ids,
+            weights,
+            self._hi2_weights["w13"],
+            self._hi2_weights["w2"],
+            self.gate_softcap,
+            self.up_softcap,
+            experts=self.num_experts,
+            w13_col_off=self._hi2_col_off["w13"],
+            w2_col_off=self._hi2_col_off["w2"],
+            w2_act_offset=self._hi2_act_offset["w2"],
+            int3_soa=True,
+        )
+
+    def _forward_hip_hi2(
+        self, x16: torch.Tensor, ws: Any, out_all: torch.Tensor
+    ) -> torch.Tensor:
+        self._require_gfx10x(f"{self.prefix}: HI2 serving experts")
+        from vllm import _custom_ops as ops
+
+        T, K = x16.shape[0], self.top_k
+        step = min(self.max_tokens_per_call, ws.moe_chunk)
+        w13, w2 = self._hi2_weights["w13"], self._hi2_weights["w2"]
+        k13, k2 = self._hi2_k["w13"], self._hi2_k["w2"]
+        scale = self.gate.routed_scaling_factor
+        bias = self.gate.e_score_correction_bias
+        for s in range(0, T, step):
+            e = min(s + step, T)
+            tc = e - s
+            bm = _block_size_m(tc, K, self.num_experts)
+            m = ws.moe_views(tc, bm)
+            x = x16 if tc == T else x16[s:e]
+            out = out_all if tc == T else out_all[s:e]
+            ops.inkling2_glue_moe_route(
+                x,
+                self.router_w,
+                bias,
+                m.logits,
+                m.topk_w,
+                m.topk_ids,
+                m.sorted_ids,
+                m.expert_ids,
+                ws.post_pad,
+                ws.route_counters,
+                bm,
+                scale,
+            )
+            flat = m.topk_ids.reshape(-1)
+            xp = ws.moe_x_view(tc, k13)
+            ops.hi2_moe_transform_rdna2(
+                x,
+                K,
+                flat,
+                w13["col_scale"],
+                self._hi2_col_off["w13"],
+                self._hi2_act_offset["w13"],
+                xp,
+            )
+            ops.hi2_moe_gemm_rdna2(
+                xp,
+                m.sorted_ids,
+                m.expert_ids,
+                ws.post_pad,
+                w13,
+                bm,
+                2,
+                self.intermediate_dim,
+                k13,
+                m.gu,
+            )
+            hp = ws.moe_x_view(tc, k2)
+            ops.hi2_moe_swiglu_transform_rdna2(
+                m.gu,
+                flat,
+                w2["col_scale"],
+                self._hi2_col_off["w2"],
+                self._hi2_act_offset["w2"],
+                self.gate_softcap,
+                self.up_softcap,
+                hp,
+            )
+            y = ws.moe_hidden_view(tc)
+            ops.hi2_moe_gemm_rdna2(
+                hp,
+                m.sorted_ids,
+                m.expert_ids,
+                ws.post_pad,
+                w2,
+                bm,
+                1,
+                self.hidden_dim,
+                k2,
+                y,
+            )
+            ops.hi2_moe_reduce_rdna2(y, m.topk_w, out)
+        return out_all
+
     def forward(  # type: ignore[override]
         self, hidden_states: torch.Tensor
     ) -> torch.Tensor:
@@ -1442,6 +1739,8 @@ class Inkling2LoopMoE(_ExpertsKernel):
                 f"{self.prefix}: call process_weights_after_loading() before forward"
             )
         _, weights, ids = self.gate(hidden_states)
+        if self.quant_format == "hi2":
+            return self._hi2_kernel_forward(hidden_states, ids, weights)
         return super().forward(hidden_states, ids, weights)
 
     # -- HIP serving path -------------------------------------------------
@@ -1482,6 +1781,8 @@ class Inkling2LoopMoE(_ExpertsKernel):
         zero-fills ``gate_up`` (not on the prefill path, whose w13 kernel stores every
         routed row) and the chunk's output, the GEMMs accumulate into them.
         """
+        if self.quant_format == "hi2":
+            return self._forward_hip_hi2(x16, ws, out_all)
         if self.expert_cache is not None:
             return _forward_hip_offload(
                 self, x16, ws, out_all, max_query_len, visit, next_mlp
