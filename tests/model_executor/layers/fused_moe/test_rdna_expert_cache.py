@@ -656,3 +656,75 @@ def test_prefetch_async_stream_fencing_on_gpu(cache_module, copy_mode):
     assert cache.prefetch_calls == len(schedule)
     assert cache.prefetch_hits >= len(schedule)
     assert cache.expert_misses == 0
+
+
+def test_plan_pingpong_chunks_preserves_banks_and_hot_tail(cache_module):
+    bank = _bank(cache_module, 32)
+    cache = cache_module.PackedExpertCache(bank, 16, "cpu", policy="lfu_lru")
+    # Seed bank 0 ([0..8)) and bank 1 ([8..16)) with initial experts.
+    for e in range(16):
+        cache.policy.observe([e] * (e + 1))
+        cache.release(cache.ensure([e]))
+
+    demanded = list(range(32))
+    cache.policy.observe(demanded)
+    chunks = cache.plan_pingpong_chunks(demanded, 8)
+    assert len(chunks) == 4
+    assert all(len(c) == 8 for c in chunks)
+    # Chunk 0 keeps demanded experts already in bank 0; chunk 1 keeps bank 1.
+    assert set(chunks[0]) == set(range(0, 8))
+    assert set(chunks[1]) == set(range(8, 16))
+    # Cold misses run before hot misses so the hottest tail stays resident.
+    assert set(chunks[2] + chunks[3]) == set(range(16, 32))
+    assert chunks[2][0] == 16 and chunks[3][-1] == 31
+
+
+def test_sync_resident_map_tracks_dummy_slot_and_owner(cache_module):
+    bank = _bank(cache_module, 12)
+    cache = cache_module.PackedExpertCache(
+        bank, 4, "cpu", policy="lru", allocate_dummy_slot=True
+    )
+    cache.start_tracking()
+    cache.policy._slot_experts[:] = [7, None, 2, 11]
+    cache.policy._expert_slots.clear()
+    cache.policy._expert_slots.update({7: 0, 2: 2, 11: 3})
+    cache.sync_resident_map()
+    assert cache._slot_owner == [7, -1, 2, 11]
+    assert cache.resident_map[7].item() == 0
+    assert cache.resident_map[2].item() == 2
+    assert cache.resident_map[11].item() == 3
+    # Absent experts must resolve to dummy_slot (4), not -1.
+    assert cache.resident_map[0].item() == cache.dummy_slot == 4
+    assert torch.all(cache.miss_map == cache.dummy_slot)
+
+
+def test_pingpong_per_chunk_host_maps_and_shared_copy_stream(cache_module, monkeypatch):
+    bank = _bank(cache_module, 16)
+    cache_a = cache_module.PackedExpertCache(bank, 8, "cpu", policy="lru")
+    cache_b = cache_module.PackedExpertCache(bank, 8, "cpu", policy="lru")
+
+    cache_a.begin_pingpong(num_chunks=2)
+    # Staging chunks 0..3 dynamically grows pinned host maps without clobbering
+    # earlier chunks' host staging rows.
+    for idx in range(4):
+        experts = list(range(idx * 4, idx * 4 + 4))
+        cache_a.prepare_pingpong_bank(idx % 2, 4, experts, chunk_idx=idx)
+    assert cache_a._pingpong_host_maps.shape == (4, 16)
+    for idx in range(4):
+        for slot_off, exp in enumerate(range(idx * 4, idx * 4 + 4)):
+            expected_slot = (idx % 2) * 4 + slot_off
+            assert cache_a._pingpong_host_maps[idx, exp].item() == expected_slot
+
+    # Device copy streams are shared across caches on the same device index.
+    created = []
+    cache_a.device = torch.device("cuda:0")
+    cache_b.device = torch.device("cuda:0")
+
+    def _fake_stream(dev):
+        created.append(dev)
+        return f"stream:{dev}"
+
+    monkeypatch.setattr(cache_module, "_SHARED_COPY_STREAMS", {})
+    monkeypatch.setattr(cache_module.torch.cuda, "Stream", _fake_stream)
+    assert cache_a._get_copy_stream() == cache_b._get_copy_stream()
+    assert len(created) == 1

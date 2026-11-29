@@ -20,6 +20,23 @@ PAYLOAD_NAMES = (
     "w2_qzeros",
 )
 
+# Share one H2D copy stream per device across all cached MoE layers so 48+
+# layers do not exhaust or alias GPU_MAX_HW_QUEUES against compute/RCCL streams.
+_SHARED_COPY_STREAMS: dict[int, torch.cuda.Stream] = {}
+
+
+def _shared_copy_stream(device: torch.device) -> torch.cuda.Stream:
+    idx = (
+        torch.accelerator.current_device_index()
+        if device.index is None
+        else device.index
+    )
+    stream = _SHARED_COPY_STREAMS.get(idx)
+    if stream is None:
+        stream = torch.cuda.Stream(device)
+        _SHARED_COPY_STREAMS[idx] = stream
+    return stream
+
 
 def is_capturing_expert_work() -> bool:
     """Distinguish raw capture from a breakable graph's eager/replay segments."""
@@ -243,6 +260,7 @@ class PackedExpertCache:
         self._pingpong_host_arrays = None
         self._bank_copy_events = None
         self._bank_done_events = None
+        self._pingpong_host_upload_event = None
         self.resident_uploads = 0
         self.map_uploads = 0
         self.copied_bytes = 0
@@ -450,9 +468,24 @@ class PackedExpertCache:
         if self._maps_upload_event is not None:
             self._maps_upload_event.synchronize()
         resident = self._host_resident_array
-        resident.fill(-1)
+        resident.fill(self._absent)
         for expert, slot in self.policy._expert_slots.items():
             resident[expert] = slot
+        if self._track:
+            self._slot_owner = [
+                -1 if occ is None else int(occ) for occ in self.policy._slot_experts
+            ]
+            self._host_miss_array.fill(self._absent)
+            self._maps.copy_(self._host_maps, non_blocking=True)
+            if self.device.type == "cuda":
+                if self._maps_upload_event is None:
+                    self._maps_upload_event = torch.cuda.Event()
+                target_stream = (
+                    torch.cuda.current_stream(self.device) if stream is None else stream
+                )
+                self._maps_upload_event.record(target_stream)
+            self.resident_uploads += 1
+            return
         self.resident_map.copy_(self._host_maps[0], non_blocking=True)
         if self.device.type == "cuda":
             if self._maps_upload_event is None:
@@ -462,6 +495,53 @@ class PackedExpertCache:
             )
             self._maps_upload_event.record(target_stream)
         self.resident_uploads += 1
+
+    def plan_pingpong_chunks(self, ids, half_slots: int) -> list[list[int]]:
+        """Partition demanded experts into half-slot chunks aligned to banks 0/1.
+
+        Already-resident hits in ``[0, half_slots)`` and
+        ``[half_slots, 2 * half_slots)`` stay in their own bank for the first
+        two chunks so double-buffered prefill avoids cross-bank evictions, while
+        missing experts are sorted cold-to-hot so the hottest experts remain
+        resident after the final chunk.
+        """
+        demanded = list(dict.fromkeys(self.policy._valid_ids(ids)))
+        if not demanded:
+            return []
+        demanded_set = set(demanded)
+        slot_experts = self.policy._slot_experts
+        bank0_res = [
+            int(occ)
+            for s in range(0, min(half_slots, len(slot_experts)))
+            if (occ := slot_experts[s]) is not None and occ in demanded_set
+        ]
+        bank1_res = [
+            int(occ)
+            for s in range(half_slots, min(2 * half_slots, len(slot_experts)))
+            if (occ := slot_experts[s]) is not None and occ in demanded_set
+        ]
+        resident_demanded = set(bank0_res) | set(bank1_res)
+        frequency = self.policy._frequency
+        last_used = self.policy._last_used
+        lfu = self.policy.policy == "lfu_lru"
+        missing = [e for e in demanded if e not in resident_demanded]
+        missing.sort(
+            key=lambda expert: (
+                frequency[expert] if lfu else 0,
+                last_used[expert],
+                expert,
+            )
+        )
+        take0 = max(0, half_slots - len(bank0_res))
+        chunk0 = bank0_res + missing[:take0]
+        rest = missing[take0:]
+        take1 = max(0, half_slots - len(bank1_res))
+        chunk1 = bank1_res + rest[:take1]
+        tail = rest[take1:]
+        chunks = [chunk0, chunk1]
+        for start in range(0, len(tail), half_slots):
+            chunks.append(tail[start : start + half_slots])
+        return [chunk for chunk in chunks if chunk]
 
     def poll_and_record_async_route(self, topk_ids: torch.Tensor) -> list[int] | None:
         """Consume completed route IDs and queue non-blocking ``topk_ids`` copy."""
@@ -532,10 +612,7 @@ class PackedExpertCache:
             return 0
         cuda = self.device.type == "cuda"
         if cuda:
-            if copy_stream is None:
-                if self._default_copy_stream is None:
-                    self._default_copy_stream = torch.cuda.Stream(self.device)
-                copy_stream = self._default_copy_stream
+            copy_stream = self._get_copy_stream(copy_stream)
             try:
                 with torch.cuda.stream(copy_stream):
                     if self._consumer_event is not None:
@@ -566,23 +643,44 @@ class PackedExpertCache:
         self.expert_misses += len(misses)
         return len(misses)
 
-    def _ensure_pingpong_state(self) -> None:
+    def _get_copy_stream(self, copy_stream=None):
+        if copy_stream is not None:
+            return copy_stream
+        self._default_copy_stream = _shared_copy_stream(self.device)
+        return self._default_copy_stream
+
+    def _ensure_pingpong_state(self, num_chunks: int = 2) -> None:
         cuda = self.device.type == "cuda"
+        target_rows = max(2, int(num_chunks))
         if self._pingpong_slot_maps is None:
             self._pingpong_slot_maps = torch.full(
                 (2, self.logical_num_experts), -1, dtype=torch.int32, device=self.device
             )
+            if cuda:
+                self._bank_copy_events = [torch.cuda.Event(), torch.cuda.Event()]
+                self._bank_done_events = [torch.cuda.Event(), torch.cuda.Event()]
+        if self._pingpong_host_maps is None:
             self._pingpong_host_maps = torch.full(
-                (2, self.logical_num_experts),
+                (target_rows, self.logical_num_experts),
                 -1,
                 dtype=torch.int32,
                 device="cpu",
                 pin_memory=cuda,
             )
             self._pingpong_host_arrays = self._pingpong_host_maps.numpy()
-            if cuda:
-                self._bank_copy_events = [torch.cuda.Event(), torch.cuda.Event()]
-                self._bank_done_events = [torch.cuda.Event(), torch.cuda.Event()]
+        elif self._pingpong_host_maps.shape[0] < target_rows:
+            if cuda and self._pingpong_host_upload_event is not None:
+                self._pingpong_host_upload_event.synchronize()
+            grown = torch.full(
+                (target_rows, self.logical_num_experts),
+                -1,
+                dtype=torch.int32,
+                device="cpu",
+                pin_memory=cuda,
+            )
+            grown[: self._pingpong_host_maps.shape[0]].copy_(self._pingpong_host_maps)
+            self._pingpong_host_maps = grown
+            self._pingpong_host_arrays = self._pingpong_host_maps.numpy()
 
     def prepare_pingpong_bank(
         self,
@@ -591,9 +689,11 @@ class PackedExpertCache:
         experts,
         *,
         copy_stream=None,
+        chunk_idx: int | None = None,
     ):
         """Stage a disjoint bank `[bank * half_slots, ...)` on ``copy_stream``."""
-        self._ensure_pingpong_state()
+        host_idx = bank if chunk_idx is None else int(chunk_idx)
+        self._ensure_pingpong_state(num_chunks=host_idx + 1)
         assert self._pingpong_slot_maps is not None
         assert self._pingpong_host_maps is not None
         assert self._pingpong_host_arrays is not None
@@ -635,17 +735,14 @@ class PackedExpertCache:
                 misses.append((e, s, True))
                 active_pairs.append((e, s))
 
-        host_arr = self._pingpong_host_arrays[bank]
+        host_arr = self._pingpong_host_arrays[host_idx]
         host_arr.fill(-1)
         for e, s in active_pairs:
             host_arr[e] = s
 
         cuda = self.device.type == "cuda"
         if cuda:
-            if copy_stream is None:
-                if self._default_copy_stream is None:
-                    self._default_copy_stream = torch.cuda.Stream(self.device)
-                copy_stream = self._default_copy_stream
+            copy_stream = self._get_copy_stream(copy_stream)
             with torch.cuda.stream(copy_stream):
                 assert (
                     self._bank_done_events is not None
@@ -656,7 +753,7 @@ class PackedExpertCache:
                     self._copy(misses)
                     self.expert_misses += len(misses)
                 self._pingpong_slot_maps[bank].copy_(
-                    self._pingpong_host_maps[bank], non_blocking=True
+                    self._pingpong_host_maps[host_idx], non_blocking=True
                 )
                 self.map_uploads += 1
                 self._bank_copy_events[bank].record(copy_stream)
@@ -664,22 +761,22 @@ class PackedExpertCache:
             if misses:
                 self._copy(misses)
                 self.expert_misses += len(misses)
-            self._pingpong_slot_maps[bank].copy_(self._pingpong_host_maps[bank])
+            self._pingpong_slot_maps[bank].copy_(self._pingpong_host_maps[host_idx])
             self.map_uploads += 1
         self.expert_demands += len(unique_e)
         self.committed_passes += 1
         return self._pingpong_slot_maps[bank]
 
-    def begin_pingpong(self, copy_stream=None) -> None:
+    def begin_pingpong(self, copy_stream=None, *, num_chunks: int = 2) -> None:
         """Fence compute/prefetch activity before double-buffered prefill."""
-        self._ensure_pingpong_state()
-        if self.device.type != "cuda":
+        cuda = self.device.type == "cuda"
+        if cuda and self._pingpong_host_upload_event is not None:
+            self._pingpong_host_upload_event.synchronize()
+        self._ensure_pingpong_state(num_chunks=num_chunks)
+        if not cuda:
             return
         current = torch.cuda.current_stream(self.device)
-        if copy_stream is None:
-            if self._default_copy_stream is None:
-                self._default_copy_stream = torch.cuda.Stream(self.device)
-            copy_stream = self._default_copy_stream
+        copy_stream = self._get_copy_stream(copy_stream)
         if self._prefetch_event is not None:
             current.wait_event(self._prefetch_event)
             copy_stream.wait_event(self._prefetch_event)
@@ -690,7 +787,7 @@ class PackedExpertCache:
         self._bank_done_events[0].record(current)
         self._bank_done_events[1].record(current)
 
-    def end_pingpong(self) -> None:
+    def end_pingpong(self, copy_stream=None) -> None:
         """Fence final ping-pong compute and refresh ``resident_map`` for decode."""
         if self.device.type == "cuda":
             current = torch.cuda.current_stream(self.device)
@@ -698,6 +795,9 @@ class PackedExpertCache:
                 self._consumer_event = torch.cuda.Event()
             self._consumer_event.record(current)
             self._consumer_stream = current
+            if self._pingpong_host_upload_event is None:
+                self._pingpong_host_upload_event = torch.cuda.Event()
+            self._pingpong_host_upload_event.record(self._get_copy_stream(copy_stream))
         self._active_bindings = None
         if len(self.policy._expert_slots) > 0:
             self.sync_resident_map()
@@ -747,10 +847,7 @@ class PackedExpertCache:
             lease.release()
             return 0
         if cuda:
-            if copy_stream is None:
-                if self._default_copy_stream is None:
-                    self._default_copy_stream = torch.cuda.Stream(self.device)
-                copy_stream = self._default_copy_stream
+            copy_stream = self._get_copy_stream(copy_stream)
             try:
                 with torch.cuda.stream(copy_stream):
                     if self._consumer_event is not None:

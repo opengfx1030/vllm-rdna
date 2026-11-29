@@ -5,10 +5,10 @@
 The two never serve the same step and read one set of packed expert weights:
 load only sets a Python flag for W4A8, K2 serves at most 8 rows, the modules
 9-24 rows on the W4A16 GEMM, and the W4A8 GEMM starts at 512 tokens. These CPU
-checks pin that down: the switch accepts W4A8 and still refuses the expert
-cache with it, load leaves the weights and buffers identical with W4A8 on or
-off, K2 binds the tensors the W4A8 GEMM reads, and the MoE dispatch hands the
-W4A8 and the W4A16 GEMM the very same tensors.
+checks pin that down: the switch accepts W4A8 both resident and with the expert
+cache, load leaves the weights and buffers identical with W4A8 on or off, K2
+binds the tensors the W4A8 GEMM reads, and the MoE dispatch hands the W4A8 and
+the W4A16 GEMM the very same tensors.
 """
 
 from types import SimpleNamespace
@@ -21,7 +21,6 @@ from vllm.model_executor.layers.fused_moe.experts import rdna2_w4a16_moe as moe
 from vllm.models.qwen4_exp.amd import mono_decode_rdna2 as md
 from vllm.models.qwen4_exp.amd.mono.rdna2 import OPTS, Options, layout
 
-CACHE_REFUSAL = r"^--monokernel expert cache .*W4A8 MoE prefill .*\.$"
 EXPERT_TENSORS = (
     ("w13_weight_packed", "w13_weight_scale", "w13_qzeros"),
     ("w2_weight_packed", "w2_weight_scale", "w2_qzeros"),
@@ -110,28 +109,24 @@ def test_expert_cache_without_w4a8_is_accepted_per_layer(deployment):
     assert md.moe_refusal(layer) is None
 
 
-def test_expert_cache_refuses_w4a8_per_layer(deployment, monkeypatch):
+def test_expert_cache_accepts_w4a8_per_layer(deployment, monkeypatch):
     _w4a8_on(monkeypatch)
     cfg = _config(knobs={"expert_cache_slots": 32})
     OPTS.assign(md.options(cfg))
     layer = _Layer(CompressedTensorsWNA16RDNA2MoEMethod(w4a8=True))
-    reason = md.moe_refusal(layer)
-    assert reason is not None
-    assert "VLLM_RDNA2_W4A8_SDOT4" in reason
-    with pytest.raises(ValueError, match=CACHE_REFUSAL):
-        md.layer_hook(layer, cfg, "model.layers.3", True)
-    assert not cfg.compilation_config.static_forward_context
+    assert md.moe_refusal(layer) is None
+    names = md.layer_hook(layer, cfg, "model.layers.3", True)
+    assert names == ("model.layers.3.mono_rdna2",) * 2
 
 
-def test_expert_cache_refuses_w4a8_at_the_api_server(deployment, monkeypatch):
+def test_expert_cache_accepts_w4a8_at_the_api_server(deployment, monkeypatch):
     cache = {"expert_cache_slots": 32}
     md.check_config(_config(knobs=cache, tp=4))  # the cache alone
     monkeypatch.setenv(moe.W4A8_MOE_ENV_VAR, "0")
     md.check_config(_config(knobs=cache, tp=4))
     monkeypatch.setenv(moe.W4A8_MOE_ENV_VAR, "1")
     md.check_config(_config())  # W4A8 alone
-    with pytest.raises(ValueError, match=CACHE_REFUSAL):
-        md.check_config(_config(knobs=cache, tp=4))
+    md.check_config(_config(knobs=cache, tp=4))  # W4A8 + expert cache together
 
 
 def test_no_row_cap_reaches_the_w4a8_gate():

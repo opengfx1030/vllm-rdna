@@ -1412,3 +1412,194 @@ def test_decode_scratch_rows():
     assert rows(SimpleNamespace(experts_per_token=10, max_capture_size=24)) == 240
     # bigger capture ladders stop at the fused router's entry limit
     assert rows(SimpleNamespace(experts_per_token=10, max_capture_size=512)) == 1024
+
+
+@gfx1030_only
+def test_cached_moe_w4a8_pingpong_and_fp32_accum(monkeypatch):
+    """W4A8 cached prefill accumulates in fp32 and matches resident W4A8."""
+    from types import SimpleNamespace
+
+    from vllm.model_executor.layers.fused_moe.activation import apply_moe_activation
+    from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
+        moe_align_block_size,
+    )
+    from vllm.model_executor.layers.fused_moe.rdna_expert_cache import (
+        PAYLOAD_NAMES,
+        PackedExpertCache,
+    )
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa: E501
+        compressed_tensors_moe_wna16_rdna2 as moe_mod,
+    )
+
+    monkeypatch.setenv("VLLM_RDNA_W4A8_KBLOCK", "-1")
+    monkeypatch.setenv("VLLM_RDNA2_W4A8_BLOCK_M", "8")
+    monkeypatch.setenv("VLLM_RDNA_EXPERT_CACHE_PINGPONG", "1")
+    monkeypatch.setattr(moe_mod, "_W4A8_BLOCK_M", 8)
+
+    e, k, n, group, m, topk = 32, 256, 128, 128, 512, 4
+    torch.manual_seed(739)
+    q13 = torch.randint(0, 16, (e, k, 2 * n), device=device, dtype=torch.int32)
+    q2 = torch.randint(0, 16, (e, n, k), device=device, dtype=torch.int32)
+
+    def pack(q):
+        packed = torch.zeros(
+            q.shape[0], q.shape[1] // 8, q.shape[2], device=device, dtype=torch.int32
+        )
+        for j in range(8):
+            packed |= q[:, j::8] << (4 * j)
+        for expert in range(e):
+            ops.gptq_shuffle(packed[expert], 4)
+        return packed
+
+    s13 = _make_scales(e, k // group, 2 * n, torch.float16) * 0.2
+    s2 = _make_scales(e, n // group, k, torch.float16) * 0.2
+    layer = SimpleNamespace(
+        w13_weight_packed=pack(q13),
+        w2_weight_packed=pack(q2),
+        w13_weight_scale=s13,
+        w2_weight_scale=s2,
+        w13_qzeros=_make_qzeros(e, k // group, 2 * n),
+        w2_qzeros=_make_qzeros(e, n // group, k),
+        rdna2_w1_buf=torch.zeros(160, 2 * n, device=device, dtype=torch.float16),
+        rdna2_act_buf=torch.empty(160, n, device=device, dtype=torch.float16),
+        rdna2_empty_tw=torch.empty(0, device=device),
+        expert_map=None,
+        apply_router_weight_on_input=False,
+    )
+    x = torch.randn(m, k, device=device, dtype=torch.float16) * 0.5
+    ids = torch.arange(m * topk, device=device, dtype=torch.int32).reshape(m, topk) % e
+    weights = torch.softmax(torch.randn(m, topk, device=device), dim=-1)
+
+    # 1) Caller-owned float32 accumulation over 2 passes matches fp32_accum=True.
+    ref_fp32_single = torch.zeros(m, k, device=device, dtype=torch.float16)
+    sids, eids, npad = moe_align_block_size(
+        ids, 8, e, None, ignore_invalid_experts=True
+    )
+    w1_ref = torch.empty(m * topk, 2 * n, device=device, dtype=torch.float16)
+    act_ref = torch.empty(m * topk, n, device=device, dtype=torch.float16)
+    ops.moe_w4a8_gemm_rdna2(
+        x,
+        w1_ref,
+        layer.w13_weight_packed,
+        layer.w13_weight_scale,
+        layer.w13_qzeros,
+        layer.rdna2_empty_tw,
+        sids,
+        eids,
+        npad,
+        topk,
+        8,
+        False,
+        0,
+        False,
+        False,
+    )
+    apply_moe_activation(MoEActivation.SILU, act_ref, w1_ref)
+    ops.moe_w4a8_gemm_rdna2(
+        act_ref,
+        ref_fp32_single,
+        layer.w2_weight_packed,
+        layer.w2_weight_scale,
+        layer.w2_qzeros,
+        weights.view(-1).float(),
+        sids,
+        eids,
+        npad,
+        1,
+        8,
+        True,
+        topk,
+        False,
+        True,
+    )
+
+    out_fp32 = torch.zeros(m, k, device=device, dtype=torch.float32)
+    for lo, hi in ((0, 16), (16, 32)):
+        masked = torch.where((ids >= lo) & (ids < hi), ids, -1)
+        s_p, e_p, n_p = moe_align_block_size(
+            masked, 8, e, None, ignore_invalid_experts=True
+        )
+        w1_p = torch.empty_like(w1_ref)
+        act_p = torch.empty_like(act_ref)
+        ops.moe_w4a8_gemm_rdna2(
+            x,
+            w1_p,
+            layer.w13_weight_packed,
+            layer.w13_weight_scale,
+            layer.w13_qzeros,
+            layer.rdna2_empty_tw,
+            s_p,
+            e_p,
+            n_p,
+            topk,
+            8,
+            False,
+            0,
+            False,
+            False,
+        )
+        apply_moe_activation(MoEActivation.SILU, act_p, w1_p)
+        ops.moe_w4a8_gemm_rdna2(
+            act_p,
+            out_fp32,
+            layer.w2_weight_packed,
+            layer.w2_weight_scale,
+            layer.w2_qzeros,
+            weights.view(-1).float(),
+            s_p,
+            e_p,
+            n_p,
+            1,
+            8,
+            True,
+            topk,
+            False,
+            False,
+        )
+    torch.testing.assert_close(out_fp32.half(), ref_fp32_single, atol=2e-3, rtol=1e-2)
+
+    # 2) Ping-pong cached W4A8 (_apply_cached_moe with slot_count=16) matches reference.
+    host = {name: getattr(layer, name).cpu() for name in PAYLOAD_NAMES}
+    cache16 = PackedExpertCache(host, 16, device, policy="lfu_lru", copy_mode="native")
+    cached16 = SimpleNamespace(**vars(layer))
+    for name, payload in cache16.payload.items():
+        setattr(cached16, name, payload)
+    cached16._rdna_expert_cache = cache16
+
+    monkeypatch.setattr(moe_mod, "_DETERMINISTIC", False)
+    res_pingpong = torch.empty_like(x)
+    moe_mod._apply_cached_moe(
+        res_pingpong, cached16, x, weights, ids, MoEActivation.SILU, w4a8=True
+    )
+    torch.accelerator.synchronize()
+    torch.testing.assert_close(res_pingpong, ref_fp32_single, atol=2e-3, rtol=1e-2)
+
+    # Empty local-expert pass must zero the output.
+    moe_mod._apply_cached_moe(
+        res_pingpong,
+        cached16,
+        x,
+        weights,
+        torch.full_like(ids, -1),
+        MoEActivation.SILU,
+        w4a8=True,
+    )
+    assert torch.equal(res_pingpong, torch.zeros_like(res_pingpong))
+
+    # 3) Deterministic W4A8 cached mode is bit-identical across slot capacities.
+    monkeypatch.setattr(moe_mod, "_DETERMINISTIC", True)
+    res_det16 = torch.empty_like(x)
+    moe_mod._apply_cached_moe(
+        res_det16, cached16, x, weights, ids, MoEActivation.SILU, w4a8=True
+    )
+    cache32 = PackedExpertCache(host, 32, device, policy="lfu_lru", copy_mode="native")
+    cached32 = SimpleNamespace(**vars(layer))
+    for name, payload in cache32.payload.items():
+        setattr(cached32, name, payload)
+    cached32._rdna_expert_cache = cache32
+    res_det32 = torch.empty_like(x)
+    moe_mod._apply_cached_moe(
+        res_det32, cached32, x, weights, ids, MoEActivation.SILU, w4a8=True
+    )
+    torch.accelerator.synchronize()
+    assert torch.equal(res_det16, res_det32)
