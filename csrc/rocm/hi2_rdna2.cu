@@ -48,22 +48,23 @@ constexpr int kWave = 32;
 constexpr int kTile = 128;
 constexpr int kDecodeThreads = 64;  // 2 waves/CTA, BN=64 (BM=8)
 constexpr int kPrefillNT = 64;      // 2 waves/CTA, BN=256 (4 cols/thread)
-constexpr int kPrefillBN = kPrefillNT * 4;
-constexpr int kPrefillBM = 32;
-constexpr int kPrefillKC = 64;
-constexpr int kPrefillA8NT = 128;  // 4 waves/CTA, BN=512 (4 cols/thread)
-constexpr int kPrefillA8BN = kPrefillA8NT * 4;
-constexpr int kPrefillA8BM = 32;
-constexpr int kPrefillA8KC = 128;
-constexpr int kXformThreads = 64;  // 2 waves/CTA for T=1 CU fill
+constexpr int kPrefillA8NT = 128;   // 4 waves/CTA, BN=512 (4 cols/thread)
+constexpr int kXformThreads = 64;   // 2 waves/CTA for T=1 CU fill
 constexpr int kXformWaves = kXformThreads / kWave;
 constexpr int kXformI8Waves = 8;
 constexpr int kXformI8Threads = kXformI8Waves * kWave;
 constexpr int kReduceThreads = 32;  // 1 wave/CTA for deterministic reduce
-constexpr uint32_t kSeedCol = 0x12345678u;
-constexpr uint32_t kHashMul = 2654435761u;
 
 #if defined(__HIP__RDNA2__) || !defined(__HIP_DEVICE_COMPILE__)
+
+constexpr int kPrefillBN = kPrefillNT * 4;
+constexpr int kPrefillBM = 32;
+constexpr int kPrefillKC = 64;
+constexpr int kPrefillA8BN = kPrefillA8NT * 4;
+constexpr int kPrefillA8BM = 32;
+constexpr int kPrefillA8KC = 128;
+constexpr uint32_t kSeedCol = 0x12345678u;
+constexpr uint32_t kHashMul = 2654435761u;
 
 typedef _Float16 v2h __attribute__((ext_vector_type(2)));
 using u32x2 = unsigned int __attribute__((ext_vector_type(2)));
