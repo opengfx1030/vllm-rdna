@@ -25,7 +25,9 @@ ENV VLLM_TARGET_DEVICE=rocm \
 
 # env_override.py loads libtorch_cpu before torch: use the wheel SDK first to
 # avoid loading both the system and wheel copies of HIP/LLVM into one process.
-ENV LD_LIBRARY_PATH=/usr/local/lib/python3.12/dist-packages/_rocm_sdk_libraries/lib:/usr/local/lib/python3.12/dist-packages/_rocm_sdk_core/lib:/usr/local/lib/python3.12/dist-packages/_rocm_sdk_core/lib/llvm/lib:/opt/rocm/lib
+# Include the wheel host-math, rocm_sysdeps and torch/lib dirs so _rocm_C.abi3.so
+# and child processes resolve cleanly without falling back to /opt/rocm.
+ENV LD_LIBRARY_PATH=/usr/local/lib/python3.12/dist-packages/_rocm_sdk_libraries/lib:/usr/local/lib/python3.12/dist-packages/_rocm_sdk_core/lib:/usr/local/lib/python3.12/dist-packages/_rocm_sdk_core/lib/host-math/lib:/usr/local/lib/python3.12/dist-packages/_rocm_sdk_core/lib/rocm_sysdeps/lib:/usr/local/lib/python3.12/dist-packages/_rocm_sdk_core/lib/llvm/lib:/usr/local/lib/python3.12/dist-packages/torch/lib:/opt/rocm/lib
 
 # Follow the repository's lookup-only default. Online tuning can be enabled by
 # the operator; never seed build-specific solver IDs onto an unqualified GPU.
@@ -92,17 +94,25 @@ PY
 RUN uv pip install --system --no-cache --constraint /tmp/rdna-constraints.txt \
         setuptools==79.0.1 setuptools-scm==9.2.2 setuptools-rust==1.11.1
 
-# Resolve all source-declared runtime requirements while constraining the base
-# stack, and compile in place against its torch (no isolated torch download).
-# The source contains native HIP causal-conv1d kernels; no legacy package/patch.
+# Build the native Rust HTTP/tokenizer CLI frontend (`vllm-rs`) in release mode
+# with the resolved VLLM_VERSION, then run the editable Python/HIP install
+# (which detects the prebuilt binary via setup.py::precompiled_build_rust).
 # Keep the version override build-local, not in the resulting runtime ENV.
 # nice 19: the image builder shares its host with GPU benchmarks.
-RUN VLLM_VERSION_OVERRIDE="${VLLM_VERSION}" VLLM_REQUIRE_RUST_FRONTEND=1 \
+RUN VLLM_RS_BUILD_VERSION="${VLLM_VERSION}" SETUPTOOLS_SCM_PRETEND_VERSION="${VLLM_VERSION}" \
+        nice -n 19 python tools/build_rust.py --release \
+    && rm -rf /src/vllm/rust/target \
+    && VLLM_VERSION_OVERRIDE="${VLLM_VERSION}" VLLM_RS_BUILD_VERSION="${VLLM_VERSION}" VLLM_REQUIRE_RUST_FRONTEND=1 \
         nice -n 19 uv pip install --system --no-cache --verbose --constraint /tmp/rdna-constraints.txt \
         --extra-index-url https://repo.amd.com/rocm/whl-multi-arch/ \
         --index-strategy unsafe-best-match \
         --no-build-isolation --editable . \
-    && rm /tmp/rdna-constraints.txt
+    && rm /tmp/rdna-constraints.txt \
+    && test -x /src/vllm/vllm/vllm-rs \
+    && ln -sf /src/vllm/vllm/vllm-rs /usr/local/bin/vllm-rs \
+    && vllm-rs --version \
+    && VLLM_USE_RUST_FRONTEND=1 python -c "import os, vllm.envs as e; p = e.VLLM_RUST_FRONTEND_PATH; assert p == '/src/vllm/vllm/vllm-rs' and os.access(p, os.X_OK), p; print('vllm-rs verified at', p)" \
+    && python -c "import subprocess; out = subprocess.check_output(['ldd', '/src/vllm/vllm/_rocm_C.abi3.so'], text=True); missing = [l for l in out.splitlines() if 'not found' in l]; assert not missing, missing"
 
 # GGUF (load format qwen4exp_gguf): the opengfx1030 fork of vllm-gguf-plugin, built
 # from a pinned commit against this image's torch. The PyPI plugin is CUDA-only and
