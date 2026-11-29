@@ -170,7 +170,9 @@ class MonoLayer:
         except Exception as e:  # unsupported geometry/quant: stay on modules
             self.reason = str(e)
             logger.warning_once(
-                "mono k2_rdna2 disabled for %s: %s", type(self.layer).__name__, e
+                "mono k2_rdna2 disabled for %s: %s",
+                type(self.layer).__name__,
+                self.reason,
             )
         return self.ready
 
@@ -191,7 +193,7 @@ class MonoLayer:
             logger.warning_once(
                 "mono k1_rdna2 disabled for %s: %s",
                 type(self.layer).__name__,
-                e,
+                self.k1_reason,
             )
         return self.k1_ready
 

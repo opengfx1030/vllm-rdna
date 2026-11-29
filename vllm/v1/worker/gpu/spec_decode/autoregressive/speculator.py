@@ -7,6 +7,7 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -261,7 +262,21 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
             self.current_draft_step.fill_(step)
             if batch_desc.cg_mode == CUDAGraphMode.FULL:
                 assert self.decode_cudagraph_manager is not None
-                self.decode_cudagraph_manager.run_fullgraph(batch_desc)
+                if self.decode_cudagraph_manager.expert_cache_graphs:
+                    with set_forward_context(
+                        attn_metadata,
+                        self.vllm_config,
+                        num_tokens=batch_desc.num_tokens,
+                        cudagraph_runtime_mode=CUDAGraphMode.FULL,
+                        num_tokens_across_dp=num_tokens_across_dp,
+                        slot_mapping=slot_mappings_by_layer,
+                        batch_descriptor=BatchDescriptor(
+                            num_tokens=batch_desc.num_tokens
+                        ),
+                    ):
+                        self.decode_cudagraph_manager.run_fullgraph(batch_desc)
+                else:
+                    self.decode_cudagraph_manager.run_fullgraph(batch_desc)
             else:
                 self._decode(
                     num_reqs,
