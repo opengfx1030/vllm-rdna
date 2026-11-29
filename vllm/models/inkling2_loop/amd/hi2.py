@@ -42,10 +42,13 @@ __all__ = [
     "canonicalize_stack",
     "codebook_fp16",
     "dequantize_stored_rows",
+    "group_rows_by_nbits",
+    "pack_cb3_perm",
     "part_rows",
     "parse_tensor_name",
     "reference_moe",
     "repack_int3_soa",
+    "repack_kfirst",
     "rot_activation_1d",
     "slice_stack",
     "softcapped_swiglu",
@@ -146,11 +149,22 @@ def canonicalize_stack(t: dict[str, Any]) -> dict[str, torch.Tensor]:
 
 
 def infer_k(t: dict[str, torch.Tensor]) -> int:
-    nb0 = int(t["row_nbits"][0])
-    w0 = int(t["code_off"][1]) - int(t["code_off"][0])
-    if nb0 not in NBITS or (w0 * 32) % nb0:
-        raise ValueError(f"hi2v4: invalid row 0 width={nb0}, words={w0}")
-    return (w0 * 32) // nb0
+    if "code_off" in t and t["code_off"].numel() >= 2:
+        nb0 = int(t["row_nbits"][0])
+        w0 = int(t["code_off"][1]) - int(t["code_off"][0])
+        if nb0 not in NBITS or (w0 * 32) % nb0:
+            raise ValueError(f"hi2v4: invalid row 0 width={nb0}, words={w0}")
+        return (w0 * 32) // nb0
+    wo = t["width_off"][0].tolist()
+    bo = t["bucket_off"][0].tolist()
+    c3 = int(wo[1])
+    if c3 > 0:
+        return ((int(bo[1]) - int(bo[0])) // (((c3 + 3) & ~3) * 3)) * 32
+    c4 = int(wo[2]) - int(wo[1])
+    if c4 > 0:
+        return ((int(bo[2]) - int(bo[1])) // ((c4 + 3) & ~3)) * 8
+    c2 = int(wo[3]) - int(wo[2])
+    return ((int(bo[3]) - int(bo[2])) // ((c2 + 3) & ~3)) * 16
 
 
 def part_rows(t: dict[str, torch.Tensor], part: int) -> tuple[int, int]:
@@ -363,6 +377,162 @@ def repack_int3_soa(t: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     return out
 
 
+def group_rows_by_nbits(t: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Reorder rows inside every ``part_off`` slice into contiguous
+    ``[nb == 3 | nb == 4 | nb == 2]`` buckets so wave32/prefill CTAs execute
+    width-homogeneous tiles with zero divergence or fallback.
+
+    Adds:
+      * ``row_id``: ``uint16 [R]`` mapping each grouped local row back to its
+        original ``0..rows_per_part-1`` index inside the slice.
+      * ``width_off``: ``int32 [total_slices, 4]`` with cumulative slice row
+        bounds ``[0, c3, c3 + c4, rows_per_part]``.
+    """
+    po = t["part_off"].to(torch.int64)
+    total_slices = int(po.numel()) - 1
+    if total_slices <= 0:
+        raise ValueError("hi2v4: group_rows_by_nbits requires non-empty part_off")
+    rows_per_part = int(po[1] - po[0])
+    if rows_per_part > 65535:
+        raise ValueError(
+            f"hi2v4: rows_per_part={rows_per_part} exceeds uint16 row_id range"
+        )
+    r = int(t["row_nbits"].numel())
+    dev = t["codes"].device
+    k = infer_k(t)
+    nb = t["row_nbits"].to(torch.int64)
+    pri = torch.where(nb == 3, 0, torch.where(nb == 4, 1, 2))
+    pri_2d = pri.view(total_slices, rows_per_part)
+    local_perm = torch.argsort(pri_2d, dim=1, stable=True)
+    global_perm = (po[:-1].unsqueeze(1) + local_perm).reshape(-1)
+
+    new_nb = t["row_nbits"][global_perm].contiguous()
+    new_rs = t["row_scale"][global_perm].contiguous()
+    old_co = t["code_off"].to(torch.int64)
+    new_w = (k * new_nb.to(torch.int64)) // 32
+    new_co = torch.zeros(r + 1, dtype=torch.int64, device=dev)
+    new_co[1:] = torch.cumsum(new_w, 0)
+    new_codes = torch.empty_like(t["codes"])
+    for nbits in (3, 4, 2):
+        rows = (new_nb == nbits).nonzero().flatten()
+        if rows.numel() == 0:
+            continue
+        wr = (k * nbits) // 32
+        ar = torch.arange(wr, device=dev)
+        old_r = global_perm[rows]
+        src = old_co[old_r].unsqueeze(1) + ar
+        dst = new_co[rows].unsqueeze(1) + ar
+        new_codes[dst.reshape(-1)] = t["codes"][src.reshape(-1)]
+
+    c3 = (pri_2d == 0).sum(dim=1, dtype=torch.int32)
+    c4 = (pri_2d == 1).sum(dim=1, dtype=torch.int32)
+    c2 = (pri_2d == 2).sum(dim=1, dtype=torch.int32)
+    width_off = torch.stack(
+        [torch.zeros_like(c3), c3, c3 + c4, c3 + c4 + c2], dim=1
+    ).contiguous()
+
+    out = dict(t)
+    out["codes"] = new_codes
+    out["code_off"] = new_co.to(torch.int32).contiguous()
+    out["row_scale"] = new_rs
+    out["row_nbits"] = new_nb
+    out["row_id"] = local_perm.reshape(-1).to(torch.uint16).contiguous()
+    out["width_off"] = width_off
+    return out
+
+
+def repack_kfirst(t: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Repack width-grouped SoA stack into coalesced K-first bucketed layout.
+
+    Each slice ``s`` stores up to 3 contiguous width buckets padded along N to a
+    multiple of 4 (16-byte aligned for ``uint4`` loads):
+      - INT3: ``[K // 32, 3, c3_p]`` int32 (plane-major SoA x N-contiguous)
+      - INT4: ``[K // 8, c4_p]`` int32
+      - INT2: ``[K // 16, c2_p]`` int32
+
+    Drops row-major ``codes`` and ``code_off`` from the returned dict so VRAM
+    stays parity-sized.
+    """
+    if "width_off" not in t:
+        raise ValueError("repack_kfirst requires width_off from group_rows_by_nbits")
+    codes = t["codes"].contiguous()
+    dev = codes.device
+    k = infer_k(t)
+    ng3 = k // 32
+    nw4 = k // 8
+    nw2 = k // 16
+
+    po = t["part_off"].tolist()
+    wo = t["width_off"].tolist()
+    co = t["code_off"].tolist()
+    num_slices = len(po) - 1
+
+    bucket_off_rows: list[list[int]] = []
+    off = 0
+    for s in range(num_slices):
+        c3 = wo[s][1]
+        c4 = wo[s][2] - wo[s][1]
+        c2 = wo[s][3] - wo[s][2]
+        c3_p = (c3 + 3) & ~3
+        c4_p = (c4 + 3) & ~3
+        c2_p = (c2 + 3) & ~3
+        w3 = ng3 * 3 * c3_p
+        w4 = nw4 * c4_p
+        w2 = nw2 * c2_p
+        bucket_off_rows.append([off, off + w3, off + w3 + w4, off + w3 + w4 + w2])
+        off += w3 + w4 + w2
+
+    kcodes = torch.zeros(off, dtype=torch.int32, device=dev)
+    for s in range(num_slices):
+        r_base = po[s]
+        b0, b1, b2, b3 = bucket_off_rows[s]
+        c3 = wo[s][1]
+        c4 = wo[s][2] - wo[s][1]
+        c2 = wo[s][3] - wo[s][2]
+        if c3 > 0:
+            c3_p = (c3 + 3) & ~3
+            src = codes[co[r_base] : co[r_base + c3]].view(c3, 3, ng3)
+            kcodes[b0:b1].view(ng3, 3, c3_p)[:, :, :c3].copy_(src.permute(2, 1, 0))
+        if c4 > 0:
+            c4_p = (c4 + 3) & ~3
+            r4 = r_base + wo[s][1]
+            src = codes[co[r4] : co[r4 + c4]].view(c4, nw4)
+            kcodes[b1:b2].view(nw4, c4_p)[:, :c4].copy_(src.transpose(0, 1))
+        if c2 > 0:
+            c2_p = (c2 + 3) & ~3
+            r2 = r_base + wo[s][2]
+            src = codes[co[r2] : co[r2 + c2]].view(c2, nw2)
+            kcodes[b2:b3].view(nw2, c2_p)[:, :c2].copy_(src.transpose(0, 1))
+
+    out = {k_name: v for k_name, v in t.items() if k_name not in ("codes", "code_off")}
+    out["kcodes"] = kcodes
+    out["bucket_off"] = torch.tensor(bucket_off_rows, dtype=torch.int32, device=dev)
+    return out
+
+
+def pack_cb3_perm(
+    cb3: torch.Tensor | None, total_slices: int, device: torch.device | str
+) -> torch.Tensor:
+    """Pack per-slice ``cb3[0..7]`` (or normative ``gauss_lm`` when empty) into
+    ``int32 [total_slices, 4]`` = ``[pos_lo, pos_hi, neg_lo, neg_hi]`` byte words
+    for zero-LDS ``v_perm_b32`` decode supporting arbitrary asymmetric codebooks.
+
+    Positive magnitudes ``m=0..3`` map to ``cb3[4+m]``; negative magnitudes
+    ``m=0..3`` map to ``cb3[3-m]``.
+    """
+    if cb3 is None or cb3.numel() == 0:
+        tab = codebook_fp16(3, "gauss_lm", device).unsqueeze(0).expand(total_slices, 8)
+    else:
+        tab = cb3.to(device=device, dtype=torch.float16).reshape(total_slices, 8)
+    raw = tab.contiguous().view(torch.uint8).reshape(total_slices, 8, 2)
+    pos = raw[:, [4, 5, 6, 7], :]  # [S, 4, 2] -> (m=0..3, byte=0..1)
+    neg = raw[:, [3, 2, 1, 0], :]  # [S, 4, 2] -> (m=0..3, byte=0..1)
+    packed = torch.stack(
+        [pos[:, :, 0], pos[:, :, 1], neg[:, :, 0], neg[:, :, 1]], dim=1
+    ).contiguous()  # [S, 4, 4] uint8 -> little-endian int32 [S, 4]
+    return packed.view(torch.int32).reshape(total_slices, 4).contiguous()
+
+
 # ---------------------------------------------------------------------------
 # Pure-torch reference decode & MoE oracle (accepts interleaved or SoA)
 # ---------------------------------------------------------------------------
@@ -450,8 +620,53 @@ def dequantize_stored_rows(
 ) -> torch.Tensor:
     """Decode rows ``[r0, r1)`` (stored FWHT-128 domain) as float64 ``[r1-r0, K]``."""
     k = infer_k(t)
-    dev = t["codes"].device
     nrows = r1 - r0
+    if "kcodes" in t:
+        kc = t["kcodes"]
+        dev = kc.device
+        out = torch.zeros(nrows, k, dtype=torch.float64, device=dev)
+        rs_all = t["row_scale"][r0:r1]
+        wo = t["width_off"][part_idx].tolist()
+        bo = t["bucket_off"][part_idx].tolist()
+        ng3, nw4, nw2 = k // 32, k // 8, k // 16
+        c3, c4, c2 = wo[1], wo[2] - wo[1], wo[3] - wo[2]
+        specs = (
+            (3, 0, c3, bo[0], bo[1], ng3),
+            (4, wo[1], c4, bo[1], bo[2], nw4),
+            (2, wo[2], c2, bo[2], bo[3], nw2),
+        )
+        for nbits, start, cnt, b_lo, b_hi, nw in specs:
+            if cnt <= 0:
+                continue
+            cnt_p = (cnt + 3) & ~3
+            if nbits == 3:
+                words = (
+                    kc[b_lo:b_hi]
+                    .view(nw, 3, cnt_p)[:, :, :cnt]
+                    .permute(2, 1, 0)
+                    .reshape(cnt, 3 * nw)
+                )
+                codes = _unpack_int3(words, int3_soa=True)
+            else:
+                words = kc[b_lo:b_hi].view(nw, cnt_p)[:, :cnt].transpose(0, 1)
+                codes = _unpack_lsb(words, nbits)
+            cb_key = f"cb{nbits}"
+            if t.get(cb_key) is not None and t[cb_key].numel() > 0:
+                cb = t[cb_key][part_idx].to(dev, dtype=torch.float16).float()
+            else:
+                cb = codebook_fp16(nbits, kind=codebook, device=dev).float()
+            sc = rs_all[start : start + cnt].float().unsqueeze(-1)
+            out[start : start + cnt] = (
+                (sc * cb[codes]).to(torch.float16).to(torch.float64)
+            )
+        row_id = t.get("row_id")
+        if row_id is not None and row_id.numel() > 0:
+            orig_out = torch.empty_like(out)
+            orig_out[row_id[r0:r1].to(torch.int64)] = out
+            return orig_out
+        return out
+
+    dev = t["codes"].device
     out = torch.zeros(nrows, k, dtype=torch.float64, device=dev)
     nb_all = t["row_nbits"][r0:r1].to(torch.int64)
     co_all = t["code_off"][r0:r1].to(torch.int64)
@@ -475,6 +690,11 @@ def dequantize_stored_rows(
             cb = codebook_fp16(nbits, kind=codebook, device=dev).float()
         sc = rs_all[idx].float().unsqueeze(-1)
         out[idx] = (sc * cb[codes]).to(torch.float16).to(torch.float64)
+    row_id = t.get("row_id")
+    if row_id is not None and row_id.numel() > 0:
+        orig_out = torch.empty_like(out)
+        orig_out[row_id[r0:r1].to(torch.int64)] = out
+        return orig_out
     return out
 
 

@@ -1601,27 +1601,65 @@ def hi2_moe_gemm_rdna2(
     expert_ids: torch.Tensor,
     ntpp: torch.Tensor,
     w: dict[str, torch.Tensor],
+    max_tiles128: int,
+    max_tiles64: int,
     block_size_m: int,
     num_parts: int,
     rows_per_part: int,
     k: int,
     out: torch.Tensor,
 ) -> None:
-    """Grouped HI2 MoE GEMM (SoA INT3, LDS LUTs, hoisted row_scale)."""
+    """Single-launch K-first coalesced HI2 MoE GEMM (Split-K BN=128 / v6 BN=64)."""
     torch.ops._rocm_C.hi2_moe_gemm_rdna2(
         x_rot,
         sorted_ids,
         expert_ids,
         ntpp,
-        w["codes"],
-        w["code_off"],
+        w["kcodes"],
+        w["bucket_off"],
         w["row_scale"],
-        w["row_nbits"],
         w["part_off"],
+        w["row_id"],
+        w["width_off"],
         w["cb2"],
-        w["cb3"],
+        w["cb3_pack"],
         w["cb4"],
+        max_tiles128,
+        max_tiles64,
         block_size_m,
+        num_parts,
+        rows_per_part,
+        k,
+        out,
+    )
+
+
+def hi2_moe_prefill_rdna2(
+    x_rot: torch.Tensor,
+    sorted_ids: torch.Tensor,
+    cta_info: torch.Tensor,
+    w: dict[str, torch.Tensor],
+    max_tiles256: int,
+    num_parts: int,
+    rows_per_part: int,
+    k: int,
+    out: torch.Tensor,
+) -> None:
+    """Single-launch K-first coalesced A-in-LDS HI2 prefill MoE GEMM (BM=32, BN=256, KC=64)."""
+    torch.ops._rocm_C.hi2_moe_prefill_rdna2(
+        x_rot,
+        sorted_ids,
+        cta_info,
+        w["kcodes"],
+        w["bucket_off"],
+        w["row_scale"],
+        w["part_off"],
+        w["row_id"],
+        w["width_off"],
+        w["cb2"],
+        w["cb3_pack"],
+        w["cb4"],
+        max_tiles256,
         num_parts,
         rows_per_part,
         k,
@@ -1873,6 +1911,12 @@ if hasattr(torch.ops, "_rocm_C") and hasattr(
     @register_fake("_rocm_C::hi2_moe_gemm_rdna2")
     def _hi2_moe_gemm_rdna2_fake(*args) -> None:
         return
+
+    if hasattr(torch.ops._rocm_C, "hi2_moe_prefill_rdna2"):
+
+        @register_fake("_rocm_C::hi2_moe_prefill_rdna2")
+        def _hi2_moe_prefill_rdna2_fake(*args) -> None:
+            return
 
     @register_fake("_rocm_C::hi2_moe_reduce_rdna2")
     def _hi2_moe_reduce_rdna2_fake(*args) -> None:

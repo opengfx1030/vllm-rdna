@@ -1913,21 +1913,32 @@ void rdna_hint_flex_moe_gemm_rdna2(
 // hi2 (HadamardINT2-FP16 spec v4.0/v4.1) RDNA2 MoE kernels.
 void hi2_moe_transform_rdna2(torch::Tensor x, int64_t src_div,
                              torch::Tensor expert_ids_flat,
-                             torch::Tensor col_scale, int64_t col_off,
+                             torch::Tensor inv_col_scale, int64_t col_off,
                              int64_t act_offset, torch::Tensor out);
 void hi2_moe_swiglu_transform_rdna2(torch::Tensor gate_up,
                                     torch::Tensor expert_ids_flat,
-                                    torch::Tensor col_scale, int64_t col_off,
-                                    int64_t act_offset, double gate_softcap,
-                                    double up_softcap, torch::Tensor out);
+                                    torch::Tensor inv_col_scale,
+                                    int64_t col_off, int64_t act_offset,
+                                    double gate_softcap, double up_softcap,
+                                    torch::Tensor out);
 void hi2_moe_gemm_rdna2(torch::Tensor x_rot, torch::Tensor sorted_ids,
                         torch::Tensor expert_ids, torch::Tensor ntpp,
-                        torch::Tensor codes, torch::Tensor code_off,
-                        torch::Tensor row_scale, torch::Tensor row_nbits,
-                        torch::Tensor part_off, torch::Tensor cb2,
-                        torch::Tensor cb3, torch::Tensor cb4,
-                        int64_t block_size_m, int64_t num_parts,
-                        int64_t rows_per_part, int64_t k, torch::Tensor out);
+                        torch::Tensor kcodes, torch::Tensor bucket_off,
+                        torch::Tensor row_scale, torch::Tensor part_off,
+                        torch::Tensor row_id, torch::Tensor width_off,
+                        torch::Tensor cb2, torch::Tensor cb3_pack,
+                        torch::Tensor cb4, int64_t max_tiles128,
+                        int64_t max_tiles64, int64_t block_size_m,
+                        int64_t num_parts, int64_t rows_per_part, int64_t k,
+                        torch::Tensor out);
+void hi2_moe_prefill_rdna2(torch::Tensor x_rot, torch::Tensor sorted_ids,
+                           torch::Tensor cta_info, torch::Tensor kcodes,
+                           torch::Tensor bucket_off, torch::Tensor row_scale,
+                           torch::Tensor part_off, torch::Tensor row_id,
+                           torch::Tensor width_off, torch::Tensor cb2,
+                           torch::Tensor cb3_pack, torch::Tensor cb4,
+                           int64_t max_tiles256, int64_t num_parts,
+                           int64_t rows_per_part, int64_t k, torch::Tensor out);
 void hi2_moe_reduce_rdna2(torch::Tensor rows, torch::Tensor topk_w,
                           torch::Tensor out);
 // RDNA3.5 only: Fused Gated Delta Net prefill kernel.

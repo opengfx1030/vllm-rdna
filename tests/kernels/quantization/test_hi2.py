@@ -160,6 +160,17 @@ def test_hi2_slice_soa_and_tp_split_tile_cpu():
 
     w13_soa = hi2.repack_int3_soa(w13)
     w2_soa = hi2.repack_int3_soa(w2)
+    w13_grp = hi2.group_rows_by_nbits(w13_soa)
+    w2_grp = hi2.group_rows_by_nbits(w2_soa)
+    cpu_dev = torch.device("cpu")
+    assert hi2.pack_cb3_perm(w13_grp["cb3"], experts * 2, cpu_dev).shape == (
+        experts * 2,
+        4,
+    )
+    assert hi2.pack_cb3_perm(w2_grp["cb3"], experts * 1, cpu_dev).shape == (
+        experts * 1,
+        4,
+    )
 
     g = torch.Generator().manual_seed(99)
     x = torch.randn(3, hidden, generator=g, dtype=torch.float16) * 0.5
@@ -172,7 +183,17 @@ def test_hi2_slice_soa_and_tp_split_tile_cpu():
     full_soa = hi2.reference_moe(
         x, topk_ids, topk_w, w13_soa, w2_soa, 4.0, 25.0, experts=experts, int3_soa=True
     )
+    full_grp = hi2.reference_moe(
+        x, topk_ids, topk_w, w13_grp, w2_grp, 4.0, 25.0, experts=experts, int3_soa=True
+    )
+    w13_kf = hi2.repack_kfirst(w13_grp)
+    w2_kf = hi2.repack_kfirst(w2_grp)
+    full_kf = hi2.reference_moe(
+        x, topk_ids, topk_w, w13_kf, w2_kf, 4.0, 25.0, experts=experts, int3_soa=True
+    )
     assert torch.allclose(full_ref.float(), full_soa.float(), atol=1e-4, rtol=1e-4)
+    assert torch.allclose(full_ref.float(), full_grp.float(), atol=1e-4, rtol=1e-4)
+    assert torch.allclose(full_ref.float(), full_kf.float(), atol=1e-4, rtol=1e-4)
 
     # TP=2 split across [0, 192) and [192, 384)
     part_sum = torch.zeros_like(full_ref, dtype=torch.float32)
@@ -271,10 +292,10 @@ def test_gpu_kernel_parity_eager_and_serving_and_tp2(with_opt: bool):
     moe_tp1_serv = build_moe(1, 0)
     moe_tp1_serv.prepare_hip()
 
-    ws = Inkling2GlueWorkspace(cfg, max_tokens=64, device=device, tp_size=1, hi2=True)
+    ws = Inkling2GlueWorkspace(cfg, max_tokens=128, device=device, tp_size=1, hi2=True)
 
-    # Exercises BM=1 (T=1,2,4), BM=2 (T=8), BM=4 (T=16), BM=8 (T=40)
-    for t_cnt in (1, 2, 4, 8, 16, 40):
+    # Exercises decode BM=1 (T=1,2,4), BM=2 (T=8), BM=4 (T=16), and prefill (T=32,40,64)
+    for t_cnt in (1, 2, 4, 8, 16, 32, 40, 64):
         x = (torch.randn(t_cnt, cfg.hidden_size, generator=g) * 0.4).to(
             device=device, dtype=torch.float16
         )
@@ -294,6 +315,22 @@ def test_gpu_kernel_parity_eager_and_serving_and_tp2(with_opt: bool):
         tp2_sum = moe_r0(x).float() + moe_r1(x).float()
         err_tp2 = float((tp2_sum - ref.float()).abs().max())
         assert err_tp2 < 2e-2, f"T={t_cnt} tp2 max_abs_err={err_tp2}"
+
+    # Verify HIP Graph capture + replay determinism on decode (T=1) & prefill (T=32)
+    for g_tokens in (1, 32):
+        gx = (torch.randn(g_tokens, cfg.hidden_size, generator=g) * 0.4).to(
+            device=device, dtype=torch.float16
+        )
+        gout = torch.empty_like(gx)
+        moe_tp1_serv.forward_hip(gx, ws, gout)
+        torch.accelerator.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            moe_tp1_serv.forward_hip(gx, ws, gout)
+        gout.zero_()
+        graph.replay()
+        ref_g = moe_tp1.forward_reference(gx)
+        assert torch.allclose(gout.float(), ref_g.float(), atol=2e-2, rtol=2e-2)
 
 
 @pytest.mark.skipif(not _gpu_hi2_available(), reason="needs gfx1030 and built _rocm_C")
@@ -346,9 +383,9 @@ def test_gpu_real_inkling_v41_layer_parity():
             moe.process_weights_after_loading()
             moe.prepare_hip()
             ws = Inkling2GlueWorkspace(
-                text_cfg, max_tokens=16, device=device, tp_size=1, hi2=True
+                text_cfg, max_tokens=128, device=device, tp_size=1, hi2=True
             )
-            for t_cnt in (1, 8, 16):
+            for t_cnt in (1, 8, 16, 32, 64, 128):
                 x = (
                     torch.randn(
                         t_cnt, text_cfg.hidden_size, device=device, dtype=torch.float16
@@ -360,5 +397,26 @@ def test_gpu_real_inkling_v41_layer_parity():
                 moe.forward_hip(x, ws, out)
                 err = float((out.float() - ref.float()).abs().max())
                 assert err < 2e-2, f"layer {layer_idx} T={t_cnt} max_abs_err={err}"
+            if layer_idx == 0:
+                for g_tokens in (1, 32):
+                    gx = (
+                        torch.randn(
+                            g_tokens,
+                            text_cfg.hidden_size,
+                            device=device,
+                            dtype=torch.float16,
+                        )
+                        * 0.25
+                    )
+                    gout = torch.empty_like(gx)
+                    moe.forward_hip(gx, ws, gout)
+                    torch.accelerator.synchronize()
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph):
+                        moe.forward_hip(gx, ws, gout)
+                    gout.zero_()
+                    graph.replay()
+                    ref_g = moe.forward_reference(gx)
+                    assert float((gout.float() - ref_g.float()).abs().max()) < 2e-2
             del moe, ws
             torch.accelerator.empty_cache()

@@ -726,6 +726,7 @@ class _MoEGate(Inkling2LoopTopKRouter):
 #: 387 us per NVFP4 layer (w13 + w2) against 241 us in 2-row blocks.
 _BLOCK_M_BY_TOKENS = {
     "nvfp4": ((4, 1), (12, 2), (64, 4)),
+    "hi2": ((4, 1), (12, 2), (64, 4)),
     "mxfp8": ((4, 1), (48, 2)),
 }
 _BLOCK_M_WIDE = 8
@@ -740,6 +741,7 @@ _BLOCK_M_WIDE = 8
 #: one-row blocks.
 _BLOCK_M_BY_TOKENS_SPEC = {
     "nvfp4": ((1, 1), (12, 2), (64, 4)),
+    "hi2": ((1, 1), (12, 2), (64, 4)),
     "mxfp8": ((1, 1), (12, 2), (48, 4)),
 }
 
@@ -776,6 +778,9 @@ def _prefill_switches(env) -> tuple[bool, bool, int]:
 
 
 _PREFILL_BM, _PREFILL_INT8, _PREFILL_BM_MIN_TOKENS = _prefill_switches(os.environ)
+_HI2_PREFILL_MIN_TOKENS = int(
+    os.environ.get("VLLM_INKLING2_HI2_PREFILL_MIN_TOKENS", "16")
+)
 
 
 _ANNOUNCED_MESSAGES: set[tuple[str, tuple[Any, ...]]] = set()
@@ -1012,13 +1017,17 @@ class Inkling2LoopMoE(_ExpertsKernel):
                 experts=self.num_experts,
             )
             del raw
-            soa = hi2.repack_int3_soa(sliced)
+            grouped = hi2.group_rows_by_nbits(sliced)
             del sliced
+            soa = hi2.repack_int3_soa(grouped)
+            del grouped
             self._hi2_col_off[stage] = col_off
             self._hi2_act_offset[stage] = act_offset
             self._hi2_k[stage] = hi2.infer_k(soa)
+            kf = hi2.repack_kfirst(soa)
+            del soa
             dev_map: dict[str, torch.Tensor] = {}
-            for k, v in soa.items():
+            for k, v in kf.items():
                 t = v.contiguous()
                 self.register_buffer(f"_hi2_{stage}_{k}", t, persistent=False)
                 dev_map[k] = t
@@ -1027,6 +1036,43 @@ class Inkling2LoopMoE(_ExpertsKernel):
                     empty = torch.empty(0, dtype=torch.float16, device=device)
                     self.register_buffer(f"_hi2_{stage}_{opt}", empty, persistent=False)
                     dev_map[opt] = empty
+            cs = dev_map["col_scale"]
+            inv_cs = (
+                (1.0 / cs.float()).to(torch.float16).contiguous()
+                if cs.numel() > 0
+                else torch.empty(0, dtype=torch.float16, device=device)
+            )
+            self.register_buffer(
+                f"_hi2_{stage}_inv_col_scale", inv_cs, persistent=False
+            )
+            dev_map["inv_col_scale"] = inv_cs
+            total_slices = int(dev_map["part_off"].numel()) - 1
+            cb3_pack = hi2.pack_cb3_perm(dev_map["cb3"], total_slices, device)
+            self.register_buffer(f"_hi2_{stage}_cb3_pack", cb3_pack, persistent=False)
+            dev_map["cb3_pack"] = cb3_pack
+            wo = dev_map["width_off"]
+            c3 = wo[:, 1]
+            c4 = wo[:, 2] - wo[:, 1]
+            c2 = wo[:, 3] - wo[:, 2]
+            tiles_per_slice = (c3 + 63) // 64 + (c4 + 63) // 64 + (c2 + 63) // 64
+            max_tiles64 = int(tiles_per_slice.max().item()) if wo.numel() else 0
+            tiles128_per_slice = (
+                (c3 + 127) // 128 + (c4 + 127) // 128 + (c2 + 127) // 128
+            )
+            max_tiles128 = int(tiles128_per_slice.max().item()) if wo.numel() else 0
+            tiles256_per_slice = (
+                (c3 + 255) // 256 + (c4 + 255) // 256 + (c2 + 255) // 256
+            )
+            max_tiles256 = int(tiles256_per_slice.max().item()) if wo.numel() else 0
+            if not hasattr(self, "_hi2_max_tiles256"):
+                self._hi2_max_tiles256: dict[str, int] = {}
+            if not hasattr(self, "_hi2_max_tiles128"):
+                self._hi2_max_tiles128: dict[str, int] = {}
+            if not hasattr(self, "_hi2_max_tiles64"):
+                self._hi2_max_tiles64: dict[str, int] = {}
+            self._hi2_max_tiles256[stage] = max_tiles256
+            self._hi2_max_tiles128[stage] = max_tiles128
+            self._hi2_max_tiles64[stage] = max_tiles64
             self._hi2_weights[stage] = dev_map
         self._hi2_staging.clear()
         self._processed = True
@@ -1240,7 +1286,11 @@ class Inkling2LoopMoE(_ExpertsKernel):
             # Correlated multi-token spec verify (q_len >= 6, e.g. K=7 -> T>=8):
             # on NVFP4, bm=4 cuts expert blocks from ~45 to ~31 (344 -> 250 us/visit
             # on V620), while MXFP8 stays optimal at bm=2 (698 vs 722 us).
-            if self.quant_format == "nvfp4" and max_query_len >= 6 and num_tokens >= 8:
+            if (
+                self.quant_format in ("nvfp4", "hi2")
+                and max_query_len >= 6
+                and num_tokens >= 8
+            ):
                 return max(rows, 4)
         return rows
 
@@ -1531,6 +1581,7 @@ class Inkling2LoopMoE(_ExpertsKernel):
         top_k_index: torch.Tensor,
         top_k_weights: torch.Tensor,
         block_size_m: int | None = None,
+        use_prefill: bool | None = None,
     ) -> torch.Tensor:
         self._require_gfx10x(f"{self.prefix}: HI2 eager experts")
         from vllm import _custom_ops as ops
@@ -1543,10 +1594,19 @@ class Inkling2LoopMoE(_ExpertsKernel):
         pairs = tokens * top_k
         x = hidden_states.to(torch.float16).contiguous()
         flat = top_k_index.to(torch.int32).reshape(-1).contiguous()
+        prefill = (
+            _PREFILL_BM and tokens >= _HI2_PREFILL_MIN_TOKENS
+            if use_prefill is None
+            else bool(use_prefill)
+        ) and block_size_m is None
         bm = (
-            _block_size_m(tokens, top_k, self.num_experts)
-            if block_size_m is None
-            else block_size_m
+            _BLOCK_M_WIDE
+            if prefill
+            else (
+                self._default_block_size_m(tokens, top_k)
+                if block_size_m is None
+                else block_size_m
+            )
         )
         sorted_ids, expert_ids, ntpp = moe_align_block_size(
             flat.view(pairs, 1),
@@ -1556,6 +1616,15 @@ class Inkling2LoopMoE(_ExpertsKernel):
             ignore_invalid_experts=True,
         )
         w13, w2 = self._hi2_weights["w13"], self._hi2_weights["w2"]
+        mt256_13, mt256_2 = (
+            self._hi2_max_tiles256["w13"],
+            self._hi2_max_tiles256["w2"],
+        )
+        mt128_13, mt128_2 = (
+            self._hi2_max_tiles128["w13"],
+            self._hi2_max_tiles128["w2"],
+        )
+        mt13, mt2 = self._hi2_max_tiles64["w13"], self._hi2_max_tiles64["w2"]
         k13, k2 = self._hi2_k["w13"], self._hi2_k["w2"]
 
         xp = torch.empty(pairs, k13, dtype=torch.float16, device=device)
@@ -1563,7 +1632,7 @@ class Inkling2LoopMoE(_ExpertsKernel):
             x,
             top_k,
             flat,
-            w13["col_scale"],
+            w13["inv_col_scale"],
             self._hi2_col_off["w13"],
             self._hi2_act_offset["w13"],
             xp,
@@ -1571,14 +1640,43 @@ class Inkling2LoopMoE(_ExpertsKernel):
         gu = torch.empty(
             pairs, 2 * self.intermediate_dim, dtype=torch.float16, device=device
         )
-        ops.hi2_moe_gemm_rdna2(
-            xp, sorted_ids, expert_ids, ntpp, w13, bm, 2, self.intermediate_dim, k13, gu
+        cta = (
+            ops.moe_prefill_cta_rdna2(expert_ids, ntpp, self.num_experts, bm)
+            if prefill
+            else None
         )
+        if cta is not None:
+            ops.hi2_moe_prefill_rdna2(
+                xp,
+                sorted_ids,
+                cta,
+                w13,
+                mt256_13,
+                2,
+                self.intermediate_dim,
+                k13,
+                gu,
+            )
+        else:
+            ops.hi2_moe_gemm_rdna2(
+                xp,
+                sorted_ids,
+                expert_ids,
+                ntpp,
+                w13,
+                mt128_13,
+                mt13,
+                bm,
+                2,
+                self.intermediate_dim,
+                k13,
+                gu,
+            )
         hp = torch.empty(pairs, k2, dtype=torch.float16, device=device)
         ops.hi2_moe_swiglu_transform_rdna2(
             gu,
             flat,
-            w2["col_scale"],
+            w2["inv_col_scale"],
             self._hi2_col_off["w2"],
             self._hi2_act_offset["w2"],
             self.gate_softcap,
@@ -1586,9 +1684,33 @@ class Inkling2LoopMoE(_ExpertsKernel):
             hp,
         )
         y = torch.empty(pairs, self.hidden_dim, dtype=torch.float16, device=device)
-        ops.hi2_moe_gemm_rdna2(
-            hp, sorted_ids, expert_ids, ntpp, w2, bm, 1, self.hidden_dim, k2, y
-        )
+        if cta is not None:
+            ops.hi2_moe_prefill_rdna2(
+                hp,
+                sorted_ids,
+                cta,
+                w2,
+                mt256_2,
+                1,
+                self.hidden_dim,
+                k2,
+                y,
+            )
+        else:
+            ops.hi2_moe_gemm_rdna2(
+                hp,
+                sorted_ids,
+                expert_ids,
+                ntpp,
+                w2,
+                mt128_2,
+                mt2,
+                bm,
+                1,
+                self.hidden_dim,
+                k2,
+                y,
+            )
         out = torch.empty(tokens, self.hidden_dim, dtype=torch.float16, device=device)
         ops.hi2_moe_reduce_rdna2(y, top_k_weights.to(torch.float32).contiguous(), out)
         return out.to(hidden_states.dtype)
@@ -1648,7 +1770,11 @@ class Inkling2LoopMoE(_ExpertsKernel):
         )
 
     def _forward_hip_hi2(
-        self, x16: torch.Tensor, ws: Any, out_all: torch.Tensor
+        self,
+        x16: torch.Tensor,
+        ws: Any,
+        out_all: torch.Tensor,
+        max_query_len: int = 0,
     ) -> torch.Tensor:
         self._require_gfx10x(f"{self.prefix}: HI2 serving experts")
         from vllm import _custom_ops as ops
@@ -1656,13 +1782,27 @@ class Inkling2LoopMoE(_ExpertsKernel):
         T, K = x16.shape[0], self.top_k
         step = min(self.max_tokens_per_call, ws.moe_chunk)
         w13, w2 = self._hi2_weights["w13"], self._hi2_weights["w2"]
+        mt256_13, mt256_2 = (
+            self._hi2_max_tiles256["w13"],
+            self._hi2_max_tiles256["w2"],
+        )
+        mt128_13, mt128_2 = (
+            self._hi2_max_tiles128["w13"],
+            self._hi2_max_tiles128["w2"],
+        )
+        mt13, mt2 = self._hi2_max_tiles64["w13"], self._hi2_max_tiles64["w2"]
         k13, k2 = self._hi2_k["w13"], self._hi2_k["w2"]
         scale = self.gate.routed_scaling_factor
         bias = self.gate.e_score_correction_bias
         for s in range(0, T, step):
             e = min(s + step, T)
             tc = e - s
-            bm = _block_size_m(tc, K, self.num_experts)
+            prefill = _PREFILL_BM and tc >= _HI2_PREFILL_MIN_TOKENS
+            bm = (
+                _BLOCK_M_WIDE
+                if prefill
+                else self._default_block_size_m(tc, K, max_query_len=max_query_len)
+            )
             m = ws.moe_views(tc, bm)
             x = x16 if tc == T else x16[s:e]
             out = out_all if tc == T else out_all[s:e]
@@ -1686,28 +1826,50 @@ class Inkling2LoopMoE(_ExpertsKernel):
                 x,
                 K,
                 flat,
-                w13["col_scale"],
+                w13["inv_col_scale"],
                 self._hi2_col_off["w13"],
                 self._hi2_act_offset["w13"],
                 xp,
             )
-            ops.hi2_moe_gemm_rdna2(
-                xp,
-                m.sorted_ids,
-                m.expert_ids,
-                ws.post_pad,
-                w13,
-                bm,
-                2,
-                self.intermediate_dim,
-                k13,
-                m.gu,
+            cta = (
+                ops.moe_prefill_cta_rdna2(
+                    m.expert_ids, ws.post_pad, self.num_experts, bm
+                )
+                if prefill
+                else None
             )
+            if cta is not None:
+                ops.hi2_moe_prefill_rdna2(
+                    xp,
+                    m.sorted_ids,
+                    cta,
+                    w13,
+                    mt256_13,
+                    2,
+                    self.intermediate_dim,
+                    k13,
+                    m.gu,
+                )
+            else:
+                ops.hi2_moe_gemm_rdna2(
+                    xp,
+                    m.sorted_ids,
+                    m.expert_ids,
+                    ws.post_pad,
+                    w13,
+                    mt128_13,
+                    mt13,
+                    bm,
+                    2,
+                    self.intermediate_dim,
+                    k13,
+                    m.gu,
+                )
             hp = ws.moe_x_view(tc, k2)
             ops.hi2_moe_swiglu_transform_rdna2(
                 m.gu,
                 flat,
-                w2["col_scale"],
+                w2["inv_col_scale"],
                 self._hi2_col_off["w2"],
                 self._hi2_act_offset["w2"],
                 self.gate_softcap,
@@ -1715,18 +1877,25 @@ class Inkling2LoopMoE(_ExpertsKernel):
                 hp,
             )
             y = ws.moe_hidden_view(tc)
-            ops.hi2_moe_gemm_rdna2(
-                hp,
-                m.sorted_ids,
-                m.expert_ids,
-                ws.post_pad,
-                w2,
-                bm,
-                1,
-                self.hidden_dim,
-                k2,
-                y,
-            )
+            if cta is not None:
+                ops.hi2_moe_prefill_rdna2(
+                    hp, m.sorted_ids, cta, w2, mt256_2, 1, self.hidden_dim, k2, y
+                )
+            else:
+                ops.hi2_moe_gemm_rdna2(
+                    hp,
+                    m.sorted_ids,
+                    m.expert_ids,
+                    ws.post_pad,
+                    w2,
+                    mt128_2,
+                    mt2,
+                    bm,
+                    1,
+                    self.hidden_dim,
+                    k2,
+                    y,
+                )
             ops.hi2_moe_reduce_rdna2(y, m.topk_w, out)
         return out_all
 
@@ -1782,7 +1951,7 @@ class Inkling2LoopMoE(_ExpertsKernel):
         routed row) and the chunk's output, the GEMMs accumulate into them.
         """
         if self.quant_format == "hi2":
-            return self._forward_hip_hi2(x16, ws, out_all)
+            return self._forward_hip_hi2(x16, ws, out_all, max_query_len=max_query_len)
         if self.expert_cache is not None:
             return _forward_hip_offload(
                 self, x16, ws, out_all, max_query_len, visit, next_mlp
