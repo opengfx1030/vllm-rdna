@@ -58,7 +58,7 @@ class KVQuantMode(IntEnum):
     NVFP4_DS_MLA = 10  # opaque-bytes NVFP4 DS-MLA layouts (FlashMLA sparse)
     ULTRAQUANT_4BIT = 11  # packed FP4 values + UE8M0 group scales
     # Fork-only. Must not share 11 with ULTRAQUANT_4BIT: IntEnum would alias them.
-    INT4_FP16_BLOCK = 12  # unsigned int4 + packed FP16 scale/zp per 32 channels
+    INT4_FP16_BLOCK = 12  # unsigned int4 + packed FP16 scale/min per 32 channels
     # Hadamard-rotated Lloyd-Max codes, packed K+V per slot (ROCm).
     OCTAVE_K3V4 = 13
     OCTAVE_K3V3 = 14
@@ -69,6 +69,7 @@ class KVQuantMode(IntEnum):
     # False). Registered handlers return this when they own kernel selection
     # rather than reusing an upstream kernel path. See KVCacheDTypeHandler.
     CUSTOM = 16
+    INT8_FP16_BLOCK = 17  # signed int8 + packed FP16 scale/zero per 32 channels
 
     @property
     def is_per_token_head(self) -> bool:
@@ -115,6 +116,8 @@ def get_kv_quant_mode(kv_cache_dtype: str) -> KVQuantMode:
 
     if kv_cache_dtype == "int4_fp16_block":
         return KVQuantMode.INT4_FP16_BLOCK
+    if kv_cache_dtype == "int8_fp16_block":
+        return KVQuantMode.INT8_FP16_BLOCK
     handler = get_kv_cache_dtype_handler(kv_cache_dtype)
     if handler is not None:
         return handler.quant_mode()

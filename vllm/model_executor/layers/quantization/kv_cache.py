@@ -97,7 +97,7 @@ class BaseKVCacheMethod(QuantizeMethodBase):
         # Per-token-head quantized KV cache: scales are computed dynamically
         # per (token, head) in the kernel at cache-write time.
         if kv_cache_uses_per_token_head_scales(layer.kv_cache_dtype) or (
-            layer.kv_cache_dtype == "int4_fp16_block"
+            layer.kv_cache_dtype in ("int4_fp16_block", "int8_fp16_block")
         ):
             layer._k_scale.copy_(1.0)
             layer._v_scale.copy_(1.0)

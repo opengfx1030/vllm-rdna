@@ -388,11 +388,12 @@ if TYPE_CHECKING:
     # Which fused HIP QSA decode the non-monokernel Qwen4Exp path may use.
     #   "auto"  - pick the kernel that matches the cache layout: the fp16
     #             fused decode for an fp16 cache, the packed-int4 fused decode
-    #             for an int4_fp16_block cache, Triton otherwise.
+    #             for an int4_fp16_block cache, the packed-int8 fused decode
+    #             for an int8_fp16_block cache, Triton otherwise.
     #   "int4"  - require the packed-int4 fused decode; refuse if it is not
-    #             available rather than falling back (the Triton kernels
-    #             cannot read the packed record layout, and reading it as
-    #             the wrong format is silent corruption rather than a crash).
+    #             available rather than falling back.
+    #   "int8"  - require the packed-int8 fused decode; refuse if it is not
+    #             available rather than falling back.
     #   "off"   - never use the fused HIP QSA decode.
     VLLM_RDNA_QSA_DECODE_MODE: str = "auto"
     VLLM_RDNA_PLE_CONV_HIP: bool = False

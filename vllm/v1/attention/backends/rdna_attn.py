@@ -47,6 +47,11 @@ from vllm.v1.attention.ops.int4_fp16_kv_layout import (
     int4_fp16_read_views,
     int4_fp16_record_bytes,
 )
+from vllm.v1.attention.ops.int8_fp16_kv_layout import (
+    int8_fp16_cache_view,
+    int8_fp16_read_views,
+    int8_fp16_record_bytes,
+)
 from vllm.v1.attention.ops.paged_attn import PagedAttention
 from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
     triton_reshape_and_cache_flash,
@@ -310,22 +315,30 @@ class RdnaAttentionImpl(AttentionImpl):
         if alibi_slopes is not None:
             raise NotImplementedError("RDNA_ATTN: ALiBi is not supported")
         self._is_int4_fp16 = kv_cache_dtype == "int4_fp16_block"
-        if self._is_int4_fp16:
+        self._is_int8_fp16 = kv_cache_dtype == "int8_fp16_block"
+        self._is_packed_fp16 = self._is_int4_fp16 or self._is_int8_fp16
+        if self._is_packed_fp16:
             if not is_available():
-                raise NotImplementedError("int4_fp16_block requires native RDNA2 FA")
+                raise NotImplementedError(f"{kv_cache_dtype} requires native RDNA2 FA")
             if attn_type != AttentionType.DECODER or sinks is not None:
                 raise NotImplementedError(
-                    "int4_fp16_block requires causal decoder attention without sinks"
+                    f"{kv_cache_dtype} requires causal decoder attention without sinks"
                 )
             if kv_sharing_target_layer_name is not None:
                 raise NotImplementedError(
-                    "int4_fp16_block cross-layer KV sharing is not supported"
+                    f"{kv_cache_dtype} cross-layer KV sharing is not supported"
                 )
             if num_kv_heads <= 0 or num_heads % num_kv_heads:
-                raise ValueError("int4_fp16_block requires integral GQA groups")
-            if not _get_fa_rdna2_module().int4_fp16_kernels_available():
+                raise ValueError(f"{kv_cache_dtype} requires integral GQA groups")
+            avail_fn = (
+                _get_fa_rdna2_module().int4_fp16_kernels_available
+                if self._is_int4_fp16
+                else _get_fa_rdna2_module().int8_fp16_kernels_available
+            )
+            if not avail_fn():
                 raise RuntimeError(
-                    "int4_fp16_block native ops are missing; rebuild the ROCm extension"
+                    f"{kv_cache_dtype} native ops are missing; "
+                    "rebuild the ROCm extension"
                 )
         self.num_heads = num_heads
         self.head_size = head_size
@@ -343,7 +356,7 @@ class RdnaAttentionImpl(AttentionImpl):
         # Opt-in: long prefill chunks as rocBLAS GEMMs (VLLM_FA_RDNA2_UNFUSED_PREFILL).
         self._unfused = (
             unfused_prefill.config_from_env()
-            if head_size in _UNFUSED_HEAD_SIZES and not self._is_int4_fp16
+            if head_size in _UNFUSED_HEAD_SIZES and not self._is_packed_fp16
             else None
         )
         if self._unfused is not None:
@@ -394,12 +407,12 @@ class RdnaAttentionImpl(AttentionImpl):
         if attn_metadata is None:
             return output.fill_(0)
 
-        if self._is_int4_fp16:
+        if self._is_packed_fp16:
             if output_scale is not None or output_block_scale is not None:
                 raise NotImplementedError(
-                    "int4_fp16_block fused output quantization is not supported"
+                    f"{self.kv_cache_dtype} fused output quantization is not supported"
                 )
-            return self._forward_int4_fp16(query, kv_cache, attn_metadata, output)
+            return self._forward_packed_fp16(query, kv_cache, attn_metadata, output)
 
         key_cache, value_cache = PagedAttention.split_kv_cache(
             kv_cache.transpose(0, 1), self.num_kv_heads, self.head_size
@@ -562,17 +575,32 @@ class RdnaAttentionImpl(AttentionImpl):
         metadata: RdnaAttentionMetadata,
         output: torch.Tensor,
     ) -> torch.Tensor:
+        return self._forward_packed_fp16(query, kv_cache, metadata, output)
+
+    def _forward_packed_fp16(
+        self,
+        query: torch.Tensor,
+        kv_cache: torch.Tensor,
+        metadata: RdnaAttentionMetadata,
+        output: torch.Tensor,
+    ) -> torch.Tensor:
         if query.dtype != torch.float16 or output.dtype != torch.float16:
             raise NotImplementedError(
-                "int4_fp16_block requires FP16 queries and output"
+                f"{self.kv_cache_dtype} requires FP16 queries and output"
             )
         if not metadata.causal:
-            raise NotImplementedError("int4_fp16_block requires causal attention")
+            raise NotImplementedError(
+                f"{self.kv_cache_dtype} requires causal attention"
+            )
         num_tokens = metadata.num_actual_tokens
         if num_tokens == 0:
             return output
-        cache = _int4_fp16_cache_view(kv_cache, self.num_kv_heads, self.head_size)
-        key, value, k_scale, v_scale = _int4_fp16_read_views(cache, self.head_size)
+        if self._is_int4_fp16:
+            cache = _int4_fp16_cache_view(kv_cache, self.num_kv_heads, self.head_size)
+            key, value, k_scale, v_scale = _int4_fp16_read_views(cache, self.head_size)
+        else:
+            cache = int8_fp16_cache_view(kv_cache, self.num_kv_heads, self.head_size)
+            key, value, k_scale, v_scale = int8_fp16_read_views(cache, self.head_size)
         block_size = cache.shape[2]
         q = query[:num_tokens].contiguous()
         out = output[:num_tokens].view(num_tokens, self.num_heads, self.head_size)
@@ -585,9 +613,14 @@ class RdnaAttentionImpl(AttentionImpl):
             self.sliding_window[0] + 1 if self.sliding_window[0] >= 0 else 0
         )
         fa = _get_fa_rdna2_module()
+        attn_fn = (
+            fa.fa_rdna2_paged_int4_fp16_block
+            if self._is_int4_fp16
+            else fa.fa_rdna2_paged_int8_fp16_block
+        )
 
         def run(q_part, table, cu_query, seq_lens, decode, target):
-            fa.fa_rdna2_paged_int4_fp16_block(
+            attn_fn(
                 q_part,
                 key,
                 value,
@@ -627,7 +660,9 @@ class RdnaAttentionImpl(AttentionImpl):
             # therefore turned a high-concurrency batch into a streaming
             # kernel with almost no parallelism.
             if metadata.decode_query_start_loc is None:
-                raise ValueError("int4_fp16_block decode query ranges are missing")
+                raise ValueError(
+                    f"{self.kv_cache_dtype} decode query ranges are missing"
+                )
             run(
                 q[:nd_tokens],
                 metadata.block_table[:nd],
@@ -912,6 +947,12 @@ class RdnaAttentionImpl(AttentionImpl):
                 key, value, cache, slot_mapping
             )
             return
+        if self._is_int8_fp16:
+            cache = int8_fp16_cache_view(kv_cache, self.num_kv_heads, self.head_size)
+            _get_fa_rdna2_module().reshape_and_cache_int8_fp16_rdna2(
+                key, value, cache, slot_mapping
+            )
+            return
         key_cache, value_cache = PagedAttention.split_kv_cache(
             kv_cache.transpose(0, 1), self.num_kv_heads, self.head_size
         )
@@ -966,6 +1007,7 @@ class RdnaAttentionBackend(AttentionBackend):
         "float16",
         "bfloat16",
         "int4_fp16_block",
+        "int8_fp16_block",
     ]
 
     forward_includes_kv_cache_update: bool = False
@@ -1050,28 +1092,38 @@ class RdnaAttentionBackend(AttentionBackend):
             use_dcp=use_dcp,
             use_rswa=use_rswa,
         )
-        # The packed INT4 cache stores FP16 block scales, so the dequantized
-        # values are FP16 by construction: a BF16 model cannot read it back
+        # The packed INT4/INT8 caches store FP16 block scales, so dequantized
+        # values are FP16 by construction: a BF16 model cannot read them back
         # without changing the stored scale semantics.
-        if kv_cache_dtype == "int4_fp16_block" and dtype != torch.float16:
-            invalid_reasons.append("int4_fp16_block requires an FP16 model dtype")
+        if (
+            kv_cache_dtype in ("int4_fp16_block", "int8_fp16_block")
+            and dtype != torch.float16
+        ):
+            invalid_reasons.append(f"{kv_cache_dtype} requires an FP16 model dtype")
         return invalid_reasons
 
     @classmethod
     def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
-        if spec.kv_quant_mode == KVQuantMode.INT4_FP16_BLOCK:
+        if spec.kv_quant_mode in (
+            KVQuantMode.INT4_FP16_BLOCK,
+            KVQuantMode.INT8_FP16_BLOCK,
+        ):
+            record_bytes_fn = (
+                int4_fp16_record_bytes
+                if spec.kv_quant_mode == KVQuantMode.INT4_FP16_BLOCK
+                else int8_fp16_record_bytes
+            )
+            label = spec.kv_quant_mode.name.lower()
             if (
                 spec.dtype != torch.uint8
                 or spec.head_size not in _SUPPORTED_HEAD_SIZES
                 or spec.head_size_v != spec.head_size
             ):
-                raise ValueError(
-                    "int4_fp16_block requires equal K/V head sizes 128 or 256"
-                )
-            content = spec.num_kv_heads * int4_fp16_record_bytes(spec.head_size)
+                raise ValueError(f"{label} requires equal K/V head sizes 128 or 256")
+            content = spec.num_kv_heads * record_bytes_fn(spec.head_size)
             if spec.state_content_bytes is not None:
                 if spec.num_head_slots != 2 or spec.state_content_bytes != content:
-                    raise ValueError("incompatible int4_fp16_block cache specification")
+                    raise ValueError(f"incompatible {label} cache specification")
                 return spec
             return replace(spec, num_head_slots=2, state_content_bytes=content)
         # K/V as two head groups so split_kv_cache's x-packed views are

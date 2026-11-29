@@ -41,15 +41,17 @@ RTOL = 2e-2
 
 
 def _int4_record_bytes(head_dim: int) -> int:
-    return head_dim // 2 + 2 * (head_dim // 32)
+    return head_dim // 2 + 4 * (head_dim // 32)
 
 
-def _pack_kv(key, value, num_pages, page_size, kv_heads, head_dim, slots):
+def _pack_kv(
+    key, value, num_pages, page_size, kv_heads, head_dim, slots, use_rht=False
+):
     """Write fp16 K/V into a packed cache with the native writer.
 
     The cache is ``[2, pages, slots, heads, record_bytes]`` of uint8; the
     writer quantizes each 32-channel group and packs the payload and the
-    scale words into one record.
+    half2(scale, min) words into one record.
     """
     record_bytes = _int4_record_bytes(head_dim)
     cache = torch.zeros(
@@ -61,7 +63,9 @@ def _pack_kv(key, value, num_pages, page_size, kv_heads, head_dim, slots):
         dtype=torch.uint8,
         device=key.device,
     )
-    fa_rdna2_backend.reshape_and_cache_int4_fp16_rdna2(key, value, cache, slots)
+    fa_rdna2_backend.reshape_and_cache_int4_fp16_rdna2(
+        key, value, cache, slots, use_rht=use_rht
+    )
     return cache
 
 
@@ -71,31 +75,32 @@ def _int4_read_views(cache, head_dim):
     sides = cache.unbind(0)
     payloads = tuple(side[..., :data_bytes].permute(0, 2, 1, 3) for side in sides)
     scales = tuple(
-        side[..., data_bytes:].view(torch.uint16).permute(0, 2, 1, 3) for side in sides
+        side[..., data_bytes:].view(torch.int32).permute(0, 2, 1, 3) for side in sides
     )
     return payloads[0], payloads[1], scales[0], scales[1]
 
 
 def _scale_words_from_bytes(tail):
-    """Decode the scale words straight out of the uint8 bytes.
+    """Decode the 32-bit half2(scale, min) words straight out of the uint8 bytes.
 
-    The oracle deliberately does not use the ``uint16`` view the kernel path
+    The oracle deliberately does not use the ``int32`` view the kernel path
     uses: if that view addressed the wrong bytes, an oracle built on it would
     agree with the kernel and hide the defect.
     """
-    lo = tail[..., 0::2].to(torch.int32)
-    hi = tail[..., 1::2].to(torch.int32)
-    return lo | (hi << 8)
+    b0 = tail[..., 0::4].to(torch.int32)
+    b1 = tail[..., 1::4].to(torch.int32)
+    b2 = tail[..., 2::4].to(torch.int32)
+    b3 = tail[..., 3::4].to(torch.int32)
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
 
 
 def _materialize(cache, head_dim):
     """Decode the packed records back to fp16 -- the oracle for the kernel.
 
     A record holds ``head_dim // 2`` payload bytes (two INT4 codes per byte,
-    low nibble first) followed by ``head_dim // 32`` little-endian uint16
-    scale words. A scale word is ``(fp16_bits(scale) & 0xfff0) | zp``: the
-    high 12 bits are an fp16 scale, the low 4 bits a zero-point. One scale
-    covers 32 contiguous channels, and the value is ``(code - zp) * scale``.
+    low nibble first) followed by ``head_dim // 32`` little-endian 32-bit
+    ``half2(scale, min)`` words. One metadata word covers 32 contiguous
+    channels, and the value is ``code * scale + min``.
     """
     data_bytes = head_dim // 2
     out = []
@@ -105,13 +110,11 @@ def _materialize(cache, head_dim):
         codes = torch.stack([payload & 0xF, payload >> 4], dim=-1).reshape(
             *payload.shape[:-1], head_dim
         )
-        # The scale word is raw bits, so it is masked in int32: ROCm has no
-        # bitwise kernels for uint16.
-        word_bits = words
-        scales = (word_bits & 0xFFF0).to(torch.uint16).view(torch.float16).float()
-        zps = word_bits & 0xF
-        values = codes.to(torch.int32).float() - zps.repeat_interleave(32, dim=-1)
-        values = values * scales.repeat_interleave(32, dim=-1)
+        scales = (words & 0xFFFF).to(torch.uint16).view(torch.float16).float()
+        mins = ((words >> 16) & 0xFFFF).to(torch.uint16).view(torch.float16).float()
+        values = codes.to(torch.float32) * scales.repeat_interleave(
+            32, dim=-1
+        ) + mins.repeat_interleave(32, dim=-1)
         out.append(values.half())
     return out
 
@@ -197,6 +200,7 @@ def test_int4_sparse_paged_attention_matches_materialized(
         block_table,
         token_to_req,
         None,
+        use_rht=False,
     )
     want = qsa_rdna2.qsa_sparse_paged_attention(
         q, mat_k, mat_v, logical, block_table, token_to_req, None
@@ -256,7 +260,9 @@ def test_int4_layout_views_round_trip_the_packed_cache(backend):
     slot_mapping = torch.arange(pages * slots, dtype=torch.int64, device=device)
     from vllm import _custom_ops
 
-    _custom_ops.reshape_and_cache_int4_fp16_rdna2(key, value, cache, slot_mapping)
+    _custom_ops.reshape_and_cache_int4_fp16_rdna2(
+        key, value, cache, slot_mapping, use_rht=False
+    )
 
     # The oracle reads the same physical bytes.
     mat_k, mat_v = _materialize(cache, head_dim)
@@ -266,16 +272,19 @@ def test_int4_layout_views_round_trip_the_packed_cache(backend):
     k_payload, v_payload, k_scale, v_scale = int4_fp16_read_views(cache, head_dim)
     assert k_payload.shape == (pages, kv_heads, slots, head_dim // 2)
     assert k_scale.shape == (pages, kv_heads, slots, head_dim // 32)
+    assert k_scale.dtype == torch.int32
 
     def decode(payload, scale):
         codes = torch.stack([payload & 0xF, payload >> 4], dim=-1).reshape(
             *payload.shape[:-1], head_dim
         )
         word_bits = scale.to(torch.int32)
-        scales = (word_bits & 0xFFF0).to(torch.uint16).view(torch.float16).float()
-        zps = word_bits & 0xF
-        values = codes.to(torch.int32).float() - zps.repeat_interleave(32, dim=-1)
-        return (values * scales.repeat_interleave(32, dim=-1)).half()
+        scales = (word_bits & 0xFFFF).to(torch.uint16).view(torch.float16).float()
+        mins = ((word_bits >> 16) & 0xFFFF).to(torch.uint16).view(torch.float16).float()
+        values = codes.to(torch.float32) * scales.repeat_interleave(
+            32, dim=-1
+        ) + mins.repeat_interleave(32, dim=-1)
+        return values.half()
 
     torch.testing.assert_close(
         decode(k_payload, k_scale), mat_k.permute(0, 2, 1, 3), atol=1e-3, rtol=1e-3
@@ -350,8 +359,8 @@ def test_int4_sparse_paged_attention_requires_the_native_kernel(monkeypatch):
             torch.zeros(1, device=device, dtype=torch.int32),
             None,
             int4_scales=(
-                torch.zeros(1, 1, 16, 4, device=device, dtype=torch.uint16),
-                torch.zeros(1, 1, 16, 4, device=device, dtype=torch.uint16),
+                torch.zeros(1, 1, 16, 4, device=device, dtype=torch.int32),
+                torch.zeros(1, 1, 16, 4, device=device, dtype=torch.int32),
             ),
         )
 
@@ -399,7 +408,9 @@ def test_int4_slot_outer_blnhc_round_trip_and_attention(head_dim, kv_heads, toke
     slot_mapping = torch.randperm(pages * slots, dtype=torch.int64, device=device)[
         :tokens
     ]
-    _custom_ops.reshape_and_cache_int4_fp16_rdna2(key, value, cache, slot_mapping)
+    _custom_ops.reshape_and_cache_int4_fp16_rdna2(
+        key, value, cache, slot_mapping, use_rht=False
+    )
 
     mat_k, mat_v = _materialize(cache, head_dim)
     k_flat = mat_k.reshape(pages * slots, kv_heads, head_dim)[slot_mapping]
@@ -422,7 +433,15 @@ def test_int4_slot_outer_blnhc_round_trip_and_attention(head_dim, kv_heads, toke
         device=device,
     )
     got_qsa = qsa_rdna2.qsa_sparse_paged_attention_int4(
-        q, k_payload, v_payload, k_scale, v_scale, logical, block_table, token_to_req
+        q,
+        k_payload,
+        v_payload,
+        k_scale,
+        v_scale,
+        logical,
+        block_table,
+        token_to_req,
+        use_rht=False,
     )
     want_qsa = qsa_rdna2.qsa_sparse_paged_attention(
         q,
@@ -457,6 +476,7 @@ def test_int4_slot_outer_blnhc_round_trip_and_attention(head_dim, kv_heads, toke
         scale=head_dim**-0.5,
         decode=True,
         out=got_fa,
+        use_rht=False,
     )
     want_fa = []
     for req in range(2):

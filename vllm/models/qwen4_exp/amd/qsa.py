@@ -49,6 +49,12 @@ from vllm.v1.attention.ops.int4_fp16_kv_layout import (
     int4_fp16_read_views,
     int4_fp16_record_bytes,
 )
+from vllm.v1.attention.ops.int8_fp16_kv_layout import (
+    INT8_FP16_BLOCK,
+    int8_fp16_cache_view,
+    int8_fp16_read_views,
+    int8_fp16_record_bytes,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     FullAttentionSpec,
@@ -86,6 +92,14 @@ class QsaMainKvLayout(NamedTuple):
     def is_int4(self) -> bool:
         return self.kind == INT4_FP16_BLOCK
 
+    @property
+    def is_int8(self) -> bool:
+        return self.kind == INT8_FP16_BLOCK
+
+    @property
+    def is_packed(self) -> bool:
+        return self.is_int4 or self.is_int8
+
 
 def resolve_main_kv_layout(
     kv_cache: torch.Tensor,
@@ -95,17 +109,18 @@ def resolve_main_kv_layout(
 ) -> QsaMainKvLayout:
     """Views of the main KV cache for the layout it actually holds.
 
-    The packed ``int4_fp16_block`` cache is ``[blocks, 2, slots, heads,
-    record_bytes]``; the shared helper returns the payload/scale views as
-    ``[pages, heads, slots, ...]``.
+    The packed ``int4_fp16_block`` / ``int8_fp16_block`` caches are ``[blocks,
+    2, slots, heads, record_bytes]``; the shared helper returns the
+    payload/scale views as ``[pages, heads, slots, ...]``.
     """
     if kv_cache_dtype == INT4_FP16_BLOCK:
-        # The packed cache is [blocks, 2, slots, heads, record_bytes]; the
-        # shared helper wants the payload/scale views as
-        # [pages, heads, slots, ...].
         cache = int4_fp16_cache_view(kv_cache, num_kv_heads, head_size)
         key, value, k_scale, v_scale = int4_fp16_read_views(cache, head_size)
         return QsaMainKvLayout(INT4_FP16_BLOCK, key, value, k_scale, v_scale)
+    if kv_cache_dtype == INT8_FP16_BLOCK:
+        cache = int8_fp16_cache_view(kv_cache, num_kv_heads, head_size)
+        key, value, k_scale, v_scale = int8_fp16_read_views(cache, head_size)
+        return QsaMainKvLayout(INT8_FP16_BLOCK, key, value, k_scale, v_scale)
     key_cache, value_cache = kv_cache.transpose(1, 2).split(head_size, dim=-1)
     return QsaMainKvLayout(
         "fp16",
@@ -186,6 +201,7 @@ class Qwen4ExpQSABackend(AttentionBackend):
         *_QSA_CACHE_DTYPES,
         "float16",
         INT4_FP16_BLOCK,
+        INT8_FP16_BLOCK,
     ]
     # The owner writes K/V before calling the sparse attention implementation.
     forward_includes_kv_cache_update: bool = False
@@ -196,19 +212,26 @@ class Qwen4ExpQSABackend(AttentionBackend):
 
     @classmethod
     def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
-        if spec.kv_quant_mode == KVQuantMode.INT4_FP16_BLOCK:
+        if spec.kv_quant_mode in (
+            KVQuantMode.INT4_FP16_BLOCK,
+            KVQuantMode.INT8_FP16_BLOCK,
+        ):
+            record_bytes_fn = (
+                int4_fp16_record_bytes
+                if spec.kv_quant_mode == KVQuantMode.INT4_FP16_BLOCK
+                else int8_fp16_record_bytes
+            )
+            label = spec.kv_quant_mode.name.lower()
             if (
                 spec.dtype != torch.uint8
                 or spec.head_size not in (128, 256)
                 or spec.head_size_v != spec.head_size
             ):
-                raise ValueError(
-                    "int4_fp16_block requires equal K/V head sizes 128 or 256"
-                )
-            content = spec.num_kv_heads * int4_fp16_record_bytes(spec.head_size)
+                raise ValueError(f"{label} requires equal K/V head sizes 128 or 256")
+            content = spec.num_kv_heads * record_bytes_fn(spec.head_size)
             if spec.state_content_bytes is not None:
                 if spec.num_head_slots != 2 or spec.state_content_bytes != content:
-                    raise ValueError("incompatible int4_fp16_block cache specification")
+                    raise ValueError(f"incompatible {label} cache specification")
                 return spec
             # K/V as two head slots, so the packed records of one side are
             # contiguous and the framework's per-layer view is
@@ -259,13 +282,15 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
             raise NotImplementedError(
                 "Qwen4Exp QSA does not support decode context parallelism"
             )
-        if (
-            kv_cache_dtype not in (*_QSA_CACHE_DTYPES, "float16")
-            and kv_cache_dtype != INT4_FP16_BLOCK
+        if kv_cache_dtype not in (
+            *_QSA_CACHE_DTYPES,
+            "float16",
+            INT4_FP16_BLOCK,
+            INT8_FP16_BLOCK,
         ):
             raise NotImplementedError(
                 "Qwen4Exp QSA requires a BF16/FP16, FP8-e4m3, Octave, or "
-                "packed int4_fp16_block main KV cache"
+                "packed int4_fp16_block / int8_fp16_block main KV cache"
             )
         self.num_heads = num_heads
         self.head_size = head_size
@@ -338,12 +363,16 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
         kv_cache: torch.Tensor,
         slot_mapping: torch.Tensor,
     ) -> None:
-        """Store FP16/BF16 K/V directly or use the existing Octave/int4 writer."""
+        """Store FP16/BF16 K/V directly or use the existing Octave/int4/int8 writer."""
         if self.kv_cache_dtype == INT4_FP16_BLOCK:
             # The packed writer takes [2, pages, slots, heads, record_bytes];
             # it quantizes and packs each record.
             cache = int4_fp16_cache_view(kv_cache, self.num_kv_heads, self.head_size)
             ops.reshape_and_cache_int4_fp16_rdna2(key, value, cache, slot_mapping)
+            return
+        if self.kv_cache_dtype == INT8_FP16_BLOCK:
+            cache = int8_fp16_cache_view(kv_cache, self.num_kv_heads, self.head_size)
+            ops.reshape_and_cache_int8_fp16_rdna2(key, value, cache, slot_mapping)
             return
         if self.octave_fmt is not None:
             n = slot_mapping.shape[0]
@@ -441,12 +470,13 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
             kv_cache, self.kv_cache_dtype, self.num_kv_heads, self.head_size
         )
         key_cache, value_cache = layout.key_cache, layout.value_cache
-        if layout.is_int4:
-            # The packed payload is uint8; the query stays fp16. The layout
-            # was identified above, so the kernel is handed bytes it can read.
+        if layout.is_packed:
+            # The packed payload is uint8/int8; the query stays fp16. The
+            # layout was identified above, so the kernel is handed bytes it
+            # can read.
             if query.dtype != torch.float16:
                 raise NotImplementedError(
-                    "Qwen4Exp QSA requires an FP16 query for a packed INT4 KV cache"
+                    f"Qwen4Exp QSA requires an FP16 query for {self.kv_cache_dtype}"
                 )
         else:
             if self.kv_cache_dtype in ("fp8", "fp8_e4m3"):
@@ -481,6 +511,7 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
             token_to_req,
             output[:num_tokens],
             int4_scales=((layout.k_scale, layout.v_scale) if layout.is_int4 else None),
+            int8_scales=((layout.k_scale, layout.v_scale) if layout.is_int8 else None),
         )
         return output
 
@@ -508,29 +539,52 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         if model_config.dtype not in (torch.bfloat16, torch.float16):
             raise NotImplementedError("Qwen4Exp QSA requires BF16 or FP16")
         cache_dtype = qsa_kv_cache_dtype(cache_config, prefix)
-        if cache_dtype not in (*_QSA_CACHE_DTYPES, "float16", INT4_FP16_BLOCK):
+        if cache_dtype not in (
+            *_QSA_CACHE_DTYPES,
+            "float16",
+            INT4_FP16_BLOCK,
+            INT8_FP16_BLOCK,
+        ):
             raise NotImplementedError(
                 "Qwen4Exp QSA requires a BF16/FP16, FP8-e4m3, Octave, or "
-                "packed int4_fp16_block main KV cache"
+                "packed int4_fp16_block / int8_fp16_block main KV cache"
             )
         kv_cache_scheme = getattr(quant_config, "kv_cache_scheme", None)
-        if kv_cache_scheme is not None and cache_dtype != INT4_FP16_BLOCK:
+        if kv_cache_scheme is not None and cache_dtype not in (
+            INT4_FP16_BLOCK,
+            INT8_FP16_BLOCK,
+        ):
             raise NotImplementedError("Qwen4Exp QSA does not support KV quantization")
         # The fused HIP QSA decode reads the main KV cache, so which kernel can
         # serve this deployment follows from the cache layout. A packed cache
-        # has no Triton reader, so it needs the native packed-int4 kernel;
+        # has no Triton reader, so it needs the native packed kernel;
         # the mode and the cache dtype have to agree.
-        from .ops.qsa_rdna2 import qsa_decode_mode, qsa_use_rdna2_int4
+        from .ops.qsa_rdna2 import (
+            qsa_decode_mode,
+            qsa_use_rdna2_int4,
+            qsa_use_rdna2_int8,
+        )
 
         if qsa_decode_mode() == "int4" and cache_dtype != INT4_FP16_BLOCK:
             raise NotImplementedError(
                 "Qwen4Exp QSA: VLLM_RDNA_QSA_DECODE_MODE=int4 needs an "
                 "int4_fp16_block KV cache"
             )
+        if qsa_decode_mode() == "int8" and cache_dtype != INT8_FP16_BLOCK:
+            raise NotImplementedError(
+                "Qwen4Exp QSA: VLLM_RDNA_QSA_DECODE_MODE=int8 needs an "
+                "int8_fp16_block KV cache"
+            )
         if cache_dtype == INT4_FP16_BLOCK and not qsa_use_rdna2_int4():
             raise NotImplementedError(
                 "Qwen4Exp QSA: an int4_fp16_block KV cache needs the native "
                 "packed-int4 HIP QSA decode; the Triton path cannot read the "
+                "packed record layout"
+            )
+        if cache_dtype == INT8_FP16_BLOCK and not qsa_use_rdna2_int8():
+            raise NotImplementedError(
+                "Qwen4Exp QSA: an int8_fp16_block KV cache needs the native "
+                "packed-int8 HIP QSA decode; the Triton path cannot read the "
                 "packed record layout"
             )
         parallel_config = vllm_config.parallel_config
@@ -614,13 +668,15 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         self.kv_cache_torch_dtype = kv_cache_dtype_str_to_dtype(
             self.kv_cache_dtype, model_config
         )
-        if (
-            self.kv_cache_dtype not in (*_QSA_CACHE_DTYPES, "float16")
-            and self.kv_cache_dtype != INT4_FP16_BLOCK
+        if self.kv_cache_dtype not in (
+            *_QSA_CACHE_DTYPES,
+            "float16",
+            INT4_FP16_BLOCK,
+            INT8_FP16_BLOCK,
         ):
             raise NotImplementedError(
                 "Qwen4Exp QSA requires BF16/FP16, FP8-e4m3, Octave, or "
-                "packed int4_fp16_block cache storage"
+                "packed int4_fp16_block / int8_fp16_block cache storage"
             )
         self.kv_sharing_target_layer_name = None
         self.kv_cache = torch.tensor([])

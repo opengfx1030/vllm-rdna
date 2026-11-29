@@ -950,39 +950,47 @@ def qsa_select_paged_tokens(
     return out
 
 
-def _qsa_sparse_paged_attention_int4(
+def _qsa_sparse_paged_attention_packed(
+    mode: str,
     q: torch.Tensor,
     k_cache: torch.Tensor,
     v_cache: torch.Tensor,
-    int4_scales: tuple[torch.Tensor, torch.Tensor],
+    scales: tuple[torch.Tensor, torch.Tensor],
     logical_indices: torch.Tensor,
     block_table: torch.Tensor,
     token_to_req: torch.Tensor,
     out: torch.Tensor | None,
+    use_rht: bool | None = None,
 ) -> torch.Tensor:
-    """Sparse GQA over a packed INT4 + FP16 block-scale KV cache.
+    """Sparse GQA over packed INT4 or INT8 + FP16 block metadata KV cache.
 
-    The packed record layout has no Triton counterpart, so this path needs
-    the native INT4 HIP kernel and refuses loudly otherwise. Reading the
-    packed record as the wrong format would be silent corruption rather than
-    a crash, so there is no fallback.
+    Packed record layouts have no Triton counterpart, so this path needs the
+    native HIP kernel and refuses loudly otherwise.
     """
-    if not qsa_rdna2.qsa_use_rdna2_int4():
+    is_int4 = mode == "int4"
+    avail = (
+        qsa_rdna2.qsa_use_rdna2_int4() if is_int4 else qsa_rdna2.qsa_use_rdna2_int8()
+    )
+    if not avail:
         raise NotImplementedError(
-            "Qwen4Exp QSA packed INT4 KV cache needs the native INT4 HIP "
-            "kernel; the Triton path cannot read the packed record layout"
+            f"Qwen4Exp QSA packed {mode.upper()} KV cache needs the native "
+            f"{mode.upper()} HIP kernel; the Triton path cannot read the packed "
+            "record layout"
         )
-    k_scale, v_scale = int4_scales
+    k_scale, v_scale = scales
     if q.ndim != 3 or k_cache.ndim != 4 or v_cache.shape != k_cache.shape:
         raise ValueError("QSA sparse attention received invalid Q/K/V shapes")
     if k_scale.shape != v_scale.shape:
         raise ValueError("QSA sparse attention scale views must share a shape")
-    if q.shape[2] != k_cache.shape[3] * 2:
+    expected_payload = q.shape[2] // 2 if is_int4 else q.shape[2]
+    if k_cache.shape[3] != expected_payload:
+        label = "D/2" if is_int4 else "D"
         raise ValueError(
-            "QSA INT4 sparse attention expects D/2 payload bytes per record"
+            f"QSA {mode.upper()} sparse attention expects "
+            f"{label} payload bytes per record"
         )
     if q.dtype != torch.float16:
-        raise ValueError("QSA INT4 sparse attention requires an FP16 query")
+        raise ValueError(f"QSA {mode.upper()} sparse attention requires an FP16 query")
     if logical_indices.ndim != 2 or logical_indices.shape[0] != q.shape[0]:
         raise ValueError("QSA indices must have one row per query")
     if token_to_req.shape != (q.shape[0],) or block_table.ndim != 2:
@@ -1003,7 +1011,20 @@ def _qsa_sparse_paged_attention_int4(
     assert out.stride(2) == 1
     if not q.shape[0]:
         return out
-    return qsa_rdna2.qsa_sparse_paged_attention_int4(
+    if is_int4:
+        return qsa_rdna2.qsa_sparse_paged_attention_int4(
+            q,
+            k_cache,
+            v_cache,
+            k_scale,
+            v_scale,
+            logical_indices,
+            block_table,
+            token_to_req,
+            out,
+            use_rht,
+        )
+    return qsa_rdna2.qsa_sparse_paged_attention_int8(
         q,
         k_cache,
         v_cache,
@@ -1025,23 +1046,36 @@ def qsa_sparse_paged_attention(
     token_to_req: torch.Tensor,
     out: torch.Tensor | None = None,
     int4_scales: tuple[torch.Tensor, torch.Tensor] | None = None,
+    int8_scales: tuple[torch.Tensor, torch.Tensor] | None = None,
+    use_rht: bool | None = None,
 ) -> torch.Tensor:
-    """Run sparse GQA directly over paged bf16, fp16, fp8-e4m3, or packed
-    int4_fp16_block K/V caches.
-
-    ``int4_scales`` selects the packed ``int4_fp16_block`` layout: the
-    payload views in ``k_cache``/``v_cache`` are uint8 and the matching
-    scale views are given here. Only the native INT4 kernel can read that
-    layout, so the request is refused rather than read as the wrong format.
+    """Run sparse GQA directly over paged bf16, fp16, fp8-e4m3, packed
+    int4_fp16_block, or packed int8_fp16_block K/V caches.
     """
     if not q.is_cuda or not HAS_TRITON:
         raise RuntimeError("paged QSA sparse attention requires a GPU and Triton")
+    if int4_scales is not None and int8_scales is not None:
+        raise ValueError("cannot pass both int4_scales and int8_scales")
     if int4_scales is not None:
-        return _qsa_sparse_paged_attention_int4(
+        return _qsa_sparse_paged_attention_packed(
+            "int4",
             q,
             k_cache,
             v_cache,
             int4_scales,
+            logical_indices,
+            block_table,
+            token_to_req,
+            out,
+            use_rht=use_rht,
+        )
+    if int8_scales is not None:
+        return _qsa_sparse_paged_attention_packed(
+            "int8",
+            q,
+            k_cache,
+            v_cache,
+            int8_scales,
             logical_indices,
             block_table,
             token_to_req,

@@ -53,7 +53,7 @@ def _impl(num_heads: int, head_size: int, num_kv_heads: int) -> RdnaAttentionImp
 
 def _packed_cache(kv_cache: torch.Tensor, num_kv_heads: int, head_size: int):
     """The writer's view of the RDNA_ATTN packed cache."""
-    record_bytes = head_size // 2 + 2 * (head_size // 32)
+    record_bytes = head_size // 2 + 4 * (head_size // 32)
     return kv_cache.transpose(0, 1).unflatten(-1, (num_kv_heads, record_bytes))
 
 
@@ -109,7 +109,7 @@ def test_int4_mixed_batch_matches_single_role_batches(
     impl = _impl(num_heads, head_size, num_kv_heads)
     gen = torch.Generator(device=device).manual_seed(1234)
 
-    record_bytes = head_size // 2 + 2 * (head_size // 32)
+    record_bytes = head_size // 2 + 4 * (head_size // 32)
     kv_cache = torch.zeros(
         num_pages,
         2,
@@ -212,7 +212,7 @@ def test_int4_mixed_batch_decode_rows_do_not_read_the_prefill_page():
     impl = _impl(num_heads, head_size, num_kv_heads)
     gen = torch.Generator(device=device).manual_seed(99)
 
-    record_bytes = head_size // 2 + 2 * (head_size // 32)
+    record_bytes = head_size // 2 + 4 * (head_size // 32)
     kv_cache = torch.zeros(
         num_pages,
         2,

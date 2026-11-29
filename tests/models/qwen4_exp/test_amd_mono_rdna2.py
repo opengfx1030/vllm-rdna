@@ -307,7 +307,14 @@ def test_fp16_kv_cache_is_accepted(deployment, cache_dtype):
 
 
 @pytest.mark.parametrize(
-    "cache_dtype", ["int4_fp16_block", "fp8", "fp8_e4m3", "int8_per_token_head"]
+    "cache_dtype",
+    [
+        "int4_fp16_block",
+        "int8_fp16_block",
+        "fp8",
+        "fp8_e4m3",
+        "int8_per_token_head",
+    ],
 )
 def test_quantized_kv_cache_is_refused(deployment, cache_dtype):
     """A packed or quantized KV cache has a record layout the mono QSA kernels

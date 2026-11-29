@@ -809,13 +809,46 @@ def qsa_sparse_paged_attention_int4_rdna2(
     block_table: torch.Tensor,
     token_to_req: torch.Tensor,
     out: torch.Tensor | None = None,
+    use_rht: bool | None = None,
 ) -> torch.Tensor:
-    """Sparse GQA attention over a packed INT4 + FP16 block-scale KV cache.
+    """Sparse GQA attention over a packed INT4 + half2(scale, min) KV cache.
 
     ``k_cache``/``v_cache`` are the payload views and ``k_scale``/``v_scale``
-    the scale views onto the tail of the same records.
+    the int32 metadata views onto the tail of the same records.
     """
+    if use_rht is None:
+        from vllm.v1.attention.ops.int4_fp16_kv_layout import int4_kv_rht_enabled
+
+        use_rht = int4_kv_rht_enabled()
     return torch.ops._rocm_C.qsa_sparse_paged_attention_int4_rdna2(
+        q,
+        k_cache,
+        v_cache,
+        k_scale,
+        v_scale,
+        logical_indices,
+        block_table,
+        token_to_req,
+        out,
+        use_rht,
+    )
+
+
+def qsa_sparse_paged_attention_int8_rdna2(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    k_scale: torch.Tensor,
+    v_scale: torch.Tensor,
+    logical_indices: torch.Tensor,
+    block_table: torch.Tensor,
+    token_to_req: torch.Tensor,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Sparse GQA attention over a packed asymmetric INT8 + half2(scale, zero)
+    KV cache.
+    """
+    return torch.ops._rocm_C.qsa_sparse_paged_attention_int8_rdna2(
         q,
         k_cache,
         v_cache,
@@ -6060,14 +6093,35 @@ def reshape_and_cache_int4_fp16_rdna2(
     value: torch.Tensor,
     cache: torch.Tensor,
     slot_mapping: torch.Tensor,
+    use_rht: bool | None = None,
 ) -> None:
-    """Write K/V into a packed INT4 + FP16 block-scale KV cache.
+    """Write K/V into a packed INT4 + half2(scale, min) KV cache.
 
     ``cache`` is the ``[2, pages, slots, heads, record_bytes]`` view of the
-    packed cache; the writer quantizes each record to INT4 and stores the
-    FP16 per-32-channel block scales in the record tail.
+    packed cache; the writer quantizes each record to INT4 (with optional
+    Wave32 RHT on Key) and stores per-32-channel metadata in the record tail.
     """
+    if use_rht is None:
+        from vllm.v1.attention.ops.int4_fp16_kv_layout import int4_kv_rht_enabled
+
+        use_rht = int4_kv_rht_enabled()
     torch.ops._rocm_C.reshape_and_cache_int4_fp16_rdna2(
+        key,
+        value,
+        cache,
+        slot_mapping,
+        use_rht,
+    )
+
+
+def reshape_and_cache_int8_fp16_rdna2(
+    key: torch.Tensor,
+    value: torch.Tensor,
+    cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+) -> None:
+    """Write K/V into a packed asymmetric INT8 + half2(scale, zero) KV cache."""
+    torch.ops._rocm_C.reshape_and_cache_int8_fp16_rdna2(
         key,
         value,
         cache,

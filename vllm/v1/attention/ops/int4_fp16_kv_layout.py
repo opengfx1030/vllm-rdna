@@ -2,20 +2,19 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The ``int4_fp16_block`` KV cache layout, in one place.
 
-A packed INT4 record with FP16 per-32-channel block scales::
+A packed INT4 record with FP16 per-32-channel block ``(scale, min)`` metadata::
 
-    record_bytes = head_size // 2 + 2 * (head_size // 32)
-    record = [ head_size // 2 payload bytes , head_size // 32 uint16 words ]
+    record_bytes = head_size // 2 + 4 * (head_size // 32)
+    record = [ head_size // 2 payload bytes , head_size // 32 uint32 words ]
 
-* payload: two INT4 codes per byte, low nibble first.
-* scale word: ``(fp16_bits(scale) & 0xfff0) | zp`` -- the high 12 bits are an
-  FP16 scale whose low 4 mantissa bits are cleared, the low 4 bits are a
-  4-bit zero-point.
-* one scale covers 32 contiguous head-dimension channels.
-* dequant: ``value = (code - zp) * scale``.
+* payload: two unsigned INT4 codes (0..15) per byte, low nibble first.
+* metadata word: ``half2(scale, min)`` -- low 16 bits are ``float16(scale)``,
+  high 16 bits are ``float16(min)``.
+* one metadata word covers 32 contiguous head-dimension channels.
+* dequant: ``value = code * scale + min``.
 
-The scale words are **not** a separate allocation: they are a window onto the
-tail of the same physical records, so they carry their own strides.
+The metadata words are **not** a separate allocation: they are a window onto
+the tail of the same physical records, so they carry their own strides.
 
 Every consumer of this format must identify the layout positively (by
 ``kind``, never by guessing from a dtype). A kernel that reads these bytes as
@@ -26,19 +25,30 @@ RDNA_ATTN backend, the QSA decode kernels and the MonoKernel.
 
 from __future__ import annotations
 
+import os
 from typing import Literal
 
 import torch
 
 INT4_FP16_BLOCK: Literal["int4_fp16_block"] = "int4_fp16_block"
 
-#: Head-dimension channels that share one scale.
+#: Head-dimension channels that share one metadata word.
 SCALE_GROUP_CHANNELS = 32
 
 
 def int4_fp16_record_bytes(head_size: int) -> int:
     """Bytes one packed INT4 record occupies for ``head_size`` channels."""
-    return head_size // 2 + 2 * (head_size // SCALE_GROUP_CHANNELS)
+    return head_size // 2 + 4 * (head_size // SCALE_GROUP_CHANNELS)
+
+
+def int4_kv_rht_enabled() -> bool:
+    """Return whether Wave32 RHT is enabled for INT4 KV keys."""
+    return os.environ.get("VLLM_RDNA_INT4_KV_RHT", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
 
 
 def int4_fp16_cache_view(
@@ -97,13 +107,14 @@ def int4_fp16_read_views(
     """Return ``[pages, heads, slots, payload/scale]`` views, keeping strides.
 
     ``cache`` is ``[2, pages, slots, heads, record_bytes]``. The scale view
-    is a window onto the tail of the same records, so it must not be treated
-    as an independent allocation.
+    is an ``int32`` window onto the tail of the same records (packed
+    ``half2(scale, min)``), so it must not be treated as an independent
+    allocation.
     """
     data_bytes = head_size // 2
     sides = cache.unbind(0)
     payloads = tuple(side[..., :data_bytes].permute(0, 2, 1, 3) for side in sides)
     scales = tuple(
-        side[..., data_bytes:].view(torch.uint16).permute(0, 2, 1, 3) for side in sides
+        side[..., data_bytes:].view(torch.int32).permute(0, 2, 1, 3) for side in sides
     )
     return payloads[0], payloads[1], scales[0], scales[1]

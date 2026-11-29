@@ -37,14 +37,15 @@ def qsa_decode_mode() -> str:
     """Which fused HIP QSA decode the non-monokernel path may use.
 
     ``auto`` picks the kernel that matches the cache layout, ``int4`` requires
-    the packed-int4 fused decode, ``off`` disables the fused decode. The
-    Triton kernels cannot read the packed record layout, so a deployment that
-    needs the packed decode must have the native kernel.
+    the packed-int4 fused decode, ``int8`` requires the packed-int8 fused
+    decode, ``off`` disables the fused decode. The Triton kernels cannot read
+    the packed record layouts, so a deployment that needs a packed decode must
+    have the native kernel.
     """
     mode = (VLLM_RDNA_QSA_DECODE_MODE or "auto").strip().lower()
-    if mode not in ("auto", "int4", "off"):
+    if mode not in ("auto", "int4", "int8", "off"):
         raise ValueError(
-            "VLLM_RDNA_QSA_DECODE_MODE must be one of 'auto', 'int4', 'off'"
+            "VLLM_RDNA_QSA_DECODE_MODE must be one of 'auto', 'int4', 'int8', 'off'"
         )
     return mode
 
@@ -56,7 +57,7 @@ def qsa_use_rdna2(dtype: torch.dtype | None = None) -> bool:
     gates on the caller's tensor dtype so a bf16 model keeps the Triton path.
     """
     mode = qsa_decode_mode()
-    if mode in ("off", "int4"):
+    if mode in ("off", "int4", "int8"):
         return False
     return (
         bool(VLLM_RDNA_QSA_HIP)
@@ -79,6 +80,17 @@ def qsa_use_rdna2_int4() -> bool:
         bool(VLLM_RDNA_QSA_HIP)
         and on_gfx10x()
         and hasattr(ops, "qsa_sparse_paged_attention_int4_rdna2")
+    )
+
+
+def qsa_use_rdna2_int8() -> bool:
+    """True iff the native packed-INT8 QSA decode is available."""
+    if qsa_decode_mode() == "off":
+        return False
+    return (
+        bool(VLLM_RDNA_QSA_HIP)
+        and on_gfx10x()
+        and hasattr(ops, "qsa_sparse_paged_attention_int8_rdna2")
     )
 
 
@@ -231,16 +243,42 @@ def qsa_sparse_paged_attention_int4(
     block_table: torch.Tensor,
     token_to_req: torch.Tensor,
     out: torch.Tensor | None = None,
+    use_rht: bool | None = None,
 ) -> torch.Tensor:
-    """Sparse GQA attention over a packed INT4 + FP16 block-scale KV cache.
+    """Sparse GQA attention over a packed INT4 + half2(scale, min) KV cache.
 
     ``k_cache``/``v_cache`` are the payload views ``[pages, heads, slots,
-    D/2]`` and ``k_scale``/``v_scale`` the scale views ``[pages, heads,
-    slots, D/32]``; the scale words are a window onto the tail of the same
-    physical records. The kernel dequantizes into the same fp16 tile the
-    fp16 path fills, so the attention math is identical.
+    D/2]`` and ``k_scale``/``v_scale`` the int32 metadata views ``[pages,
+    heads, slots, D/32]``; the metadata words are a window onto the tail of
+    the same physical records.
     """
     return ops.qsa_sparse_paged_attention_int4_rdna2(
+        q,
+        k_cache,
+        v_cache,
+        k_scale,
+        v_scale,
+        logical_indices,
+        block_table,
+        token_to_req,
+        out,
+        use_rht,
+    )
+
+
+def qsa_sparse_paged_attention_int8(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    k_scale: torch.Tensor,
+    v_scale: torch.Tensor,
+    logical_indices: torch.Tensor,
+    block_table: torch.Tensor,
+    token_to_req: torch.Tensor,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Sparse GQA attention over a packed INT8 + half2(scale, zero) KV cache."""
+    return ops.qsa_sparse_paged_attention_int8_rdna2(
         q,
         k_cache,
         v_cache,
@@ -260,6 +298,7 @@ __all__ = [
     "qsa_mqa_paged",
     "qsa_sparse_paged_attention",
     "qsa_sparse_paged_attention_int4",
+    "qsa_sparse_paged_attention_int8",
     "qsa_store_cache_rows",
     "qsa_store_cache_rows_compat",
     "qsa_use_rdna2",
