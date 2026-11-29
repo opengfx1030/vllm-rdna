@@ -1557,6 +1557,251 @@ def rdna_hint_flex_moe_gemm_rdna2(
     )  # fmt: skip
 
 
+def hi2_moe_transform_rdna2(
+    x: torch.Tensor,
+    src_div: int,
+    expert_ids_flat: torch.Tensor,
+    col_scale: torch.Tensor,
+    col_off: int,
+    act_offset: int,
+    out: torch.Tensor,
+) -> None:
+    """Wave32 zero-LDS 1D FWHT-128 activation transform for HI2 MoE."""
+    torch.ops._rocm_C.hi2_moe_transform_rdna2(
+        x, src_div, expert_ids_flat, col_scale, col_off, act_offset, out
+    )
+
+
+def hi2_moe_swiglu_transform_rdna2(
+    gate_up: torch.Tensor,
+    expert_ids_flat: torch.Tensor,
+    col_scale: torch.Tensor,
+    col_off: int,
+    act_offset: int,
+    gate_softcap: float,
+    up_softcap: float,
+    out: torch.Tensor,
+) -> None:
+    """Fused softcapped SwiGLU + wave32 1D FWHT-128 transform for HI2 MoE."""
+    torch.ops._rocm_C.hi2_moe_swiglu_transform_rdna2(
+        gate_up,
+        expert_ids_flat,
+        col_scale,
+        col_off,
+        act_offset,
+        gate_softcap,
+        up_softcap,
+        out,
+    )
+
+
+def hi2_moe_gemm_rdna2(
+    x_rot: torch.Tensor,
+    sorted_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    ntpp: torch.Tensor,
+    w: dict[str, torch.Tensor],
+    max_tiles128: int,
+    max_tiles64: int,
+    block_size_m: int,
+    num_parts: int,
+    rows_per_part: int,
+    k: int,
+    out: torch.Tensor,
+) -> None:
+    """Single-launch K-first coalesced HI2 MoE GEMM (Split-K BN=128 / v6 BN=64)."""
+    torch.ops._rocm_C.hi2_moe_gemm_rdna2(
+        x_rot,
+        sorted_ids,
+        expert_ids,
+        ntpp,
+        w["kcodes"],
+        w["bucket_off"],
+        w["row_scale"],
+        w["part_off"],
+        w["row_id"],
+        w["width_off"],
+        w["cb2"],
+        w["cb3_pack"],
+        w["cb4"],
+        max_tiles128,
+        max_tiles64,
+        block_size_m,
+        num_parts,
+        rows_per_part,
+        k,
+        out,
+    )
+
+
+def hi2_moe_prefill_rdna2(
+    x_rot: torch.Tensor,
+    sorted_ids: torch.Tensor,
+    cta_info: torch.Tensor,
+    w: dict[str, torch.Tensor],
+    max_tiles256: int,
+    num_parts: int,
+    rows_per_part: int,
+    k: int,
+    out: torch.Tensor,
+) -> None:
+    """Single-launch K-first coalesced A-in-LDS HI2 prefill MoE GEMM (BM=32, BN=256, KC=64)."""
+    torch.ops._rocm_C.hi2_moe_prefill_rdna2(
+        x_rot,
+        sorted_ids,
+        cta_info,
+        w["kcodes"],
+        w["bucket_off"],
+        w["row_scale"],
+        w["part_off"],
+        w["row_id"],
+        w["width_off"],
+        w["cb2"],
+        w["cb3_pack"],
+        w["cb4"],
+        max_tiles256,
+        num_parts,
+        rows_per_part,
+        k,
+        out,
+    )
+
+
+def hi2_moe_reduce_rdna2(
+    rows: torch.Tensor, topk_w: torch.Tensor, out: torch.Tensor
+) -> None:
+    """Deterministic ascending-k fp32 top-k weighted reduction -> fp16."""
+    torch.ops._rocm_C.hi2_moe_reduce_rdna2(rows, topk_w, out)
+
+
+def hi2_moe_transform_i8_rdna2(
+    x: torch.Tensor,
+    src_div: int,
+    expert_ids_flat: torch.Tensor,
+    col_scale: torch.Tensor,
+    col_off: int,
+    act_offset: int,
+    out_i8: torch.Tensor,
+    out_sc: torch.Tensor,
+) -> None:
+    """Wave32 1D FWHT-128 + per-token symmetric int8 quant for HI2 MoE."""
+    torch.ops._rocm_C.hi2_moe_transform_i8_rdna2(
+        x,
+        src_div,
+        expert_ids_flat,
+        col_scale,
+        col_off,
+        act_offset,
+        out_i8,
+        out_sc,
+    )
+
+
+def hi2_moe_swiglu_transform_i8_rdna2(
+    gate_up: torch.Tensor,
+    expert_ids_flat: torch.Tensor,
+    col_scale: torch.Tensor,
+    col_off: int,
+    act_offset: int,
+    gate_softcap: float,
+    up_softcap: float,
+    out_i8: torch.Tensor,
+    out_sc: torch.Tensor,
+) -> None:
+    """Fused softcapped SwiGLU + 1D FWHT-128 + per-token symmetric int8 quant."""
+    torch.ops._rocm_C.hi2_moe_swiglu_transform_i8_rdna2(
+        gate_up,
+        expert_ids_flat,
+        col_scale,
+        col_off,
+        act_offset,
+        gate_softcap,
+        up_softcap,
+        out_i8,
+        out_sc,
+    )
+
+
+def hi2_moe_gemm_a8_rdna2(
+    x_i8: torch.Tensor,
+    x_sc: torch.Tensor,
+    x_src_div: int,
+    sorted_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    ntpp: torch.Tensor,
+    w: dict[str, torch.Tensor],
+    max_tiles128: int,
+    max_tiles64: int,
+    block_size_m: int,
+    num_parts: int,
+    rows_per_part: int,
+    k: int,
+    out: torch.Tensor,
+) -> None:
+    """Single-launch K-first zero-LDS A8 sdot4 HI2 MoE GEMM (Split-K BN=128 / v6 BN=64)."""
+    torch.ops._rocm_C.hi2_moe_gemm_a8_rdna2(
+        x_i8,
+        x_sc,
+        x_src_div,
+        sorted_ids,
+        expert_ids,
+        ntpp,
+        w["kcodes_i8"],
+        w["bucket_off"],
+        w["row_scale_i8"],
+        w["part_off"],
+        w["row_id"],
+        w["width_off"],
+        w["cb2_i8"],
+        w["cb3_i8"],
+        w["cb4_i8"],
+        max_tiles128,
+        max_tiles64,
+        block_size_m,
+        num_parts,
+        rows_per_part,
+        k,
+        out,
+    )
+
+
+def hi2_moe_prefill_a8_rdna2(
+    x_i8: torch.Tensor,
+    x_sc: torch.Tensor,
+    x_src_div: int,
+    sorted_ids: torch.Tensor,
+    cta_info: torch.Tensor,
+    w: dict[str, torch.Tensor],
+    max_tiles512: int,
+    num_parts: int,
+    rows_per_part: int,
+    k: int,
+    out: torch.Tensor,
+) -> None:
+    """Single-launch K-first zero-LDS A8 sdot4 HI2 MoE prefill GEMM (BM=32, BN=512, KC=128)."""
+    torch.ops._rocm_C.hi2_moe_prefill_a8_rdna2(
+        x_i8,
+        x_sc,
+        x_src_div,
+        sorted_ids,
+        cta_info,
+        w["kcodes_i8"],
+        w["bucket_off"],
+        w["row_scale_i8"],
+        w["part_off"],
+        w["row_id"],
+        w["width_off"],
+        w["cb2_i8"],
+        w["cb3_i8"],
+        w["cb4_i8"],
+        max_tiles512,
+        num_parts,
+        rows_per_part,
+        k,
+        out,
+    )
+
+
 def rdna_hint_flex_act_quant_rdna2(
     x: torch.Tensor,
     col_scale: torch.Tensor,
@@ -1779,6 +2024,45 @@ if hasattr(torch.ops, "_rocm_C") and hasattr(
 
 # Own guards: a _rocm_C built before these ops existed still has the ops above, and
 # register_fake on a missing op raises at import, which would break every model.
+if hasattr(torch.ops, "_rocm_C") and hasattr(
+    torch.ops._rocm_C, "hi2_moe_transform_rdna2"
+):
+
+    @register_fake("_rocm_C::hi2_moe_transform_rdna2")
+    def _hi2_moe_transform_rdna2_fake(*args) -> None:
+        return
+
+    @register_fake("_rocm_C::hi2_moe_swiglu_transform_rdna2")
+    def _hi2_moe_swiglu_transform_rdna2_fake(*args) -> None:
+        return
+
+    @register_fake("_rocm_C::hi2_moe_gemm_rdna2")
+    def _hi2_moe_gemm_rdna2_fake(*args) -> None:
+        return
+
+    if hasattr(torch.ops._rocm_C, "hi2_moe_prefill_rdna2"):
+
+        @register_fake("_rocm_C::hi2_moe_prefill_rdna2")
+        def _hi2_moe_prefill_rdna2_fake(*args) -> None:
+            return
+
+    @register_fake("_rocm_C::hi2_moe_reduce_rdna2")
+    def _hi2_moe_reduce_rdna2_fake(*args) -> None:
+        return
+
+    for _hi2_a8_op in (
+        "hi2_moe_transform_i8_rdna2",
+        "hi2_moe_swiglu_transform_i8_rdna2",
+        "hi2_moe_gemm_a8_rdna2",
+        "hi2_moe_prefill_a8_rdna2",
+    ):
+        if hasattr(torch.ops._rocm_C, _hi2_a8_op):
+
+            @register_fake(f"_rocm_C::{_hi2_a8_op}")
+            def _hi2_a8_fake(*args) -> None:
+                return
+
+
 if hasattr(torch.ops, "_rocm_C") and hasattr(
     torch.ops._rocm_C, "rdna_hint_flex_dense_gemm_rdna2"
 ):

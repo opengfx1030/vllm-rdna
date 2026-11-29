@@ -1790,6 +1790,7 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
       "csrc/rocm/mono_qsa_decode_rdna2.cu"
       "csrc/rocm/fa_rdna2.cu"
       "csrc/rocm/rdna_hint_flex_rdna2.cu"
+      "csrc/rocm/hi2_rdna2.cu"
       "csrc/rocm/rdna_hint_flex_dense_gemm_rdna2.cu"
       "csrc/rocm/int4_fp16_kv_cache.cu"
       "csrc/rocm/int8_fp16_kv_cache.cu"
@@ -1888,6 +1889,7 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
     # kernels (GEMM, attention) were measured with -O3 too.
     set_source_files_properties(
       "${CMAKE_CURRENT_BINARY_DIR}/csrc/rocm/rdna_hint_flex_dense_gemm_rdna2.hip"
+      "${CMAKE_CURRENT_BINARY_DIR}/csrc/rocm/hi2_rdna2.hip"
       "${CMAKE_CURRENT_BINARY_DIR}/csrc/rocm/gemm_w8a8_i8_rdna2.hip"
       "${CMAKE_CURRENT_BINARY_DIR}/csrc/rocm/int4_fp16_kv_cache.hip"
       "${CMAKE_CURRENT_BINARY_DIR}/csrc/rocm/int8_fp16_kv_cache.hip"
