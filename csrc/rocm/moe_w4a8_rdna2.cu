@@ -768,6 +768,9 @@ void moe_w4a8_gemm_rdna2(torch::Tensor a, torch::Tensor c,
   if (!a.is_cuda() || !c.is_cuda() || !b_q_weight.is_cuda() ||
       a.scalar_type() != at::kHalf || a.dim() != 2 || c.dim() != 2 ||
       b_q_weight.dim() != 3 || b_scales.dim() != 3 || b_qzeros.dim() != 3) {
+    TORCH_CHECK(c.scalar_type() != at::kFloat,
+                "moe_w4a8_gemm_rdna2: float32 accumulator requires an eligible "
+                "W4A8 gfx1030 shape");
     fallback();
     return;
   }
@@ -786,6 +789,8 @@ void moe_w4a8_gemm_rdna2(torch::Tensor a, torch::Tensor c,
       size_k % group_size == 0 && group_index(group_size) >= 0 &&
       b_q_weight.size(1) * 8 == size_k && size_n % 8 == 0 &&
       a.scalar_type() == at::kHalf && b_scales.scalar_type() == at::kHalf &&
+      (c.scalar_type() == at::kHalf ||
+       (c.scalar_type() == at::kFloat && c.is_contiguous())) &&
       b_q_weight.scalar_type() == at::kInt &&
       b_qzeros.scalar_type() == at::kInt &&
       sorted_token_ids.scalar_type() == at::kInt &&
@@ -796,6 +801,9 @@ void moe_w4a8_gemm_rdna2(torch::Tensor a, torch::Tensor c,
       a.stride(1) == 1 && c.stride(1) == 1 && row_off_bytes <= INT32_MAX &&
       sum_off_elems <= INT32_MAX;
   if (!eligible) {
+    TORCH_CHECK(c.scalar_type() != at::kFloat,
+                "moe_w4a8_gemm_rdna2: float32 accumulator requires an eligible "
+                "W4A8 gfx1030 shape");
     fallback();
     return;
   }
@@ -867,7 +875,16 @@ void moe_w4a8_gemm_rdna2(torch::Tensor a, torch::Tensor c,
       static_cast<int>(output_topk),
       n_tile};
 
-  if (fp32_accum) {
+  if (c.scalar_type() == at::kFloat) {
+    // Caller-owned fp32 accumulator (e.g. multi-pass offloaded MoE): add
+    // directly into c across passes without intermediate scratch/cast.
+    if (dispatch_kernel<float>(block_size_m, group_size, p, k_block, stream) !=
+        kOk) {
+      TORCH_CHECK(
+          false,
+          "moe_w4a8_gemm_rdna2: float32 accumulator kernel launch failed");
+    }
+  } else if (fp32_accum) {
     // fp32 accumulation: partials land in an fp32 scratch (moe_fp32_scratch,
     // shared with the W4A16 MoE kernel), then one elementwise cast rounds to
     // fp16.

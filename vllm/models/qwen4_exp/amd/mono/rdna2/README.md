@@ -73,9 +73,10 @@ zeros: load only sets a Python flag (`_w4a8`), so K2 binds the tensors the W4A8
 GEMM reads and nothing is repacked or duplicated. Decode stays W4A16 (K2 up to
 8 rows, the modules 9-24 rows); the W4A8 GEMM runs from
 `W4A8_MOE_MIN_TOKENS` (512) tokens, in steps K1/K2/GDN/QSA never serve. The
-rank log line then lists `W4A8 MoE prefill from 512 tokens`. The expert cache
-(`expert_cache_slots`) refuses it, at the API server and per layer: cached
-experts use the W4A16 fixed-point kernel only.
+rank log line then lists `W4A8 MoE prefill from 512 tokens`. With the expert
+cache (`expert_cache_slots`), K2 continues serving decode on W4A16 while prefill
+from `W4A8_MOE_MIN_TOKENS` runs W4A8 (`float32`/deterministic multi-pass
+accumulation) overlapped with bank-aligned ping-pong H2D staging.
 
 Measured on TP4 Flash-Next (`flashnext-mtp2`, tree `5b8d1e5570`, 2026-11-05):
 prefill TTFT and aggregate prefill match production within 1 %, quality is

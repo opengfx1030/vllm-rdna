@@ -206,8 +206,12 @@ class CompressedTensorsWNA16RDNA2MoEMethod(CompressedTensorsWNA16MoEMethod):
             cache.device_bytes / 2**30,
             cache.host_bytes / 2**30,
         )
+        from vllm.model_executor.layers.fused_moe.experts.rdna2_w4a16_moe import (
+            resolve_w4a8_moe,
+        )
+
         self._zero_v2 = False
-        self._w4a8 = False
+        self._w4a8 = resolve_w4a8_moe()
         act_dtype = host["w13_weight_scale"].dtype
         width = host["w13_weight_packed"].shape[2]
         layer.rdna2_w1_buf = torch.zeros(160, width, dtype=act_dtype, device=device)
@@ -316,7 +320,15 @@ class CompressedTensorsWNA16RDNA2MoEMethod(CompressedTensorsWNA16MoEMethod):
         if cache is not None:
             x = x.contiguous()
             result = x.new_empty(x.shape)
-            _apply_cached_moe(result, layer, x, topk_weights, topk_ids, activation)
+            _apply_cached_moe(
+                result,
+                layer,
+                x,
+                topk_weights,
+                topk_ids,
+                activation,
+                w4a8=getattr(self, "_w4a8", False),
+            )
             return result
         eplb_stats = (
             _EPLB_STATS.layer_stats(layer, topk_ids)
@@ -338,8 +350,193 @@ class CompressedTensorsWNA16RDNA2MoEMethod(CompressedTensorsWNA16MoEMethod):
         )
 
 
+def _run_pingpong_passes(cache, local: torch.Tensor, ids: list[int], pass_fn) -> None:
+    """Overlap next half-bank H2D expert staging with current bank compute."""
+    chunks = cache.plan_pingpong_chunks(ids, cache.slot_count // 2)
+    if not chunks:
+        return
+    half_slots = cache.slot_count // 2
+    cuda = cache.device.type == "cuda"
+    cur = torch.cuda.current_stream(cache.device) if cuda else None
+    cache.begin_pingpong(num_chunks=len(chunks))
+    try:
+        bank_maps: list[torch.Tensor | None] = [None] * len(chunks)
+        bank_maps[0] = cache.prepare_pingpong_bank(
+            0, half_slots, chunks[0], chunk_idx=0
+        )
+        for p_idx in range(len(chunks)):
+            bank = p_idx % 2
+            if p_idx + 1 < len(chunks):
+                bank_maps[p_idx + 1] = cache.prepare_pingpong_bank(
+                    (p_idx + 1) % 2, half_slots, chunks[p_idx + 1], chunk_idx=p_idx + 1
+                )
+            if cuda:
+                assert cur is not None and cache._bank_copy_events is not None
+                cur.wait_event(cache._bank_copy_events[bank])
+            pass_fn(cache.remap(local, None, slot_map=bank_maps[p_idx]))
+            if cuda:
+                assert cur is not None and cache._bank_done_events is not None
+                cache._bank_done_events[bank].record(cur)
+    except Exception:
+        if cuda and cache._default_copy_stream is not None:
+            cache._default_copy_stream.synchronize()
+        raise
+    finally:
+        cache.end_pingpong()
+
+
+def _apply_cached_moe_w4a8(
+    result: torch.Tensor,
+    layer: RoutedExperts,
+    cache,
+    local: torch.Tensor,
+    ids: list[int],
+    passes: list[tuple[int, ...]],
+    x: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    activation: MoEActivation,
+) -> bool:
+    """Execute cached MoE prefill passes on the W4A8 sdot4 kernel."""
+    block_size_m = _W4A8_BLOCK_M or 8
+    num_tokens, hidden_size = x.shape
+    top_k = topk_ids.shape[1]
+    total_tokens = num_tokens * top_k
+    N_gate_up = layer.w13_weight_packed.shape[2]
+    intermediate_size = N_gate_up // 2 if activation.is_gated else N_gate_up
+    direct_w1 = _w4a8_single_k_block(block_size_m, hidden_size)
+    det_w4a8 = _DETERMINISTIC and _w4a8_single_k_block(
+        block_size_m, hidden_size, intermediate_size
+    )
+    if _DETERMINISTIC and not det_w4a8:
+        return False
+    if not passes:
+        result.zero_()
+        return True
+
+    w1_out = torch.empty(total_tokens, N_gate_up, dtype=x.dtype, device=x.device)
+    act_out = torch.empty(
+        total_tokens, intermediate_size, dtype=x.dtype, device=x.device
+    )
+    topk_w_float = topk_weights.view(-1).float()
+    empty_tw = layer.rdna2_empty_tw
+    expert_rows = (
+        torch.zeros(total_tokens, hidden_size, dtype=x.dtype, device=x.device)
+        if det_w4a8
+        else None
+    )
+    out_fp32 = (
+        None
+        if det_w4a8
+        else torch.zeros(num_tokens, hidden_size, dtype=torch.float32, device=x.device)
+    )
+
+    def run_pass(remapped: torch.Tensor) -> None:
+        sids, eids, npad = moe_align_block_size(
+            remapped,
+            block_size_m,
+            cache.slot_count,
+            None,
+            ignore_invalid_experts=True,
+        )
+        if not direct_w1:
+            w1_out.zero_()
+        ops.moe_w4a8_gemm_rdna2(
+            x,
+            w1_out,
+            layer.w13_weight_packed,
+            layer.w13_weight_scale,
+            layer.w13_qzeros,
+            topk_w_float if layer.apply_router_weight_on_input else empty_tw,
+            sids,
+            eids,
+            npad,
+            top_k,
+            block_size_m,
+            layer.apply_router_weight_on_input,
+            0,
+            False,
+            False,
+        )
+        apply_moe_activation(activation, act_out, w1_out)
+        if det_w4a8:
+            assert expert_rows is not None
+            ops.moe_w4a8_gemm_rdna2(
+                act_out,
+                expert_rows,
+                layer.w2_weight_packed,
+                layer.w2_weight_scale,
+                layer.w2_qzeros,
+                topk_w_float if not layer.apply_router_weight_on_input else empty_tw,
+                sids,
+                eids,
+                npad,
+                1,
+                block_size_m,
+                not layer.apply_router_weight_on_input,
+                0,
+                False,
+                False,
+            )
+        else:
+            assert out_fp32 is not None
+            ops.moe_w4a8_gemm_rdna2(
+                act_out,
+                out_fp32,
+                layer.w2_weight_packed,
+                layer.w2_weight_scale,
+                layer.w2_qzeros,
+                topk_w_float if not layer.apply_router_weight_on_input else empty_tw,
+                sids,
+                eids,
+                npad,
+                1,
+                block_size_m,
+                not layer.apply_router_weight_on_input,
+                top_k,
+                False,
+                False,
+            )
+
+    pingpong = (
+        os.environ.get("VLLM_RDNA_EXPERT_CACHE_PINGPONG", "1") != "0"
+        and len(passes) > 1
+        and cache.slot_count >= 16
+    )
+    if pingpong:
+        _run_pingpong_passes(cache, local, ids, run_pass)
+    else:
+        for experts in passes:
+            lease = cache.ensure(experts)
+            try:
+                run_pass(cache.remap(local, lease))
+            finally:
+                cache.release(lease)
+
+    if det_w4a8:
+        assert expert_rows is not None
+        ops.moe_sum(
+            expert_rows.view(num_tokens, top_k, hidden_size),
+            result,
+            topk_ids,
+            layer.expert_map,
+        )
+    else:
+        assert out_fp32 is not None
+        result.copy_(out_fp32)
+    return True
+
+
 @eager_break_during_capture
-def _apply_cached_moe(result, layer, x, topk_weights, topk_ids, activation):
+def _apply_cached_moe(
+    result,
+    layer,
+    x,
+    topk_weights,
+    topk_ids,
+    activation,
+    w4a8: bool = False,
+):
     from vllm.model_executor.layers.fused_moe.rdna_expert_cache import (
         is_capturing_expert_work,
     )
@@ -350,18 +547,49 @@ def _apply_cached_moe(result, layer, x, topk_weights, topk_ids, activation):
     local = cache.local_ids(topk_ids, layer.expert_map)
     ids = local.flatten().tolist()
     cache.policy.observe(ids)
+    passes = cache.policy.plan_passes(ids)
+    if w4a8:
+        from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_wna16_rdna2 import (  # noqa: E501
+            W4A8_MOE_MIN_TOKENS,
+            _apply_cached_moe_w4a8,
+        )
+
+        if x.shape[0] >= W4A8_MOE_MIN_TOKENS and _apply_cached_moe_w4a8(
+            result,
+            layer,
+            cache,
+            local,
+            ids,
+            passes,
+            x,
+            topk_weights,
+            topk_ids,
+            activation,
+        ):
+            return
     # W2 keeps one fixed-point sum across passes and rounds only once. At
     # 4096/top10/H2560, W1 and W2 fixed-point scratch total about 480 MiB.
     routed_accumulator = torch.zeros(
         x.shape[0], x.shape[1] + 1, dtype=torch.int64, device=x.device
     )
-    for experts in cache.policy.plan_passes(ids):
-        lease = cache.ensure(experts)
-        try:
-            _rdna2_fused_moe(
+    use_pingpong = False
+    if x.shape[0] >= 64 and len(passes) > 1 and cache.slot_count >= 16:
+        import os
+
+        use_pingpong = os.environ.get("VLLM_RDNA_EXPERT_CACHE_PINGPONG", "1") != "0"
+    if use_pingpong:
+        from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_wna16_rdna2 import (  # noqa: E501
+            _run_pingpong_passes,
+        )
+
+        _run_pingpong_passes(
+            cache,
+            local,
+            ids,
+            lambda remapped: _rdna2_fused_moe(
                 x,
                 topk_weights,
-                cache.remap(local, lease),
+                remapped,
                 layer=layer,
                 activation=activation,
                 apply_router_weight_on_input=layer.apply_router_weight_on_input,
@@ -369,9 +597,26 @@ def _apply_cached_moe(result, layer, x, topk_weights, topk_ids, activation):
                 expert_map=None,
                 ignore_invalid_experts=True,
                 routed_accumulator=routed_accumulator,
-            )
-        finally:
-            cache.release(lease)
+            ),
+        )
+    else:
+        for experts in passes:
+            lease = cache.ensure(experts)
+            try:
+                _rdna2_fused_moe(
+                    x,
+                    topk_weights,
+                    cache.remap(local, lease),
+                    layer=layer,
+                    activation=activation,
+                    apply_router_weight_on_input=layer.apply_router_weight_on_input,
+                    global_num_experts=cache.slot_count,
+                    expert_map=None,
+                    ignore_invalid_experts=True,
+                    routed_accumulator=routed_accumulator,
+                )
+            finally:
+                cache.release(lease)
     ops.moe_fixedpoint_to_half_rdna2(routed_accumulator, result)
 
 
