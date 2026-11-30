@@ -88,8 +88,8 @@ def check_kernel_shapes(cfg: Inkling2LoopTextConfig) -> None:
         ("swa", cfg.swa_num_attention_heads, cfg.swa_num_key_value_heads),
         ("full", cfg.num_attention_heads, cfg.num_key_value_heads),
     ):
-        if nh % nkv or not 1 <= nh // nkv <= 4 or nh % 2:
-            problems.append(f"{name} heads {nh}/{nkv} (GQA group 1..4, even q heads)")
+        if nh % nkv or not 1 <= nh // nkv <= 4:
+            problems.append(f"{name} heads {nh}/{nkv} (GQA group 1..4)")
     if cfg.hidden_size % 8 or cfg.hidden_size > 4096:
         problems.append(f"hidden_size={cfg.hidden_size} (multiple of 8, at most 4096)")
     if cfg.loop_gate_rank % 2:
@@ -297,11 +297,18 @@ class Inkling2GlueWorkspace:
 
     # -- attention buffers --------------------------------------------------------
     def segment(self, name: str, n: int) -> torch.Tensor:
-        """fp16 ``[max_tokens, n]`` output buffer of one fused-projection segment."""
+        """fp16 ``[max_tokens, n]`` output buffer of one fused-projection segment.
+
+        Odd ``n`` (e.g. ``sink`` with ``nh=3`` at TP=8) is allocated with even row
+        stride ``n + (n & 1)`` so ``stride(0) % 2 == 0`` as required by
+        ``inkling2_attention``.
+        """
         key = (name, n)
         buf = self._segments.get(key)
         if buf is None:
-            buf = torch.empty(self.T, n, dtype=torch.float16, device=self.device)
+            stride = n + (n & 1)
+            alloc = torch.empty(self.T, stride, dtype=torch.float16, device=self.device)
+            buf = alloc[:, :n]
             self._segments[key] = buf
         return buf
 

@@ -29,7 +29,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces import SupportsMultiModal
 
 from ..configs import Inkling2LoopConfig, Inkling2LoopTextConfig
-from . import blocks, fuse_chain, hi2, loader
+from . import blocks, fuse_chain, hi2, loader, parallel
 from .attention import (
     Inkling2Attention,
     StaticSconv,
@@ -1247,7 +1247,6 @@ class Inkling2LoopTextForCausalLM(nn.Module):
         self.config = config.text_config
         # the engine's tensor-parallel group (the single-rank group outside a launch)
         self.tp = current_tensor_parallel() if tp is None else tp
-        check_supported(self.config, self.tp)
         dtype = vllm_config.model_config.dtype
         if dtype != torch.float16:
             raise ValueError(
@@ -1259,6 +1258,12 @@ class Inkling2LoopTextForCausalLM(nn.Module):
             vllm_config.model_config.revision,
             self.config.num_hidden_layers,
         )
+        moe_granule = (
+            parallel._MOE_GRANULE_HI2
+            if quant_formats and all(fmt == "hi2" for fmt in quant_formats)
+            else parallel._MOE_GRANULE
+        )
+        check_supported(self.config, self.tp, moe_granule=moe_granule)
         self.model = Inkling2Model(
             self.config, quant_formats, prefix=prefix + "model", tp=self.tp
         )

@@ -40,6 +40,14 @@ HIP_SHAPE = {"head_dim": 128, "d_rel": 16, "num_heads": 6, "num_kv_heads": 2}
 def test_inkling2_mini_shapes_are_supported():
     glue_mod.check_kernel_shapes(Inkling2LoopTextConfig())  # the real model's defaults
     glue_mod.check_kernel_shapes(text_config(**HIP_SHAPE))
+    # odd q-head counts per rank (e.g. 3/1 at TP=8, 9/3) are supported with even
+    # sink row-stride padding
+    glue_mod.check_kernel_shapes(
+        text_config(**{**HIP_SHAPE, "num_heads": 3, "num_kv_heads": 1})
+    )
+    glue_mod.check_kernel_shapes(
+        text_config(**{**HIP_SHAPE, "num_heads": 9, "num_kv_heads": 3})
+    )
 
 
 def test_the_default_tiny_checkpoint_is_refused_with_every_reason():
@@ -56,7 +64,6 @@ def test_the_default_tiny_checkpoint_is_refused_with_every_reason():
         ({"d_rel": 8}, "d_rel=8"),
         ({"conv_kernel": 3}, "sconv_kernel_size=3"),
         ({"num_heads": 10, "num_kv_heads": 2}, "full heads 10/2"),  # group 5
-        ({"num_heads": 9, "num_kv_heads": 3}, "full heads 9/3"),  # odd q heads
         ({"hidden_size": 4128}, "hidden_size=4128"),
         ({"loop_gate_rank": 15}, "loop_gate_rank=15"),
         ({"n_routed_experts": 256}, "256 experts"),
@@ -169,8 +176,6 @@ def _rows_used(nkv: int, reqs: int, window: int, max_seq: int, max_q: int) -> in
 @pytest.mark.parametrize("nkv", [1, 2, 3, 4, 8, 16])
 def test_attention_workspace_bound_covers_every_split_configuration(nkv, group):
     nh = nkv * group
-    if nh % 2:
-        pytest.skip("odd q head counts are refused by check_kernel_shapes")
     bound_rows = glue_mod.attention_workspace_numel(nh, nkv) // (nh * 130)
     worst = 0
     for reqs, window, max_seq, max_q in itertools.product(
@@ -246,6 +251,28 @@ def test_workspace_views_alias_only_what_they_should():
     assert tuple(views["blk"].shape) == (37, ws.S, cfg.hidden_size)
     with pytest.raises(ValueError, match="exceed"):
         ws.bind(49)
+
+
+@pytest.mark.parametrize("max_tokens", [1, 16])
+def test_workspace_segment_pads_odd_width_to_even_row_stride(max_tokens):
+    cfg = text_config(**{**HIP_SHAPE, "num_heads": 3, "num_kv_heads": 1})
+    glue_mod.check_kernel_shapes(cfg)
+    ws = glue_mod.Inkling2GlueWorkspace(cfg, max_tokens, "cpu")
+    sink = ws.segment("sink", 3)
+    assert sink.shape == (max_tokens, 3)
+    assert sink.stride() == (4, 1)
+    assert sink.stride(0) % 2 == 0
+    assert sink[:1].shape == (1, 3)
+    assert sink[:1].stride() == (4, 1)
+    assert ws.segment("sink", 3) is sink
+
+    q = ws.segment("q", 384)
+    assert q.shape == (max_tokens, 384)
+    assert q.stride() == (384, 1)
+    assert q.is_contiguous()
+
+    assert any(t is sink for t in ws.tensors())
+    assert ws.nbytes() > 0
 
 
 def test_workspace_moe_scratch_is_per_chunk():
