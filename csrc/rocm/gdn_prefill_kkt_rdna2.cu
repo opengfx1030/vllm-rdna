@@ -46,14 +46,9 @@ namespace {
 
 constexpr int KKT_BT = 64;        // chunk size (FLA_CHUNK_SIZE)
 constexpr int KKT_K = 128;        // head_k_dim
-constexpr int KKT_THREADS = 256;  // 16 row-tiles x 16 col-tiles of 4x4
-// LDS row stride, padded. The column reads of the inner loop walk rows at a
-// stride of KKT_K halves = 256 B = 64 dwords, a multiple of the 32 LDS banks,
-// so all 16 column lanes hit one bank (16-way conflict). The lanes are 4 rows
-// apart, so their dword stride is 2*KKT_KP; KKT_KP = K + 2 makes that 260,
-// i.e. 4 (mod 32) -- the widest spread a 4-row lane stride can reach, giving
-// 8 distinct banks (2-way conflict) instead of 1.
-constexpr int KKT_KP = KKT_K + 2;
+constexpr int KKT_KH = 64;        // half-K LDS slab (s_k+s_kb = 16.5 KiB -> 3 WG/CU)
+constexpr int KKT_KP = KKT_KH + 2;  // 66 halves -> 8 distinct banks (2-way)
+constexpr int KKT_THREADS = 160;  // 5 warps: 136 lower-tri+diag 4x4 tiles
 
 // Two adjacent halves of one row. KKT_KP is even, so a 4-byte LDS read at an
 // even column is aligned.
@@ -118,90 +113,127 @@ __global__ void __launch_bounds__(KKT_THREADS)
 
   const int hg = i_h / (int)(H / Hg);  // key head index (H >= Hg, H % Hg == 0)
 
-  // Stage the k tile [BT, K] (fp16) in LDS: 16 KB.
+  // Stage k and pre-scaled kb = fp16(beta * k) for K=64 halves in 16.5 KiB LDS
+  // (3 WGs/CU). Pre-scaling once per element avoids 16x redundant kkt_scale2.
   __shared__ __half s_k[KKT_BT * KKT_KP];
+  __shared__ __half s_kb[KKT_BT * KKT_KP];
+  __shared__ float s_beta[KKT_BT];
   const int tid = threadIdx.x;
-  // One 16-byte global load per step. The elementwise form spent ~1170 of the
-  // kernel's ~2350 instructions on 64-bit index math for 2 bytes at a time;
-  // the chunk index makes row/col shifts and the row base loop-invariant. The
-  // LDS stores stay 16-bit: 16-byte stores need KKT_KP % 8 == 0, which forces
-  // 2*KKT_KP % 32 == 0 and so brings the 16-way column bank conflict back.
-  const __half* __restrict__ k_row =
-      k + t_row_base * (Hg * K_dim) + (long)hg * K_dim;
-#pragma unroll
-  for (int it = 0; it < KKT_BT * KKT_K / 8 / KKT_THREADS; ++it) {
-    const int chunk = tid + it * KKT_THREADS;
-    const int row = chunk >> 4;         // 16 x 8-half chunks per 128-wide row
-    const int col = (chunk & 15) << 3;
-    __half* dst = s_k + row * KKT_KP + col;
-    if (row < t_chunk) {
-      const int4 v = *reinterpret_cast<const int4*>(
-          k_row + (long)row * (Hg * K_dim) + col);
-      const __half* h = reinterpret_cast<const __half*>(&v);
-#pragma unroll
-      for (int q = 0; q < 8; ++q) dst[q] = h[q];
-    } else {
-#pragma unroll
-      for (int q = 0; q < 8; ++q) dst[q] = __float2half(0.0f);
-    }
+
+  if (tid < KKT_BT) {
+    const long t_abs = t_row_base + tid;
+    s_beta[tid] = (t_abs < eos) ? beta[t_abs * H + i_h] : 0.0f;
   }
   __syncthreads();
 
-  // Thread -> 4x4 sub-tile of the [64,64] output.
-  const int row_tile = tid / 16;
-  const int col_tile = tid % 16;
+  // Map tid in [0, 136) -> lower-triangular + diagonal 4x4 tile (row_tile >= col_tile).
+  const bool active = (tid < 136);
+  int row_tile = 0, col_tile = 0;
+  if (active) {
+    row_tile = (int)((sqrtf(8.0f * (float)tid + 1.0f) - 1.0f) * 0.5f);
+    while ((row_tile + 1) * (row_tile + 2) / 2 <= tid) ++row_tile;
+    while (row_tile * (row_tile + 1) / 2 > tid) --row_tile;
+    col_tile = tid - row_tile * (row_tile + 1) / 2;
+  }
   const int i0 = row_tile * 4;
   const int j0 = col_tile * 4;
 
-  // Per-row beta and per-row/col gate values (fp32, zero-padded past T_local).
-  float beta_r[4], g_r[4], g_c[4];
-#pragma unroll
-  for (int l = 0; l < 4; ++l) {
-    const long t_i = t_row_base + i0 + l;
-    const long t_j = t_row_base + j0 + l;
-    beta_r[l] = (t_i < eos) ? beta[t_i * H + i_h] : 0.0f;
-    g_r[l] = (t_i < eos) ? g[t_i * H + i_h] : 0.0f;
-    g_c[l] = (t_j < eos) ? g[t_j * H + i_h] : 0.0f;
-  }
+  const __half* __restrict__ k_row_base =
+      k + t_row_base * (Hg * K_dim) + (long)hg * K_dim;
 
   // [row l][col m] accumulators: 16 fp32 registers per thread.
   float acc[4][4] = {};
-  // 8 is the best of 8/16/32/64 measured (dot2 needs the four column operands
-  // live, so a deeper unroll only costs VGPRs).
-#pragma unroll 8
-  for (int kk = 0; kk < KKT_K; kk += 2) {
-    // The four column operands are shared by all four rows, so they are
-    // loaded once per k pair; beta is applied inside the dot exactly as the
-    // reference does it (b_kb = b_k * beta[:, None], rounded to fp16).
-    unsigned k_col[4];
+
+  for (int kh = 0; kh < KKT_K; kh += KKT_KH) {
+    // 64 rows * 8 chunks of 8 halves = 512 chunks across 160 threads.
+    for (int chunk = tid; chunk < KKT_BT * (KKT_KH / 8); chunk += KKT_THREADS) {
+      const int row = chunk >> 3;
+      const int col = (chunk & 7) << 3;
+      __half* dk = s_k + row * KKT_KP + col;
+      __half* dkb = s_kb + row * KKT_KP + col;
+      if (row < t_chunk) {
+        const float bval = s_beta[row];
+        const int4 v = *reinterpret_cast<const int4*>(
+            k_row_base + (long)row * (Hg * K_dim) + kh + col);
+        const unsigned* u = reinterpret_cast<const unsigned*>(&v);
 #pragma unroll
-    for (int m = 0; m < 4; ++m) {
-      k_col[m] = kkt_ld2(&s_k[(j0 + m) * KKT_KP + kk]);
+        for (int q = 0; q < 4; ++q) {
+          *reinterpret_cast<unsigned*>(dk + 2 * q) = u[q];
+          *reinterpret_cast<unsigned*>(dkb + 2 * q) = kkt_scale2(bval, u[q]);
+        }
+      } else {
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+          *reinterpret_cast<unsigned*>(dk + 2 * q) = 0u;
+          *reinterpret_cast<unsigned*>(dkb + 2 * q) = 0u;
+        }
+      }
+    }
+    __syncthreads();
+
+    if (active) {
+#pragma unroll 8
+      for (int kk = 0; kk < KKT_KH; kk += 2) {
+        unsigned k_col[4];
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+          k_col[m] = kkt_ld2(&s_k[(j0 + m) * KKT_KP + kk]);
+        }
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+          const unsigned kb_row = kkt_ld2(&s_kb[(i0 + l) * KKT_KP + kk]);
+#pragma unroll
+          for (int m = 0; m < 4; ++m) {
+            acc[l][m] = kkt_dot2(kb_row, k_col[m], acc[l][m]);
+          }
+        }
+      }
+    }
+    if (kh + KKT_KH < KKT_K) __syncthreads();
+  }
+
+  // Write the 136 lower-triangular + diagonal 4x4 tiles (expf only on valid i > j).
+  if (active) {
+    float g_r[4], g_c[4];
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+      const long t_i = t_row_base + i0 + l;
+      const long t_j = t_row_base + j0 + l;
+      g_r[l] = (t_i < eos) ? g[t_i * H + i_h] : 0.0f;
+      g_c[l] = (t_j < eos) ? g[t_j * H + i_h] : 0.0f;
     }
 #pragma unroll
     for (int l = 0; l < 4; ++l) {
-      const unsigned k_row =
-          kkt_scale2(beta_r[l], kkt_ld2(&s_k[(i0 + l) * KKT_KP + kk]));
+      const int i = i0 + l;
+      if (i < t_chunk) {
+        float* dst = A + (t_row_base + i) * H * KKT_BT + (long)i_h * KKT_BT + j0;
+        float4 out4;
+        float* op = reinterpret_cast<float*>(&out4);
 #pragma unroll
-      for (int m = 0; m < 4; ++m) {
-        acc[l][m] = kkt_dot2(k_row, k_col[m], acc[l][m]);
+        for (int m = 0; m < 4; ++m) {
+          const int j = j0 + m;
+          const bool valid = (i > j) && (j < t_chunk);
+          op[m] = valid ? (acc[l][m] * expf(g_r[l] - g_c[m])) : 0.0f;
+        }
+        *reinterpret_cast<float4*>(dst) = out4;
       }
     }
   }
+  // Zero-fill the 120 strictly-upper-triangular 4x4 tiles (col_tile > row_tile).
+  if (tid < 120) {
+    int ur = (int)((sqrtf(8.0f * (float)tid + 1.0f) - 1.0f) * 0.5f);
+    while ((ur + 1) * (ur + 2) / 2 <= tid) ++ur;
+    while (ur * (ur + 1) / 2 > tid) --ur;
+    const int uc = tid - ur * (ur + 1) / 2;
+    const int ui0 = uc * 4;
+    const int uj0 = (ur + 1) * 4;
+    const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #pragma unroll
-  for (int l = 0; l < 4; ++l) {
-    const int i = i0 + l;
-    // Rows past the sequence end (tail chunk) are out of bounds in A; skip
-    // the write rather than storing 0.0f to an OOB address.
-    if (i < t_chunk) {
-#pragma unroll
-      for (int m = 0; m < 4; ++m) {
-        const int j = j0 + m;
-        const float val = acc[l][m] * expf(g_r[l] - g_c[m]);
-        // Strict '>' causal mask (o_t[i] > o_t[j]) plus the m_t bounds.
-        const bool valid = (i > j) && (j < t_chunk);
-        A[(t_row_base + i) * H * KKT_BT + (long)i_h * KKT_BT + j] =
-            valid ? val : 0.0f;
+    for (int l = 0; l < 4; ++l) {
+      const int i = ui0 + l;
+      if (i < t_chunk) {
+        *reinterpret_cast<float4*>(
+            A + (t_row_base + i) * H * KKT_BT + (long)i_h * KKT_BT + uj0) = z4;
       }
     }
   }
