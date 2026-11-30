@@ -747,20 +747,24 @@ void gdn_prefill_delta_h_rdna2(torch::Tensor k, torch::Tensor u,
   const auto state_ty =
       has_h0 ? initial_state->scalar_type()
              : (store_final ? final_state->scalar_type() : at::kFloat);
-  // VLLM_RDNA_GDN_DH_PIPE selects the kernel: 0 = the existing one, 1-4 = the
-  // latency-hiding kernel (see gdn_prefill_delta_h_pipe_kernel) with a 32-wide
-  // V tile (1), a 64-wide one (2), and the same two with the pair-interleaved k
-  // tile (3, 4). It moves k/u/w/v_new in 16-byte pieces, so it needs 16-byte
-  // aligned base pointers; anything else runs the existing kernel. Read on
-  // every call so a benchmark can A/B.
-  int variant = 0;
+  // VLLM_RDNA_GDN_DH_PIPE selects the kernel: 0 = the unpipelined kernel,
+  // 1-4 = the latency-hiding kernel (see gdn_prefill_delta_h_pipe_kernel) with
+  // a 32-wide V tile (1, default), a 64-wide one (2), and the same two with
+  // the pair-interleaved k tile (3, 4). Variant 1 is bit-identical to 0 and
+  // 1.75x faster (862 -> 493 us at L=2048). It moves k/u/w/v_new in 16-byte
+  // pieces, so it requires 16-byte aligned base pointers; unaligned inputs
+  // fall back to 0.
+  int variant = 1;
   {
     const char* e = ::getenv("VLLM_RDNA_GDN_DH_PIPE");
-    if (e != nullptr && e[0] >= '1' && e[0] <= '4' && e[1] == '\0' &&
+    if (e != nullptr && e[0] >= '0' && e[0] <= '4' && e[1] == '\0') {
+      variant = e[0] - '0';
+    }
+    if (variant > 0 &&
         (((uintptr_t)k.data_ptr() | (uintptr_t)u.data_ptr() |
           (uintptr_t)w.data_ptr() | (uintptr_t)v_new.data_ptr()) &
-         15) == 0) {
-      variant = e[0] - '0';
+         15) != 0) {
+      variant = 0;
     }
   }
 #define GDN_PREFILL_ARGS(H0PTR, HTPTR)                                    \

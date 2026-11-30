@@ -277,11 +277,13 @@ def mrope_forward_rdna2(
         return False
     if not on_rdna2_hip():
         return False
+    cos_arg = cos if (cos.dim() == 3 and cos.stride(2) == 1) else cos.contiguous()
+    sin_arg = sin if (sin.dim() == 3 and sin.stride(2) == 1) else sin.contiguous()
     torch.ops._rocm_C.mrope_forward_rdna2(
         query,
         key,
-        cos.contiguous(),
-        sin.contiguous(),
+        cos_arg,
+        sin_arg,
         query.shape[0],
         query.shape[1] // head_size,
         key.shape[1] // head_size,

@@ -542,7 +542,13 @@ class RMSNormGated(CustomOp):
             act = 1 if self.activation == "sigmoid" else 0
             x2 = x.reshape(-1, x.shape[-1]).contiguous()
             out = torch.empty_like(x2)
-            z_arg = z.reshape(-1, z.shape[-1]).contiguous()
+            # gated_rms_norm natively supports 3D [T, H, N] z with contiguous
+            # heads and arbitrary token stride (avoids copying a strided slice
+            # of the packed qkvz projection on every GDN layer).
+            if z.dim() == 3 and z.stride(2) == 1 and z.stride(1) == z.size(2):
+                z_arg = z
+            else:
+                z_arg = z.reshape(-1, z.shape[-1]).contiguous()
             torch.ops._rocm_C.gated_rms_norm(
                 out,
                 x2,

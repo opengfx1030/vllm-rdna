@@ -2881,11 +2881,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 conv_output_prefill = mixed_qkv_non_spec
                 a_prefill = a_non_spec
                 b_prefill = b_non_spec
-            # The prep kernels read a/b row-packed; on the strided decode path
-            # they are views into the packed ba projection.
-            a_prefill = a_prefill.contiguous()
-            b_prefill = b_prefill.contiguous()
-
             if _gdn_prefill_dispatch_available():
                 _L = conv_output_prefill.shape[0]
                 _HV = self.num_v_heads // self.tp_size
@@ -2919,6 +2914,10 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                         attn_metadata.chunk_indices,
                     )
             else:
+                # The Triton prep kernel reads a/b row-packed; on the strided
+                # decode path they are views into the packed ba projection.
+                a_prefill = a_prefill.contiguous()
+                b_prefill = b_prefill.contiguous()
                 (
                     query_non_spec,
                     key_non_spec,
