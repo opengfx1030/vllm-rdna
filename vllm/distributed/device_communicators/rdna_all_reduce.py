@@ -205,12 +205,21 @@ def pci_island_key(pci_path: str) -> str | None:
     return "/".join(key) if len(key) == 2 else None
 
 
+def pci_topology_key(pci_path: str) -> str | None:
+    """The full PCIe ancestor chain of a GPU below /sys/devices."""
+    parts = [p for p in pci_path.split("/") if p]
+    if "devices" not in parts:
+        return None
+    chain = parts[parts.index("devices") + 1 :]
+    return "/".join(chain) if len(chain) >= 2 else None
+
+
 def device_island_key(dev_idx: int) -> str | None:
-    """pci_island_key of the GPU with torch index dev_idx (None if unknown)."""
+    """PCIe topology path of the GPU with torch index dev_idx (None if unknown)."""
     props = torch.cuda.get_device_properties(dev_idx)
     bdf = f"{props.pci_domain_id:04x}:{props.pci_bus_id:02x}:{props.pci_device_id:02x}"
     found = sorted(glob.glob(f"/sys/bus/pci/devices/{bdf}.*"))
-    return pci_island_key(os.path.realpath(found[0])) if found else None
+    return pci_topology_key(os.path.realpath(found[0])) if found else None
 
 
 def _valid_islands(island_of_rank: list[int]) -> bool:
@@ -226,17 +235,30 @@ def _valid_islands(island_of_rank: list[int]) -> bool:
 def classify_islands(keys: list[str | None]) -> list[int] | None:
     """Island (0 = the one of rank 0, else 1) of every rank, or None.
 
-    keys[r] is rank r's pci_island_key. Hier applies to exactly two distinct
-    keys with the same number (2..4) of ranks each; anything else (one switch,
-    three roots, 3 + 5 ranks, an unknown key) stays on the flat exchange.
+    keys[r] is rank r's PCIe topology path (or root-port key). Walks down the
+    PCIe tree from host bridge / root port to downstream switches until ranks
+    diverge: hier applies when the first diverging PCIe ancestor partitions
+    ranks into exactly two distinct branches with the same number (2..4) of
+    ranks each (both dual-root boxes and single-root cascaded dual-switch
+    boxes). Anything else (one flat switch, 4/8 card ports diverging at once,
+    three branches, uneven split, an unknown key) stays on the flat exchange.
     """
-    if any(k is None for k in keys):
+    if not keys or any(k is None for k in keys):
         return None
-    distinct = list(dict.fromkeys(keys))
-    if len(distinct) != 2:
+    chains = [[p for p in k.split("/") if p] for k in keys if k is not None]
+    if any(not c for c in chains):
         return None
-    island_of_rank = [distinct.index(k) for k in keys]
-    return island_of_rank if _valid_islands(island_of_rank) else None
+    min_depth = min(len(c) for c in chains)
+    for depth in range(min_depth):
+        prefixes = ["/".join(c[: depth + 1]) for c in chains]
+        distinct = list(dict.fromkeys(prefixes))
+        if len(distinct) == 1:
+            continue
+        if len(distinct) != 2:
+            return None
+        island_of_rank = [distinct.index(p) for p in prefixes]
+        return island_of_rank if _valid_islands(island_of_rank) else None
+    return None
 
 
 def parse_island_override(spec: str, world_size: int) -> list[int]:
@@ -640,7 +662,7 @@ class RdnaOneShotAllReduce:
                 why = str(e)
         else:
             islands = classify_islands(keys)
-            why = f"root ports of ranks 0..{self.world_size - 1}: {keys}"
+            why = f"PCIe branches of ranks 0..{self.world_size - 1}: {keys}"
         if (
             islands is not None
             and cfg.mode == "auto"

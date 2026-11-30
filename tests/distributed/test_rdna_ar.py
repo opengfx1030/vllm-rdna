@@ -385,8 +385,14 @@ def test_pci_island_key_is_the_root_port(
     )
     assert rdna_ar.pci_island_key(a) == _BOX_A
     assert rdna_ar.pci_island_key(b) == _BOX_B
+    assert rdna_ar.pci_topology_key(a) == (
+        "pci0000:c0/0000:c0:03.1/0000:c5:00.0/0000:c6:00.0/"
+        "0000:c7:00.0/0000:c8:10.0/0000:cc:00.0/0000:cd:00.0/0000:ce:00.0"
+    )
     assert rdna_ar.pci_island_key("/sys/devices/pci0000:00") is None
+    assert rdna_ar.pci_topology_key("/sys/devices/pci0000:00") is None
     assert rdna_ar.pci_island_key("/dev/null") is None
+    assert rdna_ar.pci_topology_key("/dev/null") is None
 
 
 @pytest.mark.parametrize(
@@ -412,6 +418,77 @@ def test_pci_island_key_is_the_root_port(
 def test_classify_islands(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, keys, want):
     rdna_ar = _load_rdna_ar(monkeypatch, tmp_path)
     assert rdna_ar.classify_islands(keys) == want
+
+
+def _par1_cascaded_paths():
+    ports_a = ("00", "08", "10", "18")
+    devs_a = ("cf", "d2", "d5", "d8")
+    ports_b = ("00", "08", "10", "18")
+    devs_b = ("dd", "e0", "e3", "e6")
+    isl_a = [
+        f"pci0000:c0/0000:c0:03.1/0000:c5:00.0/0000:c6:04.0/0000:cb:00.0/"
+        f"0000:cc:{port}.0/0000:{dev}:00.0"
+        for port, dev in zip(ports_a, devs_a)
+    ]
+    isl_b = [
+        f"pci0000:c0/0000:c0:03.1/0000:c5:00.0/0000:c6:08.0/0000:d9:00.0/"
+        f"0000:da:{port}.0/0000:{dev}:00.0"
+        for port, dev in zip(ports_b, devs_b)
+    ]
+    return isl_a, isl_b
+
+
+def test_classify_islands_cascaded_switches(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    rdna_ar = _load_rdna_ar(monkeypatch, tmp_path)
+    isl_a, isl_b = _par1_cascaded_paths()
+
+    # Single-root cascaded dual-switch (par1-cs25 8x V620) -> two 4-GPU islands.
+    assert rdna_ar.classify_islands(isl_a + isl_b) == [0, 0, 0, 0, 1, 1, 1, 1]
+    assert rdna_ar.classify_islands(isl_b + isl_a) == [0, 0, 0, 0, 1, 1, 1, 1]
+
+    # Interleaved rank order preserves exact branch grouping relative to rank 0.
+    interleaved = [x for pair in zip(isl_a, isl_b) for x in pair]
+    assert rdna_ar.classify_islands(interleaved) == [0, 1, 0, 1, 0, 1, 0, 1]
+
+    # Single 4-GPU sub-switch diverges into 4 card ports at once -> stay flat!
+    assert rdna_ar.classify_islands(isl_a) is None
+    assert rdna_ar.classify_islands(isl_b) is None
+
+    # Two cards on the same sub-switch diverge into 2 card ports (g=1 < 2) -> flat!
+    assert rdna_ar.classify_islands(isl_a[:2]) is None
+
+    # Flat 8-GPU single switch (8 downstream ports directly under 0000:c6) -> flat!
+    flat8 = [
+        f"pci0000:c0/0000:c0:03.1/0000:c5:00.0/0000:c6:{i:02x}.0/"
+        f"0000:{0xD0 + i:02x}:00.0"
+        for i in range(8)
+    ]
+    assert rdna_ar.classify_islands(flat8) is None
+
+    # Dual root ports under the same host bridge -> two 4-GPU islands.
+    dual_root_same_bridge = [
+        f"pci0000:c0/0000:c0:01.1/0000:c1:{i:02x}.0" for i in range(4)
+    ] + [f"pci0000:c0/0000:c0:03.1/0000:c5:{i:02x}.0" for i in range(4)]
+    assert rdna_ar.classify_islands(dual_root_same_bridge) == [
+        0,
+        0,
+        0,
+        0,
+        1,
+        1,
+        1,
+        1,
+    ]
+
+    # Uneven 3 + 5 or 3 sub-switches -> flat!
+    assert rdna_ar.classify_islands(isl_a[:3] + isl_b + [isl_b[0] + "/fn1"]) is None
+    isl_c = [
+        f"pci0000:c0/0000:c0:03.1/0000:c5:00.0/0000:c6:0c.0/0000:e9:{i:02x}.0"
+        for i in range(2)
+    ]
+    assert rdna_ar.classify_islands(isl_a[:2] + isl_b[:2] + isl_c) is None
 
 
 @pytest.mark.parametrize(
