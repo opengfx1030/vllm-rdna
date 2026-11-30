@@ -135,16 +135,16 @@ __global__ void __launch_bounds__(256) w8a8_act_quant_per_token_k(
       local_hi = fmaxf(local_hi, fmaxf(x0, x1));
     }
   };
-  uint4 reg_v[2];
-  const bool single_pass = (nvec <= 512);
+  uint4 reg_v[5];
+  const bool single_pass = (nvec <= 1280);
   if (single_pass) {
-    if (tid < nvec) {
-      reg_v[0] = x_row[tid];
-      scan(reg_v[0], tid << 3);
-    }
-    if (tid + 256 < nvec) {
-      reg_v[1] = x_row[tid + 256];
-      scan(reg_v[1], (tid + 256) << 3);
+  #pragma unroll
+    for (int s = 0; s < 5; ++s) {
+      const int idx = tid + s * 256;
+      if (idx < nvec) {
+        reg_v[s] = x_row[idx];
+        scan(reg_v[s], idx << 3);
+      }
     }
   } else {
     for (int i = tid; i < nvec; i += 256) {
@@ -228,8 +228,11 @@ __global__ void __launch_bounds__(256) w8a8_act_quant_per_token_k(
   };
 
   if (single_pass) {
-    if (tid < nvec) quant_store(tid, reg_v[0]);
-    if (tid + 256 < nvec) quant_store(tid + 256, reg_v[1]);
+  #pragma unroll
+    for (int s = 0; s < 5; ++s) {
+      const int idx = tid + s * 256;
+      if (idx < nvec) quant_store(idx, reg_v[s]);
+    }
   } else {
     for (int i = tid; i < nvec; i += 256) {
       quant_store(i, x_row[i]);
@@ -1311,7 +1314,8 @@ __global__ void __launch_bounds__(128)
 }
 
 // Fused INT8 v_dot4 HC up-GEMM + sigmoid + gated mean.
-// TY=16, TM=8 -> BM=128; TX=16, HH=2 -> BH=32, BN=128; kKT=64 int8 (16 dwords).
+// TY=16, TM=8 -> BM=128; TX=16, HH=2 -> BH=32, BN=128; double-buffered kKT=32
+// (8 dwords/slab, 16.8 KiB LDS, A_LD=1, B_LD=1, 1 barrier/slab).
 __global__ void __launch_bounds__(256) hc_up_mix_prefill_i8_k(
     const int8_t* __restrict__ lora_i8, const float* __restrict__ lora_scale,
     const float* __restrict__ lora_base, const int8_t* __restrict__ w_up_i8,
@@ -1319,20 +1323,17 @@ __global__ void __launch_bounds__(256) hc_up_mix_prefill_i8_k(
     const _Float16* __restrict__ w_up_scale, const float* __restrict__ bias,
     const half* __restrict__ xn, half* __restrict__ out, int M, int H, int R) {
   constexpr int kHC = 4;
-  constexpr int kThreads = 256;
   constexpr int TY = 16, TM = 8, HH = 2;
   constexpr int BM = TY * TM;   // 128
   constexpr int BH = 16 * HH;   // 32
   constexpr int BN = kHC * BH;  // 128
-  constexpr int kKT = 64;       // 64 int8 elements per slab
-  constexpr int kKP = kKT / 4;  // 16 dwords per slab
+  constexpr int kKT = 32;       // 32 int8 elements per slab
+  constexpr int kKP = kKT / 4;  // 8 dwords per slab
   constexpr int SA = BM + 4;    // 132 dwords (conflict-free b128)
   constexpr int SB = BN + 2;    // 130 dwords (conflict-free)
-  constexpr int A_LD = (BM * (kKT / 16)) / kThreads;  // 2 uint4 loads/thread
-  constexpr int B_LD = (BN * (kKT / 16)) / kThreads;  // 2 uint4 loads/thread
 
-  __shared__ uint32_t As[kKP][SA];
-  __shared__ uint32_t Bs[kKP][SB];
+  __shared__ uint32_t As[2][kKP][SA];
+  __shared__ uint32_t Bs[2][kKP][SB];
 
   const int t = threadIdx.x;
   const int tx = t & 15, ty = t >> 4;
@@ -1340,52 +1341,30 @@ __global__ void __launch_bounds__(256) hc_up_mix_prefill_i8_k(
   const int m0 = blockIdx.y * BM;
   const int HCH = kHC * H;
 
-  const int8_t* a_src[A_LD];
-  bool a_ok[A_LD];
-  int a_m[A_LD], a_j[A_LD];
-  #pragma unroll
-  for (int i = 0; i < A_LD; ++i) {
-    const int idx = t + kThreads * i;
-    a_m[i] = idx >> 2;
-    a_j[i] = idx & 3;
-    const int row = m0 + a_m[i];
-    a_ok[i] = row < M;
-    a_src[i] = lora_i8 + (size_t)(a_ok[i] ? row : 0) * R + a_j[i] * 16;
-  }
-  const int8_t* b_src[B_LD];
-  int b_n[B_LD], b_j[B_LD];
-  #pragma unroll
-  for (int i = 0; i < B_LD; ++i) {
-    const int idx = t + kThreads * i;
-    b_n[i] = idx >> 2;
-    b_j[i] = idx & 3;
-    const int c = b_n[i] / BH, hh = b_n[i] % BH;
-    b_src[i] = w_up_i8 + (size_t)(c * H + h0 + hh) * R + b_j[i] * 16;
-  }
+  const int a_m = t >> 1;  // 0..127
+  const int a_j = t & 1;   // 0..1 (16 bytes each -> 32 bytes/row)
+  const bool a_ok = (m0 + a_m) < M;
+  const int8_t* a_src = lora_i8 + (size_t)(a_ok ? (m0 + a_m) : 0) * R + a_j * 16;
 
-  uint4 ra[A_LD], rb[B_LD];
+  const int b_n = t >> 1;  // 0..127
+  const int b_j = t & 1;   // 0..1
+  const int b_c = b_n / BH, b_hh = b_n % BH;
+  const int8_t* b_src = w_up_i8 + (size_t)(b_c * H + h0 + b_hh) * R + b_j * 16;
+
+  uint4 ra, rb;
   auto fetch = [&](int k0) {
-  #pragma unroll
-    for (int i = 0; i < A_LD; ++i)
-      ra[i] = a_ok[i] ? *reinterpret_cast<const uint4*>(a_src[i] + k0)
-                      : make_uint4(0, 0, 0, 0);
-  #pragma unroll
-    for (int i = 0; i < B_LD; ++i)
-      rb[i] = *reinterpret_cast<const uint4*>(b_src[i] + k0);
+    ra = a_ok ? *reinterpret_cast<const uint4*>(a_src + k0)
+              : make_uint4(0, 0, 0, 0);
+    rb = *reinterpret_cast<const uint4*>(b_src + k0);
   };
 
-  auto stage = [&]() {
+  auto stage = [&](int buf) {
+    const uint32_t* av = reinterpret_cast<const uint32_t*>(&ra);
+    const uint32_t* bv = reinterpret_cast<const uint32_t*>(&rb);
   #pragma unroll
-    for (int i = 0; i < A_LD; ++i) {
-      const uint32_t* av = reinterpret_cast<const uint32_t*>(&ra[i]);
-  #pragma unroll
-      for (int q = 0; q < 4; ++q) As[a_j[i] * 4 + q][a_m[i]] = av[q];
-    }
-  #pragma unroll
-    for (int i = 0; i < B_LD; ++i) {
-      const uint32_t* bv = reinterpret_cast<const uint32_t*>(&rb[i]);
-  #pragma unroll
-      for (int q = 0; q < 4; ++q) Bs[b_j[i] * 4 + q][b_n[i]] = bv[q];
+    for (int q = 0; q < 4; ++q) {
+      As[buf][a_j * 4 + q][a_m] = av[q];
+      Bs[buf][b_j * 4 + q][b_n] = bv[q];
     }
   };
 
@@ -1398,23 +1377,25 @@ __global__ void __launch_bounds__(256) hc_up_mix_prefill_i8_k(
       for (int e = 0; e < HH; ++e) acc[i][c][e] = 0;
 
   fetch(0);
+  stage(0);
+  __syncthreads();
+
+  int cur = 0;
   for (int k0 = 0; k0 < R; k0 += kKT) {
-    __syncthreads();
-    stage();
-    __syncthreads();
-    if (k0 + kKT < R) fetch(k0 + kKT);
+    const bool has_next = (k0 + kKT) < R;
+    if (has_next) fetch(k0 + kKT);
   #pragma unroll
     for (int kp = 0; kp < kKP; ++kp) {
       uint32_t a[TM];
   #pragma unroll
       for (int i = 0; i < TM; i += 4)
         *reinterpret_cast<uint4*>(&a[i]) =
-            *reinterpret_cast<const uint4*>(&As[kp][ty * TM + i]);
+            *reinterpret_cast<const uint4*>(&As[cur][kp][ty * TM + i]);
       uint32_t b[kHC][HH];
   #pragma unroll
       for (int c = 0; c < kHC; ++c)
         *reinterpret_cast<uint2*>(&b[c][0]) =
-            *reinterpret_cast<const uint2*>(&Bs[kp][c * BH + tx * 2]);
+            *reinterpret_cast<const uint2*>(&Bs[cur][kp][c * BH + tx * 2]);
   #pragma unroll
       for (int i = 0; i < TM; ++i)
   #pragma unroll
@@ -1422,6 +1403,11 @@ __global__ void __launch_bounds__(256) hc_up_mix_prefill_i8_k(
   #pragma unroll
           for (int e = 0; e < HH; ++e)
             acc[i][c][e] = sdot4u(a[i], b[c][e], acc[i][c][e]);
+    }
+    if (has_next) {
+      stage(cur ^ 1);
+      __syncthreads();
+      cur ^= 1;
     }
   }
 

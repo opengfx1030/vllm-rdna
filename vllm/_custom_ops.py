@@ -799,6 +799,28 @@ def qsa_sparse_paged_attention_rdna2(
     )
 
 
+def qsa_dense_causal_paged_attention_rdna2(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    logical_positions: torch.Tensor,
+    max_query_len: int,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    return torch.ops._rocm_C.qsa_dense_causal_paged_attention_rdna2(
+        q,
+        k_cache,
+        v_cache,
+        block_table,
+        query_start_loc,
+        logical_positions,
+        int(max_query_len),
+        out,
+    )
+
+
 def qsa_sparse_paged_attention_int4_rdna2(
     q: torch.Tensor,
     k_cache: torch.Tensor,

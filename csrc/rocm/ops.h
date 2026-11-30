@@ -1283,6 +1283,11 @@ torch::Tensor qsa_sparse_paged_attention_rdna2(
     const at::Tensor& q, const at::Tensor& k_cache, const at::Tensor& v_cache,
     const at::Tensor& logical_indices, const at::Tensor& block_table,
     const at::Tensor& token_to_req, c10::optional<at::Tensor> out);
+torch::Tensor qsa_dense_causal_paged_attention_rdna2(
+    const at::Tensor& q, const at::Tensor& k_cache, const at::Tensor& v_cache,
+    const at::Tensor& block_table, const at::Tensor& query_start_loc,
+    const at::Tensor& logical_positions, int64_t max_query_len,
+    c10::optional<at::Tensor> out);
 
 // Packed INT4 + FP16 block-scale main KV cache. k_cache/v_cache are the
 // payload views [pages, heads, slots, D/2]; k_scale/v_scale are the scale
