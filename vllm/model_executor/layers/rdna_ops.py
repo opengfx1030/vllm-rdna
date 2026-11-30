@@ -509,7 +509,7 @@ def _rdna_shared_expert(
         and s1 is not None
         and s2 is not None
         and _w8a8_prefill_ok(x, w1_i8)
-        and w2_i8.size(-1) % 32 == 0
+        and w2_i8.size(-1) % 64 == 0
         and not (_w8a8_excluded(gu_key) and _w8a8_excluded(down_key))
     ):
         from vllm import _custom_ops as ops
@@ -560,6 +560,22 @@ def _rdna_shared_expert(
     half = gu.shape[-1] // 2
     act = F.silu(gu[..., :half]) * gu[..., half:]
     out = F.linear(act, weight_for_gemm(w2, w2_i8, s2))
+    if (
+        _w8a8_op_available()
+        and x.dtype == torch.float16
+        and out.dtype == torch.float16
+        and w_gate.dtype == torch.float16
+        and x.size(-1) % 8 == 0
+        and out.size(-1) == x.size(-1)
+        and w_gate.numel() == x.size(-1)
+        and hasattr(torch.ops._rocm_C, "se_gate_mul_f16_rdna2")
+    ):
+        from vllm import _custom_ops as ops
+
+        x2 = x.reshape(-1, x.size(-1)).contiguous()
+        out2 = out.reshape(-1, out.size(-1)).contiguous()
+        ops.se_gate_mul_f16_rdna2(x2, w_gate.reshape(-1).contiguous(), out2)
+        return out2.reshape(*x.shape[:-1], out.shape[-1])
     return torch.sigmoid(F.linear(x, w_gate.reshape(1, -1))) * out
 
 
