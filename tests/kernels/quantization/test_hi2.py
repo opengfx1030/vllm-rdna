@@ -764,9 +764,10 @@ def test_gpu_swiglu_transform_act_modes_parity(act_mode: int):
     gu[0, 0] = 18.0
     gu[0, act_len] = -18.0
     eids = torch.tensor([0, 1, -1, 2, 0, 1], dtype=torch.int32, device=device)
-    inv_cs = (torch.rand(experts, k_pad, generator=gen) * 0.5 + 0.75).to(
+    cs = (torch.rand(experts, k_pad, generator=gen) * 0.5 + 0.75).to(
         device=device, dtype=torch.float16
     )
+    inv_cs = (1.0 / cs.float()).to(torch.float16).contiguous()
 
     out_f16 = torch.empty(p, k_pad, dtype=torch.float16, device=device)
     ops.hi2_moe_swiglu_transform_rdna2(
@@ -803,7 +804,7 @@ def test_gpu_swiglu_transform_act_modes_parity(act_mode: int):
         )
         pad = act.new_zeros(1, k_pad)
         pad[:, act_offset : act_offset + act_len] = act
-        ref = hi2.rot_activation_1d(pad, inv_cs[e], col_off=128)[0]
+        ref = hi2.rot_activation_1d(pad, cs[e], col_off=128)[0]
         assert torch.allclose(out_f16[row].float(), ref.float(), atol=5e-2, rtol=5e-3)
         deq_i8 = out_i8[row].float() * out_sc[row]
         assert torch.allclose(
