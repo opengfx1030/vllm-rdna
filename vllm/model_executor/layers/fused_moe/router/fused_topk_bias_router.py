@@ -3,6 +3,7 @@
 import functools
 
 import torch
+import torch.nn.functional as F
 
 import vllm._custom_ops as ops
 import vllm.envs as envs
@@ -71,6 +72,86 @@ def vllm_topk_sigmoid(
     return topk_weights, topk_indices
 
 
+# Expert counts csrc/moe/topk_softplus_sqrt_kernels.cuh instantiates (its
+# ``switch (num_experts)``); any other count raises "Unsupported expert number".
+# tests/kernels/moe/test_topk_softplus_sqrt_fallback.py checks the two agree.
+TOPK_SOFTPLUS_SQRT_KERNEL_EXPERTS = frozenset(
+    (1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 192, 320, 384, 448, 576)
+)
+
+
+def _topk_softplus_sqrt_torch(
+    topk_weights: torch.Tensor,
+    topk_indices: torch.Tensor,
+    gating_output: torch.Tensor,
+    renormalize: bool = False,
+    e_score_correction_bias: torch.Tensor | None = None,
+    input_tokens: torch.Tensor | None = None,
+    hash_indices_table: torch.Tensor | None = None,
+    routed_scaling_factor: float = 1.0,
+    bias_vl: torch.Tensor | None = None,
+    image_sentinel_lo: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Torch version of topk_hash_softplus_sqrt for expert counts the fused
+    kernel has no instantiation for (e.g. expert-pruned checkpoints with 160).
+
+    Scores are sqrt(softplus(logits)) in fp32. Experts are chosen by score plus
+    the correction bias (or by the hash table / bias_vl rows), and weighted by
+    the unbiased score, renormalized and scaled. Rows that are padding, or whose
+    scores are all NaN, get expert id -1 and weight 0.
+    """
+    scores = F.softplus(gating_output.float()).sqrt()
+    invalid_rows = torch.isnan(scores).all(dim=-1)
+    padding_mask = get_moe_padding_mask(topk_indices.shape[0])
+    if padding_mask is not None:
+        invalid_rows = invalid_rows | padding_mask
+    scores = scores.nan_to_num(nan=0.0)
+
+    topk = topk_weights.shape[-1]
+    image_mask = None
+    if bias_vl is not None and image_sentinel_lo > 0:
+        assert input_tokens is not None, "bias_vl routing requires input_tokens"
+        image_mask = (
+            (input_tokens >= image_sentinel_lo) & (input_tokens < image_sentinel_lo + 5)
+        ).unsqueeze(-1)
+
+    if hash_indices_table is not None:
+        assert input_tokens is not None, "hash routing requires input_tokens"
+        if image_mask is None:
+            selected_ids = hash_indices_table[input_tokens.long()]
+        else:
+            safe_ids = torch.where(image_mask.squeeze(-1), 0, input_tokens).long()
+            selected_ids = hash_indices_table[safe_ids]
+            vl_ids = torch.topk(scores + bias_vl, k=topk, dim=-1).indices
+            selected_ids = torch.where(
+                image_mask, vl_ids.to(selected_ids.dtype), selected_ids
+            )
+    else:
+        scores_for_choice = scores
+        if image_mask is not None:
+            text_bias = (
+                e_score_correction_bias
+                if e_score_correction_bias is not None
+                else torch.zeros_like(bias_vl)
+            )
+            scores_for_choice = scores + torch.where(image_mask, bias_vl, text_bias)
+        elif e_score_correction_bias is not None:
+            scores_for_choice = scores + e_score_correction_bias
+        selected_ids = torch.topk(scores_for_choice, k=topk, dim=-1).indices
+
+    weights = scores.gather(1, selected_ids.long())
+    if renormalize:
+        weights = weights / weights.sum(dim=-1, keepdim=True).clamp_min(1e-20)
+    if routed_scaling_factor != 1.0:
+        weights = weights * routed_scaling_factor
+
+    selected_ids = selected_ids.masked_fill(invalid_rows.unsqueeze(-1), -1)
+    weights = weights.masked_fill(invalid_rows.unsqueeze(-1), 0.0)
+    topk_indices.copy_(selected_ids)
+    topk_weights.copy_(weights)
+    return topk_weights, topk_indices
+
+
 def vllm_topk_softplus_sqrt(
     topk_weights: torch.Tensor,
     topk_indices: torch.Tensor,
@@ -84,6 +165,19 @@ def vllm_topk_softplus_sqrt(
     bias_vl: torch.Tensor | None = None,
     image_sentinel_lo: int = 0,
 ) -> tuple[torch.Tensor, ...]:
+    if gating_output.shape[-1] not in TOPK_SOFTPLUS_SQRT_KERNEL_EXPERTS:
+        return _topk_softplus_sqrt_torch(
+            topk_weights,
+            topk_indices,
+            gating_output,
+            renormalize,
+            e_score_correction_bias,
+            input_tokens,
+            hash_indices_table,
+            routed_scaling_factor,
+            bias_vl,
+            image_sentinel_lo,
+        )
     ops.topk_hash_softplus_sqrt(
         topk_weights,
         topk_indices,
