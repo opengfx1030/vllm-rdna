@@ -875,8 +875,8 @@ template <int NTHR>
 __global__ void __launch_bounds__(NTHR) hc_silu_quant_k(
     const _Float16* __restrict__ dai, int ld_dai, int8_t* __restrict__ lora_i8,
     float* __restrict__ lora_scale, float* __restrict__ lora_base,
-    const float* __restrict__ chan_shift, int M, int R, bool asym,
-    int rot_mode) {
+    const float* __restrict__ chan_shift, _Float16* __restrict__ inj_out,
+    int inj_cols, int M, int R, bool asym, int rot_mode) {
   constexpr int kMaxBlk = NTHR / 8;
   constexpr int kWaves = NTHR / 32;
   const int m = blockIdx.x;
@@ -886,6 +886,9 @@ __global__ void __launch_bounds__(NTHR) hc_silu_quant_k(
   const int nblk = R >> 6;  // number of 64-channel blocks (<= kMaxBlk)
   const _Float16* row_in = dai + (int64_t)m * ld_dai;
   uint2* row_out = reinterpret_cast<uint2*>(lora_i8 + (int64_t)m * R);
+  if (inj_out && tid < inj_cols) {
+    inj_out[(int64_t)m * inj_cols + tid] = row_in[R + tid];
+  }
 
   __shared__ float sh_blk[kMaxBlk][64];
 
@@ -1201,7 +1204,7 @@ __global__ void __launch_bounds__(256)
 template <int NTHR>
 __global__ void __launch_bounds__(NTHR)
     hc_silu_quant_k(const _Float16*, int, int8_t*, float*, float*, const float*,
-                    int, int, bool, int) {}
+                    _Float16*, int, int, int, bool, int) {}
 
 __global__ void __launch_bounds__(256)
     hc_up_mix_prefill_i8_k(const int8_t*, const float*, const float*,
@@ -1218,7 +1221,8 @@ at::Tensor rdna_hc_up_gate_mix_prefill_i8(
     const at::Tensor& w_up_scale, const at::Tensor& xn, int64_t lora_rank,
     int64_t hc_count, const std::optional<at::Tensor>& w_colsum, bool asym,
     const std::optional<at::Tensor>& shift,
-    const std::optional<at::Tensor>& bias, int64_t rot) {
+    const std::optional<at::Tensor>& bias, int64_t rot,
+    const std::optional<at::Tensor>& inj_out) {
   TORCH_CHECK(hc_count == 4, "rdna_hc_up_gate_mix_prefill_i8: hc_count == 4");
   TORCH_CHECK(dai.dtype() == torch::kFloat16 && xn.dtype() == torch::kFloat16,
               "rdna_hc_up_gate_mix_prefill_i8: dai and xn must be fp16");
@@ -1282,6 +1286,18 @@ at::Tensor rdna_hc_up_gate_mix_prefill_i8(
     bias_c = bias->contiguous();
     bias_ptr = bias_c.data_ptr<float>();
   }
+  _Float16* inj_ptr = nullptr;
+  int inj_cols = 0;
+  if (inj_out.has_value() && inj_out->defined()) {
+    TORCH_CHECK(inj_out->dtype() == torch::kFloat16 && inj_out->is_cuda() &&
+                    inj_out->is_contiguous() && inj_out->dim() == 2 &&
+                    inj_out->size(0) == M &&
+                    R + inj_out->size(1) <= dai.size(1) &&
+                    inj_out->size(1) <= 128,
+                "rdna_hc_up_gate_mix_prefill_i8: invalid inj_out");
+    inj_ptr = reinterpret_cast<_Float16*>(inj_out->data_ptr());
+    inj_cols = static_cast<int>(inj_out->size(1));
+  }
   const int rot_mode = (rot == 64) ? 1 : ((rot == 65) ? 2 : 0);
   TORCH_CHECK(rot == 0 || (rot_mode > 0 && R % 64 == 0 && R <= 1024),
               "rdna_hc_up_gate_mix_prefill_i8: rot must be 0, 64 or 65 with "
@@ -1290,8 +1306,8 @@ at::Tensor rdna_hc_up_gate_mix_prefill_i8(
       <<<dim3(static_cast<unsigned>(M)), dim3(128), 0, stream>>>(
           reinterpret_cast<const _Float16*>(dai.data_ptr()),
           static_cast<int>(ld_dai), lora_i8.data_ptr<int8_t>(), lsc_ptr,
-          lbase_ptr, shift_ptr, static_cast<int>(M), static_cast<int>(R), asym,
-          rot_mode);
+          lbase_ptr, shift_ptr, inj_ptr, inj_cols, static_cast<int>(M),
+          static_cast<int>(R), asym, rot_mode);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 
   const float* mix_lbase = asym ? lbase_ptr : nullptr;

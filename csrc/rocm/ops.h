@@ -63,7 +63,8 @@ at::Tensor rdna_hc_up_gate_mix_prefill_i8(
     const at::Tensor& w_up_scale, const at::Tensor& xn, int64_t lora_rank,
     int64_t hc_count, const std::optional<at::Tensor>& w_colsum, bool asym,
     const std::optional<at::Tensor>& shift,
-    const std::optional<at::Tensor>& bias, int64_t rot);
+    const std::optional<at::Tensor>& bias, int64_t rot,
+    const std::optional<at::Tensor>& inj_out = std::nullopt);
 // int8 shadow -> fp16 weight, bit-identical to torch.mul(w, scale[:, None]).
 void dequant_i8_f16_rdna2(const at::Tensor& weight_i8, const at::Tensor& scale,
                           at::Tensor& out);
@@ -412,7 +413,7 @@ void moe_w4a8_gemm_rdna2(torch::Tensor a, torch::Tensor c,
                          torch::Tensor num_tokens_post_padded, int64_t top_k,
                          int64_t block_size_m, bool mul_topk_weight,
                          int64_t output_topk, bool use_v2_format,
-                         bool fp32_accum);
+                         bool fp32_accum, bool fused_silu_mul = false);
 
 // W8A16-FP8 dense linear kernel for AMD RDNA2 (gfx1030).
 // Per-tile FP8 (E4M3) -> fp16 dequant via 256-entry LUT, then v_dot2_f32_f16.

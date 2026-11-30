@@ -636,6 +636,7 @@ def _rdna_hc_combine_mix(
             w_colsum=w_down_colsum,
             asym=asym_down,
         )
+        inj_cols = _hc_inj_cols(w_down_i8, lora_rank, hc_count)
         if (
             _HC_W8A8_UP_EN
             and w_up_i8 is not None
@@ -648,6 +649,7 @@ def _rdna_hc_combine_mix(
         ):
             wu, su, cu, up_rot = rdna_rot.select(up_key, w_up_i8, s_up, w_up_colsum)
             assert wu is not None and su is not None
+            inj = torch.empty((n, inj_cols), dtype=dai.dtype, device=dai.device)
             block_input = ops.rdna_hc_up_gate_mix_prefill_i8(
                 dai,
                 wu,
@@ -660,7 +662,9 @@ def _rdna_hc_combine_mix(
                 shift=calib.shift_for(up_key, wu.device),
                 bias=calib.bias_for(up_key, wu, su, None, torch.float32, up_rot),
                 rot=up_rot,
+                inj_out=inj,
             )
+            return out, block_input, inj
         else:
             from vllm.model_executor.layers.rdna_dense_int8 import weight_for_gemm
             from vllm.models.qwen4_exp.amd.ops.hc import hc_gate_mix, hc_silu
@@ -669,10 +673,8 @@ def _rdna_hc_combine_mix(
             lora = hc_silu(dai[:, :lora_rank].contiguous(), hc_count)
             gate = _linear_padded_m(lora, w_up_fp16)
             block_input = hc_gate_mix(xn, gate, hc_count)
-        inj = dai[
-            :, lora_rank : lora_rank + _hc_inj_cols(w_down_i8, lora_rank, hc_count)
-        ]
-        return out, block_input, inj.contiguous()
+            inj = dai[:, lora_rank : lora_rank + inj_cols].contiguous()
+            return out, block_input, inj
 
     from vllm.models.qwen4_exp.amd.ops.hc import hc_combine_norm
 
