@@ -209,3 +209,37 @@ def test_dequant_real_checkpoint_weight(monkeypatch):
     got = di.dequant(layer.weight_i8, layer.weight_i8_scale)
     want = torch.mul(layer.weight_i8, layer.weight_i8_scale[:, None])
     _assert_bit_equal(got, want, f"checkpoint {name}")
+
+
+def test_make_shadow_excludes_kv_b_proj_by_default(monkeypatch):
+    """MLA kv_b_proj keeps fp16 `weight` intact so weight absorption still works."""
+    from vllm.model_executor.layers import rdna_dense_int8 as di
+
+    monkeypatch.setattr(di, "_ENABLED", True)
+    monkeypatch.setattr(di, "_ONLY", True)
+
+    def make_layer(prefix: str):
+        layer = torch.nn.Module()
+        layer.prefix = prefix
+        layer.weight = torch.nn.Parameter(
+            torch.randn(128, 128, device="cuda", dtype=torch.float16),
+            requires_grad=False,
+        )
+        return layer
+
+    monkeypatch.delenv("VLLM_RDNA_DENSE_INT8_EXCLUDE", raising=False)
+    kv_b = make_layer("model.layers.0.self_attn.kv_b_proj")
+    di.make_shadow(kv_b)
+    assert not hasattr(kv_b, "weight_i8")
+    assert kv_b.weight.numel() == 128 * 128
+
+    q_a = make_layer("model.layers.0.self_attn.q_a_proj")
+    di.make_shadow(q_a)
+    assert hasattr(q_a, "weight_i8")
+    assert q_a.weight.numel() == 0
+
+    monkeypatch.setenv("VLLM_RDNA_DENSE_INT8_EXCLUDE", "")
+    kv_b_allowed = make_layer("model.layers.0.self_attn.kv_b_proj")
+    di.make_shadow(kv_b_allowed)
+    assert hasattr(kv_b_allowed, "weight_i8")
+    assert kv_b_allowed.weight.numel() == 0

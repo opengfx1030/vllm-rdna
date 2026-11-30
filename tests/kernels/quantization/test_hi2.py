@@ -718,3 +718,94 @@ def test_gpu_real_inkling_v41_a8_vs_a16_parity(monkeypatch: pytest.MonkeyPatch):
         assert rel < 2.5e-2, f"real v4.1 layer 0 A8 vs A16 T={t_cnt} rel_l2={rel}"
     del moe_a8, moe_a16, ws
     torch.accelerator.empty_cache()
+
+
+def test_hi2_parse_tensor_name_both_prefixes_and_clamped_swiglu():
+    assert hi2.parse_tensor_name(
+        "model.language_model.layers.3.mlp.experts.gate_up.hi2v4_codes"
+    ) == (3, "gate_up", "codes")
+    assert hi2.parse_tensor_name("model.layers.7.mlp.experts.down.hi2v4_row_scale") == (
+        7,
+        "down",
+        "row_scale",
+    )
+
+    g = torch.tensor([[-15.0, 0.5, 25.0]], dtype=torch.float16)
+    u = torch.tensor([[-20.0, 2.0, 18.0]], dtype=torch.float16)
+    got = hi2.clamped_swiglu(g, u, 10.0, 10.0)
+    want = (
+        torch.nn.functional.silu(g.float().clamp(max=10.0))
+        * u.float().clamp(-10.0, 10.0)
+    ).to(torch.float16)
+    assert torch.equal(got, want)
+    assert torch.equal(hi2.swiglu_activation(g, u, 10.0, 10.0, act_mode=2), want)
+    want_unclamped = (torch.nn.functional.silu(g.float()) * u.float()).to(torch.float16)
+    assert torch.equal(
+        hi2.swiglu_activation(g, u, 0.0, 0.0, act_mode=1), want_unclamped
+    )
+
+
+@pytest.mark.skipif(not _gpu_hi2_available(), reason="needs gfx1030 and built _rocm_C")
+@pytest.mark.parametrize("act_mode", [0, 1, 2])
+def test_gpu_swiglu_transform_act_modes_parity(act_mode: int):
+    from vllm import _custom_ops as ops
+
+    device = torch.device("cuda:0")
+    gen = torch.Generator().manual_seed(101 + act_mode)
+    p, act_len, k_pad, experts = 6, 192, 256, 3
+    act_offset = 64
+    gate_cap, up_cap = (4.0, 12.0) if act_mode != 2 else (10.0, 10.0)
+
+    # Large [-20, 20] range to exercise clamping/softcapping differences.
+    gu = (torch.rand(p, 2 * act_len, generator=gen) * 40.0 - 20.0).to(
+        device=device, dtype=torch.float16
+    )
+    # Force an extreme value cleanly in row 0
+    gu[0, 0] = 18.0
+    gu[0, act_len] = -18.0
+    eids = torch.tensor([0, 1, -1, 2, 0, 1], dtype=torch.int32, device=device)
+    inv_cs = (torch.rand(experts, k_pad, generator=gen) * 0.5 + 0.75).to(
+        device=device, dtype=torch.float16
+    )
+
+    out_f16 = torch.empty(p, k_pad, dtype=torch.float16, device=device)
+    ops.hi2_moe_swiglu_transform_rdna2(
+        gu, eids, inv_cs, 128, act_offset, gate_cap, up_cap, out_f16, act_mode
+    )
+
+    out_i8 = torch.empty(p, k_pad, dtype=torch.int8, device=device)
+    out_sc = torch.empty(p, dtype=torch.float32, device=device)
+    ops.hi2_moe_swiglu_transform_i8_rdna2(
+        gu,
+        eids,
+        inv_cs,
+        128,
+        act_offset,
+        gate_cap,
+        up_cap,
+        out_i8,
+        out_sc,
+        act_mode,
+    )
+
+    assert torch.equal(out_f16[2], torch.zeros_like(out_f16[2]))
+    assert torch.equal(out_i8[2], torch.zeros_like(out_i8[2]))
+    assert float(out_sc[2]) == 0.0
+
+    for row in (0, 1, 3, 4, 5):
+        e = int(eids[row])
+        act = hi2.swiglu_activation(
+            gu[row : row + 1, :act_len],
+            gu[row : row + 1, act_len:],
+            gate_cap,
+            up_cap,
+            act_mode=act_mode,
+        )
+        pad = act.new_zeros(1, k_pad)
+        pad[:, act_offset : act_offset + act_len] = act
+        ref = hi2.rot_activation_1d(pad, inv_cs[e], col_off=128)[0]
+        assert torch.allclose(out_f16[row].float(), ref.float(), atol=5e-2, rtol=5e-3)
+        deq_i8 = out_i8[row].float() * out_sc[row]
+        assert torch.allclose(
+            deq_i8, ref.float(), atol=max(0.2, float(out_sc[row]) * 2.5), rtol=3e-2
+        )

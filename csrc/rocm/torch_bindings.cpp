@@ -1860,8 +1860,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
   rocm_ops.def(
       "hi2_moe_swiglu_transform_rdna2(Tensor gate_up, "
       "Tensor expert_ids_flat, Tensor inv_col_scale, int col_off, "
-      "int act_offset, float gate_softcap, float up_softcap, Tensor! out) "
-      "-> ()");
+      "int act_offset, float gate_softcap, float up_softcap, Tensor! out, "
+      "int act_mode=0) -> ()");
   rocm_ops.impl("hi2_moe_swiglu_transform_rdna2", torch::kCUDA,
                 &hi2_moe_swiglu_transform_rdna2);
   rocm_ops.def(
@@ -1892,7 +1892,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "hi2_moe_swiglu_transform_i8_rdna2(Tensor gate_up, "
       "Tensor expert_ids_flat, Tensor inv_col_scale, int col_off, "
       "int act_offset, float gate_softcap, float up_softcap, Tensor! out_i8, "
-      "Tensor! out_sc) -> ()");
+      "Tensor! out_sc, int act_mode=0) -> ()");
   rocm_ops.impl("hi2_moe_swiglu_transform_i8_rdna2", torch::kCUDA,
                 &hi2_moe_swiglu_transform_i8_rdna2);
   rocm_ops.def(

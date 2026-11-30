@@ -236,6 +236,7 @@ __global__ void __launch_bounds__(kXformThreads)
 // ---------------------------------------------------------------------------
 // 2. Fused Softcapped SwiGLU + Wave32 zero-LDS 1D FWHT-128 (64t CTAs + uint2)
 // ---------------------------------------------------------------------------
+template <int kActMode>
 __global__ void __launch_bounds__(kXformThreads) moe_swiglu_transform_v4_kernel(
     const __half* __restrict__ gate_up,
     const int32_t* __restrict__ expert_ids_flat,
@@ -264,14 +265,24 @@ __global__ void __launch_bounds__(kXformThreads) moe_swiglu_transform_v4_kernel(
   const __half* sp =
       has_inv_cs ? (inv_col_scale + static_cast<int64_t>(e) * k_pad + base_col)
                  : nullptr;
-  const float inv_gcap = 1.0f / gate_softcap;
-  const float inv_ucap = 1.0f / up_softcap;
+  const float inv_gcap = (kActMode == 0) ? (1.0f / gate_softcap) : 0.0f;
+  const float inv_ucap = (kActMode == 0) ? (1.0f / up_softcap) : 0.0f;
 
   auto swiglu_elem = [&](float g, float u) -> float {
-    const float g_sc = tanhf(g * inv_gcap) * gate_softcap;
-    const float sig = 1.0f / (1.0f + __expf(-g));
-    const float u_sc = tanhf(u * inv_ucap) * up_softcap;
-    return __half2float(__float2half_rn(g_sc * sig * u_sc));
+    if constexpr (kActMode == 0) {
+      const float g_sc = tanhf(g * inv_gcap) * gate_softcap;
+      const float sig = 1.0f / (1.0f + __expf(-g));
+      const float u_sc = tanhf(u * inv_ucap) * up_softcap;
+      return __half2float(__float2half_rn(g_sc * sig * u_sc));
+    } else if constexpr (kActMode == 1) {
+      const float sig = 1.0f / (1.0f + __expf(-g));
+      return __half2float(__float2half_rn(g * sig * u));
+    } else {
+      const float g_c = fminf(g, gate_softcap);
+      const float sig = 1.0f / (1.0f + __expf(-g_c));
+      const float u_c = fminf(fmaxf(u, -up_softcap), up_softcap);
+      return __half2float(__float2half_rn(g_c * sig * u_c));
+    }
   };
 
   float v0, v1, v2, v3;
@@ -1463,6 +1474,7 @@ __global__ void __launch_bounds__(kXformI8Threads)
   }
 }
 
+template <int kActMode>
 __global__ void __launch_bounds__(kXformI8Threads)
     moe_swiglu_transform_i8_kernel(
         const __half* __restrict__ gate_up,
@@ -1492,14 +1504,24 @@ __global__ void __launch_bounds__(kXformI8Threads)
   const __half* up_p = gate_p + act_len;
   const __half* sp_base =
       has_inv_cs ? (inv_col_scale + static_cast<int64_t>(e) * k_pad) : nullptr;
-  const float inv_gcap = 1.0f / gate_softcap;
-  const float inv_ucap = 1.0f / up_softcap;
+  const float inv_gcap = (kActMode == 0) ? (1.0f / gate_softcap) : 0.0f;
+  const float inv_ucap = (kActMode == 0) ? (1.0f / up_softcap) : 0.0f;
 
   auto swiglu_elem = [&](float g, float u) -> float {
-    const float g_sc = tanhf(g * inv_gcap) * gate_softcap;
-    const float sig = 1.0f / (1.0f + __expf(-g));
-    const float u_sc = tanhf(u * inv_ucap) * up_softcap;
-    return __half2float(__float2half_rn(g_sc * sig * u_sc));
+    if constexpr (kActMode == 0) {
+      const float g_sc = tanhf(g * inv_gcap) * gate_softcap;
+      const float sig = 1.0f / (1.0f + __expf(-g));
+      const float u_sc = tanhf(u * inv_ucap) * up_softcap;
+      return __half2float(__float2half_rn(g_sc * sig * u_sc));
+    } else if constexpr (kActMode == 1) {
+      const float sig = 1.0f / (1.0f + __expf(-g));
+      return __half2float(__float2half_rn(g * sig * u));
+    } else {
+      const float g_c = fminf(g, gate_softcap);
+      const float sig = 1.0f / (1.0f + __expf(-g_c));
+      const float u_c = fminf(fmaxf(u, -up_softcap), up_softcap);
+      return __half2float(__float2half_rn(g_c * sig * u_c));
+    }
   };
 
   auto load_tile = [&](int t, float& r0, float& r1, float& r2, float& r3) {
@@ -2323,6 +2345,7 @@ __global__ void moe_transform_v4_kernel(const __half*, const int64_t,
                                         const int64_t, const int64_t,
                                         const int64_t, const bool) {}
 
+template <int kActMode>
 __global__ void moe_swiglu_transform_v4_kernel(const __half*, const int32_t*,
                                                const __half*, const int64_t,
                                                const int64_t, const float,
@@ -2362,6 +2385,7 @@ __global__ void moe_transform_i8_kernel(const __half*, const int64_t,
                                         const int64_t, const bool, const bool) {
 }
 
+template <int kActMode>
 __global__ void moe_swiglu_transform_i8_kernel(const __half*, const int32_t*,
                                                const __half*, const int64_t,
                                                const int64_t, const float,
@@ -2455,8 +2479,11 @@ void hi2_moe_swiglu_transform_rdna2(torch::Tensor gate_up,
                                     torch::Tensor inv_col_scale,
                                     int64_t col_off, int64_t act_offset,
                                     double gate_softcap, double up_softcap,
-                                    torch::Tensor out) {
+                                    torch::Tensor out, int64_t act_mode) {
   namespace hv4 = vllm::hi2;
+  TORCH_CHECK(act_mode >= 0 && act_mode <= 2,
+              "hi2_moe_swiglu_transform: act_mode must be 0 (softcap), 1 "
+              "(unclamped), or 2 (clamped)");
   TORCH_CHECK(
       gate_up.is_cuda() && gate_up.is_contiguous() && gate_up.dim() == 2 &&
           gate_up.scalar_type() == torch::kFloat16 && gate_up.size(1) % 2 == 0,
@@ -2493,17 +2520,31 @@ void hi2_moe_swiglu_transform_rdna2(torch::Tensor gate_up,
   const int64_t waves = P * (k_pad / hv4::kTile);
   const unsigned grid =
       static_cast<unsigned>((waves + hv4::kXformWaves - 1) / hv4::kXformWaves);
-  hv4::moe_swiglu_transform_v4_kernel<<<dim3(grid), dim3(hv4::kXformThreads), 0,
-                                        stream>>>(
-      reinterpret_cast<const __half*>(gate_up.data_ptr<at::Half>()),
-      expert_ids_flat.data_ptr<int32_t>(),
-      has_cs
-          ? reinterpret_cast<const __half*>(inv_col_scale.data_ptr<at::Half>())
-          : nullptr,
-      col_off, act_offset, static_cast<float>(gate_softcap),
-      static_cast<float>(up_softcap),
-      reinterpret_cast<__half*>(out.data_ptr<at::Half>()), P, act_len, k_pad,
-      has_cs);
+  auto launch = [&](auto mode_tag) {
+    constexpr int kMode = decltype(mode_tag)::value;
+    hv4::moe_swiglu_transform_v4_kernel<kMode>
+        <<<dim3(grid), dim3(hv4::kXformThreads), 0, stream>>>(
+            reinterpret_cast<const __half*>(gate_up.data_ptr<at::Half>()),
+            expert_ids_flat.data_ptr<int32_t>(),
+            has_cs ? reinterpret_cast<const __half*>(
+                         inv_col_scale.data_ptr<at::Half>())
+                   : nullptr,
+            col_off, act_offset, static_cast<float>(gate_softcap),
+            static_cast<float>(up_softcap),
+            reinterpret_cast<__half*>(out.data_ptr<at::Half>()), P, act_len,
+            k_pad, has_cs);
+  };
+  switch (act_mode) {
+    case 0:
+      launch(std::integral_constant<int, 0>{});
+      break;
+    case 1:
+      launch(std::integral_constant<int, 1>{});
+      break;
+    case 2:
+      launch(std::integral_constant<int, 2>{});
+      break;
+  }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -2821,8 +2862,11 @@ void hi2_moe_swiglu_transform_i8_rdna2(torch::Tensor gate_up,
                                        int64_t col_off, int64_t act_offset,
                                        double gate_softcap, double up_softcap,
                                        torch::Tensor out_i8,
-                                       torch::Tensor out_sc) {
+                                       torch::Tensor out_sc, int64_t act_mode) {
   namespace hv4 = vllm::hi2;
+  TORCH_CHECK(act_mode >= 0 && act_mode <= 2,
+              "hi2_moe_swiglu_transform_i8: act_mode must be 0 (softcap), 1 "
+              "(unclamped), or 2 (clamped)");
   TORCH_CHECK(
       gate_up.is_cuda() && gate_up.is_contiguous() && gate_up.dim() == 2 &&
           gate_up.scalar_type() == torch::kFloat16 && gate_up.size(1) % 2 == 0,
@@ -2862,16 +2906,31 @@ void hi2_moe_swiglu_transform_i8_rdna2(torch::Tensor gate_up,
 
   const at::cuda::OptionalCUDAGuard device_guard(device_of(gate_up));
   auto stream = at::cuda::getCurrentCUDAStream();
-  hv4::moe_swiglu_transform_i8_kernel<<<
-      dim3(static_cast<unsigned>(P)), dim3(hv4::kXformI8Threads), 0, stream>>>(
-      reinterpret_cast<const __half*>(gate_up.data_ptr<at::Half>()),
-      expert_ids_flat.data_ptr<int32_t>(),
-      has_cs
-          ? reinterpret_cast<const __half*>(inv_col_scale.data_ptr<at::Half>())
-          : nullptr,
-      col_off, act_offset, static_cast<float>(gate_softcap),
-      static_cast<float>(up_softcap), out_i8.data_ptr<int8_t>(),
-      out_sc.data_ptr<float>(), P, act_len, k_pad, has_cs);
+  auto launch = [&](auto mode_tag) {
+    constexpr int kMode = decltype(mode_tag)::value;
+    hv4::moe_swiglu_transform_i8_kernel<kMode>
+        <<<dim3(static_cast<unsigned>(P)), dim3(hv4::kXformI8Threads), 0,
+           stream>>>(
+            reinterpret_cast<const __half*>(gate_up.data_ptr<at::Half>()),
+            expert_ids_flat.data_ptr<int32_t>(),
+            has_cs ? reinterpret_cast<const __half*>(
+                         inv_col_scale.data_ptr<at::Half>())
+                   : nullptr,
+            col_off, act_offset, static_cast<float>(gate_softcap),
+            static_cast<float>(up_softcap), out_i8.data_ptr<int8_t>(),
+            out_sc.data_ptr<float>(), P, act_len, k_pad, has_cs);
+  };
+  switch (act_mode) {
+    case 0:
+      launch(std::integral_constant<int, 0>{});
+      break;
+    case 1:
+      launch(std::integral_constant<int, 1>{});
+      break;
+    case 2:
+      launch(std::integral_constant<int, 2>{});
+      break;
+  }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 

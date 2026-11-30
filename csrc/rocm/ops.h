@@ -1929,7 +1929,7 @@ void hi2_moe_swiglu_transform_rdna2(torch::Tensor gate_up,
                                     torch::Tensor inv_col_scale,
                                     int64_t col_off, int64_t act_offset,
                                     double gate_softcap, double up_softcap,
-                                    torch::Tensor out);
+                                    torch::Tensor out, int64_t act_mode = 0);
 void hi2_moe_gemm_rdna2(torch::Tensor x_rot, torch::Tensor sorted_ids,
                         torch::Tensor expert_ids, torch::Tensor ntpp,
                         torch::Tensor kcodes, torch::Tensor bucket_off,
@@ -1955,13 +1955,11 @@ void hi2_moe_transform_i8_rdna2(torch::Tensor x, int64_t src_div,
                                 torch::Tensor inv_col_scale, int64_t col_off,
                                 int64_t act_offset, torch::Tensor out_i8,
                                 torch::Tensor out_sc);
-void hi2_moe_swiglu_transform_i8_rdna2(torch::Tensor gate_up,
-                                       torch::Tensor expert_ids_flat,
-                                       torch::Tensor inv_col_scale,
-                                       int64_t col_off, int64_t act_offset,
-                                       double gate_softcap, double up_softcap,
-                                       torch::Tensor out_i8,
-                                       torch::Tensor out_sc);
+void hi2_moe_swiglu_transform_i8_rdna2(
+    torch::Tensor gate_up, torch::Tensor expert_ids_flat,
+    torch::Tensor inv_col_scale, int64_t col_off, int64_t act_offset,
+    double gate_softcap, double up_softcap, torch::Tensor out_i8,
+    torch::Tensor out_sc, int64_t act_mode = 0);
 void hi2_moe_gemm_a8_rdna2(torch::Tensor x_i8, torch::Tensor x_sc,
                            int64_t x_src_div, torch::Tensor sorted_ids,
                            torch::Tensor expert_ids, torch::Tensor ntpp,

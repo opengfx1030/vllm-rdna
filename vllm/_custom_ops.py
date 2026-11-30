@@ -1581,8 +1581,9 @@ def hi2_moe_swiglu_transform_rdna2(
     gate_softcap: float,
     up_softcap: float,
     out: torch.Tensor,
+    act_mode: int = 0,
 ) -> None:
-    """Fused softcapped SwiGLU + wave32 1D FWHT-128 transform for HI2 MoE."""
+    """Fused softcapped/clamped SwiGLU + wave32 1D FWHT-128 transform for HI2 MoE."""
     torch.ops._rocm_C.hi2_moe_swiglu_transform_rdna2(
         gate_up,
         expert_ids_flat,
@@ -1592,6 +1593,7 @@ def hi2_moe_swiglu_transform_rdna2(
         gate_softcap,
         up_softcap,
         out,
+        act_mode,
     )
 
 
@@ -1707,8 +1709,9 @@ def hi2_moe_swiglu_transform_i8_rdna2(
     up_softcap: float,
     out_i8: torch.Tensor,
     out_sc: torch.Tensor,
+    act_mode: int = 0,
 ) -> None:
-    """Fused softcapped SwiGLU + 1D FWHT-128 + per-token symmetric int8 quant."""
+    """Fused softcapped/clamped SwiGLU + 1D FWHT-128 + per-token sym int8 quant."""
     torch.ops._rocm_C.hi2_moe_swiglu_transform_i8_rdna2(
         gate_up,
         expert_ids_flat,
@@ -1719,6 +1722,7 @@ def hi2_moe_swiglu_transform_i8_rdna2(
         up_softcap,
         out_i8,
         out_sc,
+        act_mode,
     )
 
 

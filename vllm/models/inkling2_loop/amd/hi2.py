@@ -40,6 +40,7 @@ __all__ = [
     "STACK_FIELDS",
     "STACK_GROUPS",
     "canonicalize_stack",
+    "clamped_swiglu",
     "codebook_fp16",
     "dequantize_stored_rows",
     "dequantize_stored_rows_i8_blane",
@@ -100,7 +101,7 @@ STACK_GROUPS: dict[str, tuple[str, int]] = {
 }
 
 _HI2_V4_STACK_RE = re.compile(
-    r"^model\.language_model\.layers\.(\d+)\.mlp\.experts\."
+    r"^model\.(?:language_model\.)?layers\.(\d+)\.mlp\.experts\."
     r"(gate_up|down)\.hi2v4_(\w+)$"
 )
 
@@ -904,6 +905,36 @@ def softcapped_swiglu(
     return out.to(out_dtype)
 
 
+def clamped_swiglu(
+    gate: torch.Tensor,
+    up: torch.Tensor,
+    gate_limit: float,
+    up_limit: float,
+) -> torch.Tensor:
+    """Clamped SwiGLU matching Hy4-flash: ``silu(clamp(g, max=gl)) * clamp(u)``."""
+    out_dtype = gate.dtype
+    g = gate.float().clamp(max=gate_limit)
+    u = up.float().clamp(min=-up_limit, max=up_limit)
+    return (F.silu(g) * u).to(out_dtype)
+
+
+def swiglu_activation(
+    gate: torch.Tensor,
+    up: torch.Tensor,
+    gate_cap: float,
+    up_cap: float,
+    act_mode: int = 0,
+) -> torch.Tensor:
+    """Dispatch SwiGLU activation: ``0`` softcapped, ``1`` unclamped, ``2`` clamped."""
+    if act_mode == 0:
+        return softcapped_swiglu(gate, up, gate_cap, up_cap)
+    if act_mode == 1:
+        return (F.silu(gate.float()) * up.float()).to(gate.dtype)
+    if act_mode == 2:
+        return clamped_swiglu(gate, up, gate_cap, up_cap)
+    raise ValueError(f"Unsupported SwiGLU act_mode={act_mode}")
+
+
 def reference_moe(
     hidden_states: torch.Tensor,
     top_k_index: torch.Tensor,
@@ -920,6 +951,7 @@ def reference_moe(
     w2_act_offset: int = 0,
     codebook: str = "gauss_lm",
     int3_soa: bool = False,
+    act_mode: int = 0,
 ) -> torch.Tensor:
     """Pure-torch HI2 v4 MoE reference matching stored domain + optional TP padding."""
     final = torch.zeros(
@@ -967,7 +999,7 @@ def reference_moe(
         ).float()
         gate = F.linear(x_rot, w_gate)
         up = F.linear(x_rot, w_up)
-        act = softcapped_swiglu(gate, up, gate_softcap, up_softcap)
+        act = swiglu_activation(gate, up, gate_softcap, up_softcap, act_mode=act_mode)
 
         act_len = act.shape[-1]
         if w2_act_offset > 0 or act_len < k2:
@@ -1115,6 +1147,7 @@ def reference_moe_a8(
     w13_col_off: int = 0,
     w2_col_off: int = 0,
     w2_act_offset: int = 0,
+    act_mode: int = 0,
 ) -> torch.Tensor:
     """Pure-torch HI2 A8 ``pertok`` MoE reference matching ``sdot4`` integer math."""
     final = torch.zeros(
@@ -1155,7 +1188,7 @@ def reference_moe_a8(
         up_i = F.linear(x_i8.to(torch.float64), w_up_i8.to(torch.float64)).float()
         gate = (gate_i * (x_sc.unsqueeze(-1) * rs_gate.unsqueeze(0))).to(torch.float16)
         up = (up_i * (x_sc.unsqueeze(-1) * rs_up.unsqueeze(0))).to(torch.float16)
-        act = softcapped_swiglu(gate, up, gate_softcap, up_softcap)
+        act = swiglu_activation(gate, up, gate_softcap, up_softcap, act_mode=act_mode)
 
         act_len = act.shape[-1]
         if w2_act_offset > 0 or act_len < k2:
