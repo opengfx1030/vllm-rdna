@@ -727,6 +727,38 @@ def hc_combine_norm_rdna2(
     )
 
 
+def hc_combine_norm_quant_rdna2(
+    residual: torch.Tensor,
+    block_output: torch.Tensor,
+    injection_logits: torch.Tensor,
+    norm_weight: torch.Tensor,
+    chan_shift: torch.Tensor | None,
+    out: torch.Tensor,
+    y: torch.Tensor,
+    y_i8: torch.Tensor,
+    y_scale: torch.Tensor,
+    y_base: torch.Tensor,
+    hc_count: int,
+    eps: float,
+    asym: bool,
+) -> None:
+    torch.ops._rocm_C.hc_combine_norm_quant_rdna2(
+        residual,
+        block_output,
+        injection_logits,
+        norm_weight,
+        chan_shift,
+        out,
+        y,
+        y_i8,
+        y_scale,
+        y_base,
+        hc_count,
+        eps,
+        asym,
+    )
+
+
 def qsa_store_cache_rows_rdna2(
     rows: torch.Tensor,
     slots: torch.Tensor,
@@ -5902,6 +5934,23 @@ def gemm_w8a8_i8_rdna2(
     """gfx1030 native W8A8 sdot4 dense prefill GEMM (per-channel int8 w)."""
     return torch.ops._rocm_C.gemm_w8a8_i8_rdna2(
         x, w_i8, w_scale, bias, design, w_colsum, asym, shift
+    )
+
+
+def gemm_w8a8_i8_prequant_rdna2(
+    a_i8: torch.Tensor,
+    a_scale: torch.Tensor,
+    a_base: torch.Tensor,
+    w_i8: torch.Tensor,
+    w_scale: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    design: int = -1,
+    w_colsum: torch.Tensor | None = None,
+    asym: bool = False,
+) -> torch.Tensor:
+    """gfx1030 native W8A8 sdot4 GEMM consuming pre-quantized int8 activations."""
+    return torch.ops._rocm_C.gemm_w8a8_i8_prequant_rdna2(
+        a_i8, a_scale, a_base, w_i8, w_scale, bias, design, w_colsum, asym
     )
 
 

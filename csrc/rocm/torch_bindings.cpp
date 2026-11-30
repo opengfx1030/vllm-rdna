@@ -117,6 +117,12 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "-> ()");
   rocm_ops.impl("dequant_i8_f16_rdna2", torch::kCUDA, &dequant_i8_f16_rdna2);
   rocm_ops.def(
+      "gemm_w8a8_i8_prequant_rdna2(Tensor a_i8, Tensor a_scale, Tensor a_base, "
+      "Tensor w_i8, Tensor w_scale, Tensor? bias, int design=-1, "
+      "Tensor? w_colsum=None, bool asym=False) -> Tensor");
+  rocm_ops.impl("gemm_w8a8_i8_prequant_rdna2", torch::kCUDA,
+                &gemm_w8a8_i8_prequant_rdna2);
+  rocm_ops.def(
       "rdna_hc_up_gate_mix_prefill_i8(Tensor dai, Tensor w_up_i8, "
       "Tensor w_up_scale, Tensor xn, int lora_rank, int hc_count, "
       "Tensor? w_colsum=None, bool asym=False, Tensor? shift=None, "
@@ -1073,6 +1079,14 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "Tensor injection_logits, Tensor norm_weight, Tensor(a!) out, "
       "Tensor(a!) y, int hc_count, float eps) -> ()");
   rocm_ops.impl("hc_combine_norm_rdna2", torch::kCUDA, &hc_combine_norm_rdna2);
+
+  rocm_ops.def(
+      "hc_combine_norm_quant_rdna2(Tensor residual, Tensor block_output, "
+      "Tensor injection_logits, Tensor norm_weight, Tensor? chan_shift, "
+      "Tensor(a!) out, Tensor(a!) y, Tensor(b!) y_i8, Tensor(c!) y_scale, "
+      "Tensor(d!) y_base, int hc_count, float eps, bool asym) -> ()");
+  rocm_ops.impl("hc_combine_norm_quant_rdna2", torch::kCUDA,
+                &hc_combine_norm_quant_rdna2);
 
   // Qwen4Exp QSA decode HIP (opt-in: VLLM_RDNA_QSA_HIP=1).
   rocm_ops.def(

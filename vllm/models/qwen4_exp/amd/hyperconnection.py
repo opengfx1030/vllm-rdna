@@ -225,6 +225,37 @@ class GatedResidual(nn.Module):
         block's mix. Its combine with ``block_output`` is fused with this
         module's input RMSNorm.
         """
+        if _rdna_fused_ok(hidden_states) and os.environ.get("VLLM_HC_NAN_DEBUG") != "1":
+            from vllm.model_executor.layers import rdna_ops  # noqa: F401
+
+            lin = (
+                self.input_mix_weight_down_block_inject
+                if self.use_combine
+                else self.input_mix_weight_down
+            )
+            up = self.input_mix_weight_up
+            hidden_states, block_input, inj = torch.ops.vllm.rdna_hc_combine_mix(
+                hidden_states,
+                prev_block_output,
+                prev_injection,
+                self.hc_norm.weight,
+                self.config.rms_norm_eps,
+                lin.weight,
+                getattr(lin, "weight_i8", None),
+                getattr(lin, "weight_i8_scale", None),
+                up.weight,
+                getattr(up, "weight_i8", None),
+                getattr(up, "weight_i8_scale", None),
+                self.hc_lowrank,
+                self.hc_count,
+                getattr(lin, "weight_i8_colsum", None),
+                getattr(up, "weight_i8_colsum", None),
+                getattr(lin, "prefix", ""),
+                getattr(up, "prefix", ""),
+            )
+            injection = inj if self.use_combine else None
+            return hidden_states, block_input, injection
+
         hidden_states, xn = hc_combine_norm(
             hidden_states,
             prev_block_output,
