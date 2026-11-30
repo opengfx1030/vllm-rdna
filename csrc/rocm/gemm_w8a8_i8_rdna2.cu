@@ -62,7 +62,8 @@ struct DesignI8 {
   static constexpr int SRP = CPR <= 8 ? 8 / CPR : 1;      // rows/swizzle step
   static constexpr int LDS_BYTES = NBUF * STAGE;
 
-  static_assert(BK == 64 && CPR == 4, "BK=64 int8 (64 B/row, 4 chunks)");
+  static_assert((BK == 64 && CPR == 4) || (BK == 32 && CPR == 2),
+                "BK=64 (4 chunks) or BK=32 (2 chunks) int8");
   static_assert(TX % 8 == 0 && TY % 8 == 0, "SWZ requires TX, TY % 8 == 0");
   static_assert(BM % TM == 0 && BN % TN == 0, "tile divisibility");
   static_assert(T >= 32 && T <= 1024 && T % 32 == 0, "block size");
@@ -73,6 +74,7 @@ using D1_I8 = DesignI8<128, 128, 64, 8, 16, 8>;  // 128 thr, 32 KiB LDS
 using D4_I8 = DesignI8<256, 128, 64, 8, 16, 4>;  // 256 thr, 48 KiB LDS
 using D6_I8 = DesignI8<64, 128, 64, 8, 8, 0>;    // 128 thr, 24 KiB LDS
 using D7_I8 = DesignI8<64, 64, 64, 8, 8, 4>;  //  64 thr, 16 KiB LDS (skinny N)
+using D8_I8 = DesignI8<64, 128, 32, 8, 8, 0>;  // 128 thr, 12 KiB LDS (K%32==0)
 
 #if defined(__HIP__RDNA2_W8A8__) || !defined(__HIP_DEVICE_COMPILE__)
 
@@ -521,7 +523,7 @@ at::Tensor gemm_w8a8_i8_rdna2(const at::Tensor& x, const at::Tensor& w_i8,
   const int64_t N = w_i8.size(0);
   TORCH_CHECK(w_i8.size(1) == K && w_scale.numel() == N,
               "gemm_w8a8_i8_rdna2: shape mismatch");
-  TORCH_CHECK(K % 64 == 0, "gemm_w8a8_i8_rdna2: K must be a multiple of 64");
+  TORCH_CHECK(K % 32 == 0, "gemm_w8a8_i8_rdna2: K must be a multiple of 32");
   TORCH_CHECK(M * K <= INT32_MAX && N * K <= INT32_MAX,
               "gemm_w8a8_i8_rdna2: tensor element count exceeds int32 buffer");
   TORCH_CHECK(!asym || (w_colsum.has_value() && w_colsum->defined()),
@@ -577,7 +579,9 @@ at::Tensor gemm_w8a8_i8_rdna2(const at::Tensor& x, const at::Tensor& w_i8,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 
   int pick = static_cast<int>(design);
-  if (pick < 0) {
+  if (K % 64 != 0) {
+    pick = 4;  // D8_I8 (BK=32 for K % 32 == 0, e.g., shared_expert down K=160)
+  } else if (pick < 0) {
     if (N <= 384 && M >= 512)
       pick = 3;  // D7_I8 (64x64x64, 64 thr, 192 blks on 72 CUs for hc_down)
     else if (M <= 256 || N <= 384)
@@ -602,6 +606,10 @@ at::Tensor gemm_w8a8_i8_rdna2(const at::Tensor& x, const at::Tensor& w_i8,
         M, N, K, stream);
   } else if (pick == 3) {
     vllm::gemm_w8a8_i8_rdna2::launch_i8<vllm::gemm_w8a8_i8_rdna2::D7_I8>(
+        a_ptr, w_ptr, asc_ptr, gemm_abase, cs_ptr, wsc_ptr, bias_ptr, out_ptr,
+        M, N, K, stream);
+  } else if (pick == 4) {
+    vllm::gemm_w8a8_i8_rdna2::launch_i8<vllm::gemm_w8a8_i8_rdna2::D8_I8>(
         a_ptr, w_ptr, asc_ptr, gemm_abase, cs_ptr, wsc_ptr, bias_ptr, out_ptr,
         M, N, K, stream);
   } else {
@@ -1101,6 +1109,252 @@ at::Tensor rdna_hc_up_gate_mix_prefill_i8(
       reinterpret_cast<const half*>(xn.data_ptr()),
       reinterpret_cast<half*>(out.data_ptr()), static_cast<int>(M),
       static_cast<int>(H), static_cast<int>(R));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out;
+}
+
+// ===========================================================================
+// W4: Fused shared-expert gate dot + sigmoid + in-place scale, and exact FP16
+// skinny-N (1..32) v_dot2 GEMM for GDN in_proj_ba (N=24, K=2560).
+// ===========================================================================
+namespace vllm {
+namespace gemm_w8a8_i8_rdna2 {
+
+#if defined(__HIP__RDNA2_W8A8__) || !defined(__HIP_DEVICE_COMPILE__)
+
+using f16x2 = _Float16 __attribute__((ext_vector_type(2)));
+
+__device__ __forceinline__ float fdot2_rdna2(f16x2 a, f16x2 b, float c) {
+  return __builtin_amdgcn_fdot2(a, b, c, false);
+}
+
+// In-place out[m, :] *= sigmoid(dot(x[m, :], w_gate[:])).
+// 1 block of 256 threads per row m; K % 8 == 0.
+__global__ void __launch_bounds__(256) se_gate_mul_f16_k(
+    const _Float16* __restrict__ x, const _Float16* __restrict__ w_gate,
+    _Float16* __restrict__ out, int M, int K) {
+  const int m = blockIdx.x;
+  if (m >= M) return;
+  const int tid = threadIdx.x;
+  const int nvec = K >> 3;  // 8 fp16 = 16 bytes
+  const uint4* x_row = reinterpret_cast<const uint4*>(x + (int64_t)m * K);
+  const uint4* w_vec = reinterpret_cast<const uint4*>(w_gate);
+  uint4* o_row = reinterpret_cast<uint4*>(out + (int64_t)m * K);
+
+  float acc = 0.0f;
+  for (int i = tid; i < nvec; i += 256) {
+    const uint4 xv = x_row[i];
+    const uint4 wv = w_vec[i];
+    const f16x2* xh = reinterpret_cast<const f16x2*>(&xv);
+    const f16x2* wh = reinterpret_cast<const f16x2*>(&wv);
+  #pragma unroll
+    for (int j = 0; j < 4; ++j) acc = fdot2_rdna2(xh[j], wh[j], acc);
+  }
+
+  const int lane = tid & 31;
+  const int wave = tid >> 5;
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor(acc, off, 32);
+  __shared__ float ssum[8];
+  if (lane == 0) ssum[wave] = acc;
+  __syncthreads();
+  float tot = (tid < 8) ? ssum[tid] : 0.0f;
+  if (wave == 0) {
+  #pragma unroll
+    for (int off = 4; off > 0; off >>= 1) tot += __shfl_xor(tot, off, 32);
+    if (lane == 0) ssum[0] = hc_sigmoid_f(tot);
+  }
+  __syncthreads();
+
+  const float g = ssum[0];
+  for (int i = tid; i < nvec; i += 256) {
+    uint4 ov = o_row[i];
+    __half2* oh = reinterpret_cast<__half2*>(&ov);
+  #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      float2 f = __half22float2(oh[j]);
+      oh[j] = __floats2half2_rn(f.x * g, f.y * g);
+    }
+    o_row[i] = ov;
+  }
+}
+
+// Exact FP16 v_dot2 GEMM for skinny N (1 <= N <= 32, K % 64 == 0).
+// BM=16, BN=32, BK=64 fp16; 256 threads (8 warps, 2 rows/warp, 1 col/lane).
+// Double-buffered LDS: sX[2][16][64] (4 KiB) + sW[2][32][66] (8.45 KiB).
+__global__ void __launch_bounds__(256) gemm_skinny_n_f16_k(
+    const _Float16* __restrict__ X, const _Float16* __restrict__ W,
+    const _Float16* __restrict__ bias, _Float16* __restrict__ C, int M, int N,
+    int K) {
+  constexpr int BM = 16;
+  constexpr int BN = 32;
+  constexpr int BK = 64;
+  constexpr int W_STRIDE = BK + 2;  // 66 halves -> conflict-free half2 across 32 lanes
+
+  __shared__ __attribute__((aligned(16))) _Float16 sX[2][BM][BK];
+  __shared__ __attribute__((aligned(16))) _Float16 sW[2][BN][W_STRIDE];
+
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int wave = tid >> 5;  // 0..7 -> owns rows 2*wave, 2*wave+1
+  const int m0 = blockIdx.x * BM;
+
+  // Global load indices: 256 threads load 32x8=256 uint4 for W, first 128 load 16x8=128 uint4 for X.
+  const int w_row = tid >> 3;         // 0..31
+  const int w_vec = tid & 7;          // 0..7 (each uint4 = 8 fp16)
+  const int x_row = tid >> 3;         // 0..15 for tid < 128
+  const int x_vec = tid & 7;          // 0..7
+  const bool w_ok = (w_row < N);
+  const bool x_ok = (tid < 128) && (m0 + x_row < M);
+
+  const uint4* w_base =
+      reinterpret_cast<const uint4*>(W + (int64_t)(w_ok ? w_row : 0) * K) +
+      w_vec;
+  const uint4* x_base =
+      reinterpret_cast<const uint4*>(X + (int64_t)(x_ok ? (m0 + x_row) : 0) * K) +
+      x_vec;
+
+  const int nk = K / BK;
+  uint4 rx = make_uint4(0, 0, 0, 0);
+  uint4 rw = make_uint4(0, 0, 0, 0);
+
+  auto load_g = [&](int kt) {
+    const int koff = kt * 8;  // 64 fp16 = 8 uint4
+    if (x_ok) rx = x_base[koff];
+    rw = w_ok ? w_base[koff] : make_uint4(0, 0, 0, 0);
+  };
+  auto store_s = [&](int buf) {
+    if (tid < 128) {
+      *reinterpret_cast<uint4*>(&sX[buf][x_row][x_vec * 8]) = rx;
+    }
+    // W_STRIDE=66 is 4-byte aligned, not 16-byte; store 4 uint32 dwords.
+    const uint32_t* rw32 = reinterpret_cast<const uint32_t*>(&rw);
+    uint32_t* dst =
+        reinterpret_cast<uint32_t*>(&sW[buf][w_row][w_vec * 8]);
+  #pragma unroll
+    for (int q = 0; q < 4; ++q) dst[q] = rw32[q];
+  };
+
+  float acc0 = 0.0f, acc1 = 0.0f;
+  const int r0 = wave * 2;
+  const int r1 = r0 + 1;
+
+  load_g(0);
+  store_s(0);
+  __syncthreads();
+
+  int buf = 0;
+  for (int kt = 1; kt < nk; ++kt) {
+    load_g(kt);
+    const f16x2* px0 = reinterpret_cast<const f16x2*>(sX[buf][r0]);
+    const f16x2* px1 = reinterpret_cast<const f16x2*>(sX[buf][r1]);
+    const f16x2* pw = reinterpret_cast<const f16x2*>(sW[buf][lane]);
+  #pragma unroll
+    for (int kp = 0; kp < BK / 2; ++kp) {
+      const f16x2 wv = pw[kp];
+      acc0 = fdot2_rdna2(px0[kp], wv, acc0);
+      acc1 = fdot2_rdna2(px1[kp], wv, acc1);
+    }
+    buf ^= 1;
+    store_s(buf);
+    __syncthreads();
+  }
+  {
+    const f16x2* px0 = reinterpret_cast<const f16x2*>(sX[buf][r0]);
+    const f16x2* px1 = reinterpret_cast<const f16x2*>(sX[buf][r1]);
+    const f16x2* pw = reinterpret_cast<const f16x2*>(sW[buf][lane]);
+  #pragma unroll
+    for (int kp = 0; kp < BK / 2; ++kp) {
+      const f16x2 wv = pw[kp];
+      acc0 = fdot2_rdna2(px0[kp], wv, acc0);
+      acc1 = fdot2_rdna2(px1[kp], wv, acc1);
+    }
+  }
+
+  if (lane < N) {
+    const float b = bias ? static_cast<float>(bias[lane]) : 0.0f;
+    if (m0 + r0 < M)
+      C[(int64_t)(m0 + r0) * N + lane] = static_cast<_Float16>(acc0 + b);
+    if (m0 + r1 < M)
+      C[(int64_t)(m0 + r1) * N + lane] = static_cast<_Float16>(acc1 + b);
+  }
+}
+
+#else
+
+__global__ void __launch_bounds__(256)
+    se_gate_mul_f16_k(const _Float16*, const _Float16*, _Float16*, int, int) {}
+
+__global__ void __launch_bounds__(256)
+    gemm_skinny_n_f16_k(const _Float16*, const _Float16*, const _Float16*,
+                        _Float16*, int, int, int) {}
+
+#endif
+
+}  // namespace gemm_w8a8_i8_rdna2
+}  // namespace vllm
+
+void se_gate_mul_f16_rdna2(const at::Tensor& x, const at::Tensor& w_gate,
+                           at::Tensor& out) {
+  TORCH_CHECK(x.is_cuda() && w_gate.is_cuda() && out.is_cuda(),
+              "se_gate_mul_f16_rdna2: CUDA/HIP tensors required");
+  TORCH_CHECK(x.dtype() == torch::kFloat16 &&
+                  w_gate.dtype() == torch::kFloat16 &&
+                  out.dtype() == torch::kFloat16,
+              "se_gate_mul_f16_rdna2: fp16 tensors required");
+  const int64_t M = x.size(0);
+  const int64_t K = x.size(1);
+  TORCH_CHECK(x.dim() == 2 && out.dim() == 2 && out.size(0) == M &&
+                  out.size(1) == K && w_gate.numel() == K,
+              "se_gate_mul_f16_rdna2: shape mismatch");
+  TORCH_CHECK(K % 8 == 0 && x.is_contiguous() && w_gate.is_contiguous() &&
+                  out.is_contiguous(),
+              "se_gate_mul_f16_rdna2: contiguous fp16 with K%8==0 required");
+  if (M == 0) return;
+  c10::cuda::CUDAGuard device_guard(x.device());
+  hipStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+  vllm::gemm_w8a8_i8_rdna2::se_gate_mul_f16_k<<<
+      dim3(static_cast<unsigned>(M)), dim3(256), 0, stream>>>(
+      reinterpret_cast<const _Float16*>(x.data_ptr()),
+      reinterpret_cast<const _Float16*>(w_gate.data_ptr()),
+      reinterpret_cast<_Float16*>(out.data_ptr()), static_cast<int>(M),
+      static_cast<int>(K));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+at::Tensor gemm_skinny_n_f16_rdna2(const at::Tensor& x, const at::Tensor& w,
+                                   const std::optional<at::Tensor>& bias) {
+  TORCH_CHECK(x.is_cuda() && w.is_cuda(),
+              "gemm_skinny_n_f16_rdna2: CUDA/HIP tensors required");
+  TORCH_CHECK(x.dtype() == torch::kFloat16 && w.dtype() == torch::kFloat16,
+              "gemm_skinny_n_f16_rdna2: fp16 required");
+  TORCH_CHECK(x.dim() == 2 && w.dim() == 2,
+              "gemm_skinny_n_f16_rdna2: 2D tensors required");
+  const int64_t M = x.size(0);
+  const int64_t K = x.size(1);
+  const int64_t N = w.size(0);
+  TORCH_CHECK(w.size(1) == K && N >= 1 && N <= 32 && K % 64 == 0,
+              "gemm_skinny_n_f16_rdna2: require 1<=N<=32 and K%64==0");
+  const at::Tensor x_c = x.contiguous();
+  const at::Tensor w_c = w.contiguous();
+  const _Float16* bias_ptr = nullptr;
+  at::Tensor b_c;
+  if (bias.has_value() && bias->defined()) {
+    TORCH_CHECK(bias->dtype() == torch::kFloat16 && bias->numel() == N,
+                "gemm_skinny_n_f16_rdna2: bias must be fp16 [N]");
+    b_c = bias->contiguous();
+    bias_ptr = reinterpret_cast<const _Float16*>(b_c.data_ptr());
+  }
+  c10::cuda::CUDAGuard device_guard(x_c.device());
+  hipStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+  at::Tensor out = at::empty({M, N}, x_c.options());
+  if (M == 0) return out;
+  const dim3 grid(static_cast<unsigned>((M + 15) / 16));
+  vllm::gemm_w8a8_i8_rdna2::gemm_skinny_n_f16_k<<<grid, dim3(256), 0, stream>>>(
+      reinterpret_cast<const _Float16*>(x_c.data_ptr()),
+      reinterpret_cast<const _Float16*>(w_c.data_ptr()), bias_ptr,
+      reinterpret_cast<_Float16*>(out.data_ptr()), static_cast<int>(M),
+      static_cast<int>(N), static_cast<int>(K));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out;
 }

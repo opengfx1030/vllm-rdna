@@ -123,6 +123,12 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "Tensor? bias=None, int rot=0) -> Tensor");
   rocm_ops.impl("rdna_hc_up_gate_mix_prefill_i8", torch::kCUDA,
                 &rdna_hc_up_gate_mix_prefill_i8);
+  rocm_ops.def("se_gate_mul_f16_rdna2(Tensor x, Tensor w_gate, Tensor(a!) out) -> ()");
+  rocm_ops.impl("se_gate_mul_f16_rdna2", torch::kCUDA, &se_gate_mul_f16_rdna2);
+  rocm_ops.def(
+      "gemm_skinny_n_f16_rdna2(Tensor x, Tensor w, Tensor? bias=None) -> Tensor");
+  rocm_ops.impl("gemm_skinny_n_f16_rdna2", torch::kCUDA,
+                &gemm_skinny_n_f16_rdna2);
   // HC prefill (M > 8): fused silu/up/sigmoid/mix, optional split-K down.
   rocm_ops.def(
       "rdna_hc_up_gate_mix_prefill(Tensor dai, Tensor w_up, Tensor xn, "
