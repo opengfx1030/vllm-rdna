@@ -84,6 +84,14 @@ __device__ __forceinline__ int32_t sdot4u(uint32_t a, uint32_t b, int32_t c) {
                                 /*clamp=*/false);
 }
 
+// Deterministic +/-1 sign flip per input channel (matches rdna_w8a8_rot.py).
+// Breaks the all-+1 DC row of Sylvester Hadamard on one-sided activations.
+__device__ __forceinline__ float rot_sign(int k) {
+  uint32_t h = static_cast<uint32_t>(k) * 0x9e3779b1u;
+  h ^= h >> 16;
+  return (h & 1u) ? -1.0f : 1.0f;
+}
+
 // ---------------------------------------------------------------------------
 // Kernel 1: Dynamic per-token INT8 quantization (fp16 -> int8 + f32 scale/base)
 // 1 block (256 threads) per row m. K must be a multiple of 8 (guaranteed: %64).
@@ -94,12 +102,10 @@ __device__ __forceinline__ int32_t sdot4u(uint32_t a, uint32_t b, int32_t c) {
 // epilogue adds `a_base[m] * colsum(w)` back. Otherwise the row absmax
 // symmetric rule is used and `a_base` is zero.
 // ---------------------------------------------------------------------------
-__global__ void __launch_bounds__(256)
-    w8a8_act_quant_per_token_k(const _Float16* __restrict__ x,
-                               int8_t* __restrict__ a_i8,
-                               float* __restrict__ a_scale,
-                               float* __restrict__ a_base, int M, int K,
-                               bool asym) {
+__global__ void __launch_bounds__(256) w8a8_act_quant_per_token_k(
+    const _Float16* __restrict__ x, int8_t* __restrict__ a_i8,
+    float* __restrict__ a_scale, float* __restrict__ a_base,
+    const float* __restrict__ chan_shift, int M, int K, bool asym) {
   const int m = blockIdx.x;
   if (m >= M) return;
   const int tid = threadIdx.x;
@@ -109,13 +115,20 @@ __global__ void __launch_bounds__(256)
 
   float local_lo = 1e30f;
   float local_hi = -1e30f;
-  auto scan = [&](const uint4& v) {
+  // The calibrated per-channel mean is removed before the row range is taken,
+  // so the int8 grid is centred on the real values instead of on the outliers.
+  auto scan = [&](const uint4& v, int kc) {
     const __half2* h2 = reinterpret_cast<const __half2*>(&v);
   #pragma unroll
     for (int j = 0; j < 4; ++j) {
       float2 f = __half22float2(h2[j]);
-      local_lo = fminf(local_lo, fminf(f.x, f.y));
-      local_hi = fmaxf(local_hi, fmaxf(f.x, f.y));
+      float x0 = f.x, x1 = f.y;
+      if (chan_shift) {
+        x0 -= chan_shift[kc + 2 * j];
+        x1 -= chan_shift[kc + 2 * j + 1];
+      }
+      local_lo = fminf(local_lo, fminf(x0, x1));
+      local_hi = fmaxf(local_hi, fmaxf(x0, x1));
     }
   };
   uint4 reg_v[2];
@@ -123,16 +136,16 @@ __global__ void __launch_bounds__(256)
   if (single_pass) {
     if (tid < nvec) {
       reg_v[0] = x_row[tid];
-      scan(reg_v[0]);
+      scan(reg_v[0], tid << 3);
     }
     if (tid + 256 < nvec) {
       reg_v[1] = x_row[tid + 256];
-      scan(reg_v[1]);
+      scan(reg_v[1], (tid + 256) << 3);
     }
   } else {
     for (int i = tid; i < nvec; i += 256) {
       uint4 v = x_row[i];
-      scan(v);
+      scan(v, i << 3);
     }
   }
 
@@ -192,13 +205,19 @@ __global__ void __launch_bounds__(256)
   auto quant_store = [&](int idx, const uint4& v) {
     const __half2* h2 = reinterpret_cast<const __half2*>(&v);
     uint32_t p[2] = {0u, 0u};
+    const int kc = idx << 3;
   #pragma unroll
     for (int j = 0; j < 4; ++j) {
       float2 f = __half22float2(h2[j]);
+      float x0 = f.x, x1 = f.y;
+      if (chan_shift) {
+        x0 -= chan_shift[kc + 2 * j];
+        x1 -= chan_shift[kc + 2 * j + 1];
+      }
       uint32_t q0 = static_cast<uint8_t>(static_cast<int8_t>(
-          max(-128, min(127, __float2int_rn(f.x * inv_scale + shift)))));
+          max(-128, min(127, __float2int_rn(x0 * inv_scale + shift)))));
       uint32_t q1 = static_cast<uint8_t>(static_cast<int8_t>(
-          max(-128, min(127, __float2int_rn(f.y * inv_scale + shift)))));
+          max(-128, min(127, __float2int_rn(x1 * inv_scale + shift)))));
       p[j >> 1] |= (q0 | (q1 << 8)) << ((j & 1) * 16);
     }
     out_row[idx] = make_uint2(p[0], p[1]);
@@ -416,8 +435,8 @@ __global__ void __launch_bounds__(P::T)
 #else  // non-RDNA2 device pass: signature parity, empty body.
 
 __global__ void __launch_bounds__(256)
-    w8a8_act_quant_per_token_k(const _Float16*, int8_t*, float*, float*, int,
-                               int, bool) {}
+    w8a8_act_quant_per_token_k(const _Float16*, int8_t*, float*, float*,
+                               const float*, int, int, bool) {}
 
 template <class P>
 __global__ void __launch_bounds__(P::T)
@@ -484,7 +503,8 @@ at::Tensor gemm_w8a8_i8_rdna2(const at::Tensor& x, const at::Tensor& w_i8,
                               const std::optional<at::Tensor>& bias,
                               int64_t design,
                               const std::optional<at::Tensor>& w_colsum,
-                              bool asym) {
+                              bool asym,
+                              const std::optional<at::Tensor>& shift) {
   TORCH_CHECK(x.is_cuda() && w_i8.is_cuda() && w_scale.is_cuda(),
               "gemm_w8a8_i8_rdna2: tensors must be on CUDA/HIP");
   TORCH_CHECK(x.dtype() == torch::kFloat16,
@@ -541,11 +561,19 @@ at::Tensor gemm_w8a8_i8_rdna2(const at::Tensor& x, const at::Tensor& w_i8,
   float* asc_ptr = a_scale.data_ptr<float>();
   float* abase_ptr = asc_ptr + M;
 
+  const float* shift_ptr = nullptr;
+  at::Tensor shift_c;
+  if (shift.has_value() && shift->defined()) {
+    TORCH_CHECK(shift->dtype() == torch::kFloat32 && shift->numel() == K,
+                "gemm_w8a8_i8_rdna2: shift must be fp32 [K]");
+    shift_c = shift->contiguous();
+    shift_ptr = shift_c.data_ptr<float>();
+  }
   vllm::gemm_w8a8_i8_rdna2::w8a8_act_quant_per_token_k<<<
       dim3(static_cast<unsigned>(M)), dim3(256), 0, stream>>>(
       reinterpret_cast<const _Float16*>(x_c.data_ptr()),
-      a_i8.data_ptr<int8_t>(), asc_ptr, abase_ptr, static_cast<int>(M),
-      static_cast<int>(K), asym);
+      a_i8.data_ptr<int8_t>(), asc_ptr, abase_ptr, shift_ptr,
+      static_cast<int>(M), static_cast<int>(K), asym);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 
   int pick = static_cast<int>(design);
@@ -599,26 +627,60 @@ __device__ __forceinline__ float hc_sigmoid_f(float x) {
   return __builtin_amdgcn_rcpf(1.0f + __expf(-x));
 }
 
+// In-place block Hadamard H64: eight lanes x eight values, normalized.
+// Matches the offline rotation exactly (H H^T = I).
+__device__ __forceinline__ void h64_rotate(float y[8], int lane8) {
+  #pragma unroll
+  for (int h = 1; h < 8; h <<= 1) {
+  #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      if ((i & h) == 0) {
+        const float a = y[i], b = y[i | h];
+        y[i] = a + b;
+        y[i | h] = a - b;
+      }
+    }
+  }
+  #pragma unroll
+  for (int h = 1; h < 8; h <<= 1) {
+  #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const float o = __shfl_xor(y[i], h, 32);
+      y[i] = (lane8 & h) ? (o - y[i]) : (y[i] + o);
+    }
+  }
+  constexpr float kNorm = 0.125f;  // 1/sqrt(64)
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) y[i] *= kNorm;
+}
 // Fused silu(dai / HC) + per-token symmetric int8 quantization.
 // 1 block of 128 threads per row m. R must be a multiple of 64.
 // Fast single-pass path when R <= 1024 (<= 1 uint4/thread kept in regs).
+// rot_mode: 0=none, 1=plain H64, 2=sign-flipped D*H64 + cross-block
+// Householder.
 __global__ void __launch_bounds__(128)
     hc_silu_quant_k(const _Float16* __restrict__ dai, int ld_dai,
                     int8_t* __restrict__ lora_i8,
                     float* __restrict__ lora_scale,
-                    float* __restrict__ lora_base, int M, int R, bool asym) {
+                    float* __restrict__ lora_base,
+                    const float* __restrict__ chan_shift, int M, int R,
+                    bool asym, int rot_mode) {
   const int m = blockIdx.x;
   if (m >= M) return;
   const int tid = threadIdx.x;
   const int nvec = R >> 3;  // 8 fp16 = 16 bytes
+  const int nblk =
+      R >> 6;  // number of 64-channel blocks (<= 16 in single_pass)
   const _Float16* row_in = dai + (int64_t)m * ld_dai;
   uint2* row_out = reinterpret_cast<uint2*>(lora_i8 + (int64_t)m * R);
+
+  __shared__ float sh_blk[16][64];
 
   float local_lo = 1e30f;
   float local_hi = -1e30f;
   float reg_y[8];
   const bool single_pass = (nvec <= 128);
-  auto scan = [&](const uint4& v) {
+  auto load_y = [&](const uint4& v, int kc) {
     const __half2* h2 = reinterpret_cast<const __half2*>(&v);
   #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -627,16 +689,50 @@ __global__ void __launch_bounds__(128)
       float x1 = f.y * 0.25f;
       float y0 = x0 * hc_sigmoid_f(x0);
       float y1 = x1 * hc_sigmoid_f(x1);
+      if (chan_shift) {
+        y0 -= chan_shift[kc + 2 * j];
+        y1 -= chan_shift[kc + 2 * j + 1];
+      }
       reg_y[2 * j + 0] = y0;
       reg_y[2 * j + 1] = y1;
-      local_lo = fminf(local_lo, fminf(y0, y1));
-      local_hi = fmaxf(local_hi, fmaxf(y0, y1));
     }
   };
   if (single_pass) {
     if (tid < nvec) {
       uint4 v = reinterpret_cast<const uint4*>(row_in)[tid];
-      scan(v);
+      const int kc = tid << 3;
+      load_y(v, kc);
+      if (rot_mode == 2) {
+  #pragma unroll
+        for (int i = 0; i < 8; ++i) reg_y[i] *= rot_sign(kc + i);
+      }
+      if (rot_mode >= 1) h64_rotate(reg_y, tid & 7);
+    }
+    if (rot_mode == 2 && nblk > 1) {
+      if (tid < nvec) {
+        const int b = tid >> 3;
+        const int j0 = (tid & 7) << 3;
+  #pragma unroll
+        for (int i = 0; i < 8; ++i) sh_blk[b][j0 + i] = reg_y[i];
+      }
+      __syncthreads();
+      if (tid < nvec) {
+        const int j0 = (tid & 7) << 3;
+        const float coeff = 2.0f / static_cast<float>(nblk);
+  #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          float s = 0.0f;
+          for (int bb = 0; bb < nblk; ++bb) s += sh_blk[bb][j0 + i];
+          reg_y[i] -= coeff * s;
+        }
+      }
+    }
+    if (tid < nvec) {
+  #pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        local_lo = fminf(local_lo, reg_y[i]);
+        local_hi = fmaxf(local_hi, reg_y[i]);
+      }
     }
   } else {
     for (int i = tid; i < nvec; i += 128) {
@@ -649,6 +745,10 @@ __global__ void __launch_bounds__(128)
         float x1 = f.y * 0.25f;
         float y0 = x0 * hc_sigmoid_f(x0);
         float y1 = x1 * hc_sigmoid_f(x1);
+        if (chan_shift) {
+          y0 -= chan_shift[(i << 3) + 2 * j];
+          y1 -= chan_shift[(i << 3) + 2 * j + 1];
+        }
         local_lo = fminf(local_lo, fminf(y0, y1));
         local_hi = fmaxf(local_hi, fmaxf(y0, y1));
       }
@@ -685,18 +785,18 @@ __global__ void __launch_bounds__(128)
 
   row_lo = smin[0];
   row_hi = smax[0];
-  float scale, inv_scale, shift, base;
+  float scale, inv_scale, zoff, base;
   if (asym) {
     const float range = row_hi - row_lo;
     scale = (range > 0.0f) ? (range * (1.0f / 255.0f)) : 0.0f;
     inv_scale = (range > 0.0f) ? (255.0f / range) : 0.0f;
-    shift = -row_lo * inv_scale - 128.0f;
+    zoff = -row_lo * inv_scale - 128.0f;
     base = scale * 128.0f + row_lo;
   } else {
     const float amax = fmaxf(row_hi, -row_lo);
     scale = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
     inv_scale = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-    shift = 0.0f;
+    zoff = 0.0f;
     base = 0.0f;
   }
   if (tid == 0) {
@@ -706,9 +806,9 @@ __global__ void __launch_bounds__(128)
 
   auto quant_store = [&](uint32_t q[2], int j, float y0, float y1) {
     uint32_t q0 = static_cast<uint8_t>(static_cast<int8_t>(
-        max(-128, min(127, __float2int_rn(y0 * inv_scale + shift)))));
+        max(-128, min(127, __float2int_rn(y0 * inv_scale + zoff)))));
     uint32_t q1 = static_cast<uint8_t>(static_cast<int8_t>(
-        max(-128, min(127, __float2int_rn(y1 * inv_scale + shift)))));
+        max(-128, min(127, __float2int_rn(y1 * inv_scale + zoff)))));
     q[j >> 1] |= (q0 | (q1 << 8)) << ((j & 1) * 16);
   };
 
@@ -732,6 +832,11 @@ __global__ void __launch_bounds__(128)
         float x1 = f.y * 0.25f;
         float y0 = x0 * hc_sigmoid_f(x0);
         float y1 = x1 * hc_sigmoid_f(x1);
+        if (chan_shift) {  // the scan above subtracted it; keep both passes
+                           // equal
+          y0 -= chan_shift[(i << 3) + 2 * j];
+          y1 -= chan_shift[(i << 3) + 2 * j + 1];
+        }
         quant_store(p, j, y0, y1);
       }
       row_out[i] = make_uint2(p[0], p[1]);
@@ -745,8 +850,8 @@ __global__ void __launch_bounds__(256) hc_up_mix_prefill_i8_k(
     const int8_t* __restrict__ lora_i8, const float* __restrict__ lora_scale,
     const float* __restrict__ lora_base, const int8_t* __restrict__ w_up_i8,
     const int32_t* __restrict__ w_colsum,
-    const _Float16* __restrict__ w_up_scale, const half* __restrict__ xn,
-    half* __restrict__ out, int M, int H, int R) {
+    const _Float16* __restrict__ w_up_scale, const float* __restrict__ bias,
+    const half* __restrict__ xn, half* __restrict__ out, int M, int H, int R) {
   constexpr int kHC = 4;
   constexpr int kThreads = 256;
   constexpr int TY = 16, TM = 8, HH = 2;
@@ -876,10 +981,13 @@ __global__ void __launch_bounds__(256) hc_up_mix_prefill_i8_k(
     for (int c = 0; c < kHC; ++c) {
       const float2 xv =
           __half22float2(*reinterpret_cast<const half2*>(xr + c * H));
+      // `bias` carries the exact term z W^T of the activation shift.
       const float g0 =
-          (static_cast<float>(acc[i][c][0]) * asc + ab * cs[c][0]) * wsc[c][0];
+          (static_cast<float>(acc[i][c][0]) * asc + ab * cs[c][0]) * wsc[c][0] +
+          (bias ? bias[c * H + h + 0] : 0.0f);
       const float g1 =
-          (static_cast<float>(acc[i][c][1]) * asc + ab * cs[c][1]) * wsc[c][1];
+          (static_cast<float>(acc[i][c][1]) * asc + ab * cs[c][1]) * wsc[c][1] +
+          (bias ? bias[c * H + h + 1] : 0.0f);
       mix0 += hc_sigmoid_f(g0) * xv.x;
       mix1 += hc_sigmoid_f(g1) * xv.y;
     }
@@ -891,13 +999,13 @@ __global__ void __launch_bounds__(256) hc_up_mix_prefill_i8_k(
 #else  // non-RDNA2 device pass: signature parity, empty body.
 
 __global__ void __launch_bounds__(128)
-    hc_silu_quant_k(const _Float16*, int, int8_t*, float*, float*, int, int,
-                    bool) {}
+    hc_silu_quant_k(const _Float16*, int, int8_t*, float*, float*, const float*,
+                    int, int, bool, int) {}
 
 __global__ void __launch_bounds__(256)
     hc_up_mix_prefill_i8_k(const int8_t*, const float*, const float*,
                            const int8_t*, const int32_t*, const _Float16*,
-                           const half*, half*, int, int, int) {}
+                           const float*, const half*, half*, int, int, int) {}
 
 #endif  // __HIP__RDNA2_W8A8__ || !__HIP_DEVICE_COMPILE__
 
@@ -907,7 +1015,9 @@ __global__ void __launch_bounds__(256)
 at::Tensor rdna_hc_up_gate_mix_prefill_i8(
     const at::Tensor& dai, const at::Tensor& w_up_i8,
     const at::Tensor& w_up_scale, const at::Tensor& xn, int64_t lora_rank,
-    int64_t hc_count, const std::optional<at::Tensor>& w_colsum, bool asym) {
+    int64_t hc_count, const std::optional<at::Tensor>& w_colsum, bool asym,
+    const std::optional<at::Tensor>& shift,
+    const std::optional<at::Tensor>& bias, int64_t rot) {
   TORCH_CHECK(hc_count == 4, "rdna_hc_up_gate_mix_prefill_i8: hc_count == 4");
   TORCH_CHECK(dai.dtype() == torch::kFloat16 && xn.dtype() == torch::kFloat16,
               "rdna_hc_up_gate_mix_prefill_i8: dai and xn must be fp16");
@@ -955,10 +1065,30 @@ at::Tensor rdna_hc_up_gate_mix_prefill_i8(
   float* lsc_ptr = lora_scale.data_ptr<float>();
   float* lbase_ptr = lsc_ptr + M;
 
+  const float* shift_ptr = nullptr;
+  at::Tensor shift_c;
+  if (shift.has_value() && shift->defined()) {
+    TORCH_CHECK(shift->dtype() == torch::kFloat32 && shift->numel() == R,
+                "rdna_hc_up_gate_mix_prefill_i8: shift must be fp32 [R]");
+    shift_c = shift->contiguous();
+    shift_ptr = shift_c.data_ptr<float>();
+  }
+  const float* bias_ptr = nullptr;
+  at::Tensor bias_c;
+  if (bias.has_value() && bias->defined()) {
+    TORCH_CHECK(bias->dtype() == torch::kFloat32 && bias->numel() == N,
+                "rdna_hc_up_gate_mix_prefill_i8: bias must be fp32 [N]");
+    bias_c = bias->contiguous();
+    bias_ptr = bias_c.data_ptr<float>();
+  }
+  const int rot_mode = (rot == 64) ? 1 : ((rot == 65) ? 2 : 0);
+  TORCH_CHECK(rot == 0 || (rot_mode > 0 && R % 64 == 0 && R <= 1024),
+              "rdna_hc_up_gate_mix_prefill_i8: rot must be 0, 64 or 65 with "
+              "R%64==0 and R<=1024");
   hc_silu_quant_k<<<dim3(static_cast<unsigned>(M)), dim3(128), 0, stream>>>(
       reinterpret_cast<const _Float16*>(dai.data_ptr()),
       static_cast<int>(ld_dai), lora_i8.data_ptr<int8_t>(), lsc_ptr, lbase_ptr,
-      static_cast<int>(M), static_cast<int>(R), asym);
+      shift_ptr, static_cast<int>(M), static_cast<int>(R), asym, rot_mode);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 
   const float* mix_lbase = asym ? lbase_ptr : nullptr;
@@ -967,7 +1097,7 @@ at::Tensor rdna_hc_up_gate_mix_prefill_i8(
   hc_up_mix_prefill_i8_k<<<grid, dim3(256), 0, stream>>>(
       lora_i8.data_ptr<int8_t>(), lsc_ptr, mix_lbase,
       w_up_i8.data_ptr<int8_t>(), cs_ptr,
-      reinterpret_cast<const _Float16*>(w_up_scale.data_ptr()),
+      reinterpret_cast<const _Float16*>(w_up_scale.data_ptr()), bias_ptr,
       reinterpret_cast<const half*>(xn.data_ptr()),
       reinterpret_cast<half*>(out.data_ptr()), static_cast<int>(M),
       static_cast<int>(H), static_cast<int>(R));

@@ -2085,6 +2085,7 @@ if hasattr(torch.ops, "_rocm_C") and hasattr(torch.ops._rocm_C, "gemm_w8a8_i8_rd
         design: int = -1,
         w_colsum: torch.Tensor | None = None,
         asym: bool = False,
+        shift: torch.Tensor | None = None,
     ) -> torch.Tensor:
         return x.new_empty((x.shape[0], w_i8.shape[0]))
 
@@ -2103,6 +2104,9 @@ if hasattr(torch.ops, "_rocm_C") and hasattr(
         hc_count: int,
         w_colsum: torch.Tensor | None = None,
         asym: bool = False,
+        shift: torch.Tensor | None = None,
+        bias: torch.Tensor | None = None,
+        rot: int = 0,
     ) -> torch.Tensor:
         return xn.new_empty((dai.shape[0], xn.shape[1] // hc_count))
 
@@ -5606,10 +5610,11 @@ def gemm_w8a8_i8_rdna2(
     design: int = -1,
     w_colsum: torch.Tensor | None = None,
     asym: bool = False,
+    shift: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """gfx1030 native W8A8 sdot4 dense prefill GEMM (per-channel int8 w)."""
     return torch.ops._rocm_C.gemm_w8a8_i8_rdna2(
-        x, w_i8, w_scale, bias, design, w_colsum, asym
+        x, w_i8, w_scale, bias, design, w_colsum, asym, shift
     )
 
 
@@ -5622,10 +5627,23 @@ def rdna_hc_up_gate_mix_prefill_i8(
     hc_count: int,
     w_colsum: torch.Tensor | None = None,
     asym: bool = False,
+    shift: torch.Tensor | None = None,
+    bias: torch.Tensor | None = None,
+    rot: int = 0,
 ) -> torch.Tensor:
     """gfx1030 native W8A8 sdot4 HC up-GEMM + sigmoid + gated mean."""
     return torch.ops._rocm_C.rdna_hc_up_gate_mix_prefill_i8(
-        dai, w_up_i8, w_up_scale, xn, lora_rank, hc_count, w_colsum, asym
+        dai,
+        w_up_i8,
+        w_up_scale,
+        xn,
+        lora_rank,
+        hc_count,
+        w_colsum,
+        asym,
+        shift,
+        bias,
+        rot,
     )
 
 

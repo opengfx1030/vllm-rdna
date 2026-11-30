@@ -36,6 +36,7 @@ from vllm.logger import init_logger
 # lazy imports at the call sites -> "'_OpNamespace' 'vllm' object has no attribute
 # 'rdna_hc_mix'" (2026-08-30). Importing the module is what registers the ops.
 from vllm.model_executor.layers import rdna_ops  # noqa: F401
+from vllm.model_executor.layers import rdna_w8a8_rot as rdna_rot
 
 logger = init_logger(__name__)
 
@@ -200,16 +201,36 @@ def make_shadow(layer: torch.nn.Module) -> None:
     # Row chunks with the same per-element math: the whole-matrix fp16/fp32
     # temporaries peaked at ~6 GiB for a vocab-sized weight (2.4 GiB for one
     # fp32 copy), more than a full TP1 x PP3 stage has left.
+    prefix = getattr(layer, "prefix", "")
+    rot = rdna_rot.enabled(prefix, k)
     scale = torch.empty(n, dtype=torch.float32, device=w.device)
     q = torch.empty((n, k), dtype=torch.int8, device=w.device)
+    if rot:
+        # Second int8 copy in the rotated basis (see rdna_w8a8_rot). Only the
+        # HC prefill up-GEMM reads it; decode keeps the unrotated weight.
+        q_rot = torch.empty_like(q)
+        scale_rot = torch.empty_like(scale)
     rows = max(1, (64 << 20) // (k * 4))
     for i in range(0, n, rows):
-        wi = w[i : i + rows]
-        si = wi.abs().amax(dim=1).float().clamp_min(1e-8) / 127.0
+        wi = w[i : i + rows].float()
+        si = wi.abs().amax(dim=1).clamp_min(1e-8) / 127.0
         scale[i : i + rows] = si
-        q[i : i + rows] = torch.round(wi.float() / si[:, None]).clamp_(-127, 127)
+        q[i : i + rows] = torch.round(wi / si[:, None]).clamp_(-127, 127)
+        if rot:
+            wr = rdna_rot.rotate(wi)
+            sr = wr.abs().amax(dim=1).clamp_min(1e-8) / 127.0
+            scale_rot[i : i + rows] = sr
+            q_rot[i : i + rows] = torch.round(wr / sr[:, None]).clamp_(-127, 127)
     layer.weight_i8 = q
     layer.weight_i8_scale = scale.to(torch.float16).contiguous()
+    rdna_rot.register_key(q, prefix)
+    if rot:
+        rdna_rot.register(
+            prefix,
+            q_rot,
+            scale_rot.to(torch.float16).contiguous(),
+            q_rot.sum(dim=1, dtype=torch.int32),
+        )
     # Per-output-column int8 sum, consumed by the asymmetric W8A8 prefill
     # quantizer to add the activation zero-point term back (int32 [N]).
     layer.weight_i8_colsum = q.sum(dim=1, dtype=torch.int32)
