@@ -656,17 +656,21 @@ __device__ __forceinline__ void h64_rotate(float y[8], int lane8) {
 // Fused silu(dai / HC) + per-token symmetric int8 quantization.
 // 1 block of 128 threads per row m. R must be a multiple of 64.
 // Fast single-pass path when R <= 1024 (<= 1 uint4/thread kept in regs).
-// rot_mode: 0=none, 1=plain H64, 2=sign-flipped D*H64 + cross-block Householder.
-__global__ void __launch_bounds__(128) hc_silu_quant_k(
-    const _Float16* __restrict__ dai, int ld_dai, int8_t* __restrict__ lora_i8,
-    float* __restrict__ lora_scale, float* __restrict__ lora_base,
-    const float* __restrict__ chan_shift, int M, int R, bool asym,
-    int rot_mode) {
+// rot_mode: 0=none, 1=plain H64, 2=sign-flipped D*H64 + cross-block
+// Householder.
+__global__ void __launch_bounds__(128)
+    hc_silu_quant_k(const _Float16* __restrict__ dai, int ld_dai,
+                    int8_t* __restrict__ lora_i8,
+                    float* __restrict__ lora_scale,
+                    float* __restrict__ lora_base,
+                    const float* __restrict__ chan_shift, int M, int R,
+                    bool asym, int rot_mode) {
   const int m = blockIdx.x;
   if (m >= M) return;
   const int tid = threadIdx.x;
   const int nvec = R >> 3;  // 8 fp16 = 16 bytes
-  const int nblk = R >> 6;  // number of 64-channel blocks (<= 16 in single_pass)
+  const int nblk =
+      R >> 6;  // number of 64-channel blocks (<= 16 in single_pass)
   const _Float16* row_in = dai + (int64_t)m * ld_dai;
   uint2* row_out = reinterpret_cast<uint2*>(lora_i8 + (int64_t)m * R);
 

@@ -2106,8 +2106,7 @@ if hasattr(torch.ops, "_rocm_C") and hasattr(
         asym: bool = False,
         shift: torch.Tensor | None = None,
         bias: torch.Tensor | None = None,
-        group: int = 0,
-        g_colsum: torch.Tensor | None = None,
+        rot: int = 0,
     ) -> torch.Tensor:
         return xn.new_empty((dai.shape[0], xn.shape[1] // hc_count))
 
