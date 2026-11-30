@@ -16,7 +16,12 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
     BatchExecutionDescriptor,
     CudaGraphManager,
 )
-from vllm.v1.worker.ubatch_utils import check_ubatch_thresholds, get_num_ubatches
+from vllm.v1.worker.ubatch_utils import (
+    check_ubatch_thresholds,
+    get_num_ubatches,
+    is_last_ubatch_empty,
+    rdna_tp_dbo_enabled,
+)
 
 
 @dataclass(frozen=True)
@@ -315,6 +320,19 @@ def dispatch_cg_and_sync_dp(
         )
 
     if dp_size == 1:
+        if (
+            allow_ubatching
+            and parallel_config is not None
+            and not need_eager
+            and not uniform_decode
+            and batch_desc.cg_mode != CUDAGraphMode.FULL
+            and rdna_tp_dbo_enabled(parallel_config)
+            and check_ubatch_thresholds(
+                parallel_config, num_tokens, uniform_decode=False
+            )
+            and not is_last_ubatch_empty(num_tokens, num_tokens, 2)
+        ):
+            return replace(batch_desc, cg_mode=CUDAGraphMode.NONE, num_ubatches=2), None
         return batch_desc, None
 
     if dp_sync_state is not None:

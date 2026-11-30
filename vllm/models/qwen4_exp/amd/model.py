@@ -75,8 +75,10 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.sequence import IntermediateTensors
 from vllm.tokenizers.registry import cached_tokenizer_from_config
+from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.worker.ubatching import dbo_current_ubatch_token_offset
 
 from ..common.hyperconnection import is_hc_sequence_parallel_enabled
 from . import mono_decode_rdna2
@@ -91,6 +93,21 @@ logger = init_logger(__name__)
 # Transformers v5.18 renamed `qwen_sparse_attention` to `indexed_attention`
 # TODO: Delete qwen_... once Transformers 5.18.0 is the minimum required version.
 _QSA_LAYER_TYPES = ("qwen_sparse_attention", "indexed_attention")
+
+
+def _qwen4_exp_store_mtp_hidden(dst: torch.Tensor, src: torch.Tensor) -> None:
+    """Write ``multi_hidden`` into ``_mtp_hidden_buffer`` at the active DBO offset."""
+    off = dbo_current_ubatch_token_offset()
+    dst[off : off + src.shape[0]].copy_(src)
+
+
+# Keep offset resolution opaque to Dynamo so compiled graphs evaluate the active
+# microbatch offset at runtime instead of specializing it to 0 at trace time.
+direct_register_custom_op(
+    op_name="qwen4_exp_store_mtp_hidden",
+    op_func=_qwen4_exp_store_mtp_hidden,
+    mutates_args=["dst"],
+)
 
 
 def without_modelopt_fp4(
@@ -695,8 +712,9 @@ class Qwen4ExpModel(nn.Module):
             # Capture the pre-final-mixer multi-stream hidden state
             # [T, hc_count*H] for the MTP drafter (zero extra compute:
             # this tensor is needed by the final mixer regardless).
-            num_tokens = multi_hidden.shape[0]
-            self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
+            torch.ops.vllm.qwen4_exp_store_mtp_hidden(
+                self._mtp_hidden_buffer, multi_hidden
+            )
         if self.aux_hidden_state_layers:
             if len(aux_hidden_states) != len(self.aux_hidden_state_layers):
                 raise RuntimeError("Qwen4Exp DFlash auxiliary layers were not captured")

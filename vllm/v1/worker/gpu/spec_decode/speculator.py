@@ -43,6 +43,7 @@ from vllm.v1.worker.gpu.spec_decode.acceptance_estimator import (
     OnlineAcceptanceEstimator,
 )
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
+from vllm.v1.worker.ubatch_utils import rdna_tp_dbo_enabled
 from vllm.v1.worker.utils import AttentionGroup
 
 if TYPE_CHECKING:
@@ -206,7 +207,9 @@ class DraftModelSpeculator(BaseSpeculator):
         self.dp_size = vllm_config.parallel_config.data_parallel_size
         self.dp_rank = vllm_config.parallel_config.data_parallel_rank
         self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size
-        if vllm_config.parallel_config.use_ubatching:
+        if vllm_config.parallel_config.use_ubatching or rdna_tp_dbo_enabled(
+            vllm_config.parallel_config
+        ):
             # A microbatched target forward builds only per-microbatch metadata.
             self.can_reuse_target_attn_metadata = False
 
