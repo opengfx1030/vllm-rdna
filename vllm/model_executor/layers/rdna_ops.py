@@ -631,7 +631,8 @@ def _rdna_hc_combine_mix(
         and residual.dtype == torch.float16
         and residual.is_contiguous()
         and prev_block_output.is_contiguous()
-        and prev_injection.is_contiguous()
+        and prev_injection.dim() == 2
+        and prev_injection.stride(1) == 1
         and norm_weight.is_contiguous()
         and hc_count == 4
         and residual.size(-1) == 10240

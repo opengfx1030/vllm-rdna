@@ -712,7 +712,8 @@ __global__ void __launch_bounds__(256) hc_combine_norm_quant_4x2560_kernel(
     const half* __restrict__ inj_in, const half* __restrict__ w_in,
     const float* __restrict__ chan_shift, half* __restrict__ out,
     half* __restrict__ y, int8_t* __restrict__ y_i8, float* __restrict__ y_scale,
-    float* __restrict__ y_base, int W_SHARED, float EPS, bool asym) {
+    float* __restrict__ y_base, int inj_stride, int W_SHARED, float EPS,
+    bool asym) {
   constexpr int HC = 4;
   constexpr int HC_DIM = 2560;
   constexpr int DIM = HC * HC_DIM;  // 10240
@@ -734,7 +735,7 @@ __global__ void __launch_bounds__(256) hc_combine_norm_quant_4x2560_kernel(
   const half* w_row = W_SHARED ? w_in : (w_in + (size_t)s * HC_DIM);
   uint2* qrow = reinterpret_cast<uint2*>(y_i8 + base);
 
-  const float iv = __half2float(inj_in[row * HC + s]) * 0.25f;
+  const float iv = __half2float(inj_in[row * (long)inj_stride + s]) * 0.25f;
   const float inj_scale = 2.f / (1.f + __expf(-iv));
 
   uint4 reg[5];
@@ -891,7 +892,9 @@ void hc_combine_norm_quant(const at::Tensor& residual,
   TORCH_CHECK(
       block_output.scalar_type() == at::kHalf && block_output.is_contiguous(),
       "block_output");
-  TORCH_CHECK(inj.scalar_type() == at::kHalf && inj.is_contiguous(), "inj");
+  TORCH_CHECK(
+      inj.scalar_type() == at::kHalf && inj.dim() == 2 && inj.stride(1) == 1,
+      "inj");
   TORCH_CHECK(
       norm_weight.scalar_type() == at::kHalf && norm_weight.is_contiguous(),
       "norm_weight");
@@ -925,8 +928,8 @@ void hc_combine_norm_quant(const at::Tensor& residual,
       reinterpret_cast<const half*>(norm_weight.const_data_ptr()), shift_ptr,
       reinterpret_cast<half*>(out.mutable_data_ptr()),
       reinterpret_cast<half*>(y.mutable_data_ptr()), y_i8.data_ptr<int8_t>(),
-      y_scale.data_ptr<float>(), y_base.data_ptr<float>(), W_SHARED, (float)eps,
-      asym);
+      y_scale.data_ptr<float>(), y_base.data_ptr<float>(), (int)inj.stride(0),
+      W_SHARED, (float)eps, asym);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
