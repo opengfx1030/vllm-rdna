@@ -1398,6 +1398,7 @@ def moe_w4a8_gemm_rdna2(
     output_topk: int = 0,
     use_v2_format: bool = False,
     fp32_accum: bool | None = None,
+    fused_silu_mul: bool = False,
 ) -> None:
     if topk_weights.dtype != torch.float32:
         topk_weights = topk_weights.float()
@@ -1419,6 +1420,7 @@ def moe_w4a8_gemm_rdna2(
         output_topk,
         use_v2_format,
         fp32_accum,
+        fused_silu_mul,
     )
 
 
@@ -1441,6 +1443,7 @@ if hasattr(torch.ops, "_rocm_C") and hasattr(torch.ops._rocm_C, "moe_w4a8_gemm_r
         output_topk: int = 0,
         use_v2_format: bool = False,
         fp32_accum: bool = True,
+        fused_silu_mul: bool = False,
     ) -> None:
         return
 
@@ -6312,6 +6315,7 @@ def rdna_hc_up_gate_mix_prefill_i8(
     shift: torch.Tensor | None = None,
     bias: torch.Tensor | None = None,
     rot: int = 0,
+    inj_out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """gfx1030 native W8A8 sdot4 HC up-GEMM + sigmoid + gated mean."""
     return torch.ops._rocm_C.rdna_hc_up_gate_mix_prefill_i8(
@@ -6326,6 +6330,7 @@ def rdna_hc_up_gate_mix_prefill_i8(
         shift,
         bias,
         rot,
+        inj_out,
     )
 
 

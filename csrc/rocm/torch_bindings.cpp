@@ -138,7 +138,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "rdna_hc_up_gate_mix_prefill_i8(Tensor dai, Tensor w_up_i8, "
       "Tensor w_up_scale, Tensor xn, int lora_rank, int hc_count, "
       "Tensor? w_colsum=None, bool asym=False, Tensor? shift=None, "
-      "Tensor? bias=None, int rot=0) -> Tensor");
+      "Tensor? bias=None, int rot=0, Tensor(a!)? inj_out=None) -> Tensor");
   rocm_ops.impl("rdna_hc_up_gate_mix_prefill_i8", torch::kCUDA,
                 &rdna_hc_up_gate_mix_prefill_i8);
   rocm_ops.def("se_gate_mul_f16_rdna2(Tensor x, Tensor w_gate, Tensor(a!) out) -> ()");
@@ -618,7 +618,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "Tensor num_tokens_post_padded, "
       "int top_k, int block_size_m, bool mul_topk_weight, "
       "int output_topk=0, bool use_v2_format=False, "
-      "bool fp32_accum=True) -> ()");
+      "bool fp32_accum=True, bool fused_silu_mul=False) -> ()");
   rocm_ops.impl("moe_w4a8_gemm_rdna2", torch::kCUDA, &moe_w4a8_gemm_rdna2);
 
   // W8A16 (INT8 weight + fp16 act) fused MoE kernel for RDNA2.

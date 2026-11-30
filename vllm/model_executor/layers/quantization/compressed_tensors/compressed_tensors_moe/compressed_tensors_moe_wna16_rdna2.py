@@ -766,22 +766,35 @@ def _rdna2_fused_moe(
         # so zero-initializing w1_out is unnecessary; unmapped EP rows are never
         # read by w2 (which iterates sorted_token_ids of local experts only).
         w1_direct_store = w4a8 and _w4a8_single_k_block(block_size_m, hidden_size)
+        fused_w2_silu = (
+            w4a8
+            and activation == MoEActivation.SILU
+            and not _DETERMINISTIC
+            and routed_accumulator is None
+            and block_size_m in (4, 8, 16)
+            and layer.w2_weight_scale.shape[1] * 32 == intermediate_size
+            and os.environ.get("VLLM_RDNA_W4A8_FUSED_SILU", "1") != "0"
+        )
         if total_tokens <= layer.rdna2_w1_buf.shape[0]:
             w1_out = layer.rdna2_w1_buf[:total_tokens]
             if not w1_direct_store:
                 w1_out.zero_()
-            act_out = layer.rdna2_act_buf[:total_tokens]
+            act_out = None if fused_w2_silu else layer.rdna2_act_buf[:total_tokens]
         else:
             w1_out = (
                 torch.empty(total_tokens, N_gate_up, dtype=dtype, device=device)
                 if w1_direct_store
                 else torch.zeros(total_tokens, N_gate_up, dtype=dtype, device=device)
             )
-            act_out = torch.empty(
-                total_tokens,
-                intermediate_size,
-                dtype=dtype,
-                device=device,
+            act_out = (
+                None
+                if fused_w2_silu
+                else torch.empty(
+                    total_tokens,
+                    intermediate_size,
+                    dtype=dtype,
+                    device=device,
+                )
             )
 
     # --- topk weights (pre-cast to float32 for kernel) ---
@@ -831,12 +844,14 @@ def _rdna2_fused_moe(
         ops.moe_fixedpoint_to_half_rdna2(w1_accumulator, w1_out)
 
     # --- Activation (silu_and_mul etc.) ---
-    apply_moe_activation(activation, act_out, w1_out)
+    if act_out is not None:
+        apply_moe_activation(activation, act_out, w1_out)
 
     if w4a8 and _DETERMINISTIC:
         # output_topk=0 stores row token * top_k + k (the single K block needs
         # no atomics); moe_sum then adds a token's local experts in k order.
         # Rows of experts on other ranks are neither written nor read.
+        assert act_out is not None
         expert_rows = torch.empty(total_tokens, hidden_size, dtype=dtype, device=device)
         ops.moe_w4a8_gemm_rdna2(
             act_out,
@@ -873,7 +888,7 @@ def _rdna2_fused_moe(
         )
     if w4a8:
         ops.moe_w4a8_gemm_rdna2(
-            act_out,
+            w1_out if act_out is None else act_out,
             out,
             layer.w2_weight_packed,
             layer.w2_weight_scale,
@@ -887,8 +902,10 @@ def _rdna2_fused_moe(
             not apply_router_weight_on_input,
             output_topk=top_k,
             use_v2_format=zero_v2,
+            fused_silu_mul=(act_out is None),
         )
     else:
+        assert act_out is not None
         ops.moe_gptq_gemm_rdna2(
             act_out,
             out,
