@@ -2633,6 +2633,32 @@ if hasattr(torch.ops, "_rocm_C") and hasattr(
 
 
 if hasattr(torch.ops, "_rocm_C") and hasattr(
+    torch.ops._rocm_C, "se_gate_mul_f16_rdna2"
+):
+
+    @register_fake("_rocm_C::se_gate_mul_f16_rdna2")
+    def _se_gate_mul_f16_rdna2_fake(
+        x: torch.Tensor,
+        w_gate: torch.Tensor,
+        out: torch.Tensor,
+    ) -> None:
+        return None
+
+
+if hasattr(torch.ops, "_rocm_C") and hasattr(
+    torch.ops._rocm_C, "gemm_skinny_n_f16_rdna2"
+):
+
+    @register_fake("_rocm_C::gemm_skinny_n_f16_rdna2")
+    def _gemm_skinny_n_f16_rdna2_fake(
+        x: torch.Tensor,
+        w: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return x.new_empty((x.shape[0], w.shape[0]))
+
+
+if hasattr(torch.ops, "_rocm_C") and hasattr(
     torch.ops._rocm_C, "rdna_hint_flex_gemv2_rdna2"
 ):
 
@@ -6230,6 +6256,24 @@ def rdna_hc_up_gate_mix_prefill_i8(
         bias,
         rot,
     )
+
+
+def se_gate_mul_f16_rdna2(
+    x: torch.Tensor,
+    w_gate: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    """gfx1030 fused in-place out[m] *= sigmoid(dot(x[m], w_gate))."""
+    torch.ops._rocm_C.se_gate_mul_f16_rdna2(x, w_gate, out)
+
+
+def gemm_skinny_n_f16_rdna2(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """gfx1030 exact fp16 v_dot2 GEMM for skinny N (1..32) and K % 64 == 0."""
+    return torch.ops._rocm_C.gemm_skinny_n_f16_rdna2(x, w, bias)
 
 
 def rdna_gemv_act(

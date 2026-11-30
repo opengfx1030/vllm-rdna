@@ -314,6 +314,73 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
+    def supports_prefill_prune(self) -> bool:
+        if (
+            self.num_mtp_layers != 1
+            or self.use_hc_sequence_parallel
+            or get_pp_group().world_size > 1
+        ):
+            return False
+        layer = self.layers[0]
+        return (
+            not layer.use_sequence_parallel
+            and getattr(layer, "self_attn", None) is not None
+            and hasattr(layer.self_attn, "forward_prefill_pruned")
+            and getattr(layer.self_attn.impl, "octave_fmt", None) is None
+        )
+
+    def forward_prefill_pruned(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        keep_indices: torch.Tensor,
+        inputs_embeds: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Bit-exact MTP prefill: update KV/indexer for all tokens, run QSA/MLP only on keep_indices."""
+        hc_count = self.hc_count
+        hidden_size = self.hidden_size
+        if inputs_embeds is None:
+            assert input_ids is not None
+            inputs_embeds = self.embed_input_ids(input_ids)
+        inputs_embeds = self.pre_fc_norm_embedding(inputs_embeds)
+        inputs_embeds = self.fc_embedding(inputs_embeds)
+
+        num_tokens = hidden_states.shape[0]
+        hidden_states = hidden_states.view(num_tokens, hc_count, hidden_size)
+        hidden_states = self.pre_fc_norm_hidden(hidden_states.flatten(-2)).view(
+            num_tokens, hc_count, hidden_size
+        )
+        hidden_states = self.fc_hidden(hidden_states)
+        hidden_states = (inputs_embeds.unsqueeze(-2) + hidden_states).flatten(-2)
+
+        layer = self.layers[0]
+        hidden_states, block_input, injection = layer.attn_hyper_connection.mix(
+            hidden_states
+        )
+        attn_out_sub = layer.self_attn.forward_prefill_pruned(
+            positions=positions,
+            hidden_states=block_input,
+            keep_indices=keep_indices,
+        )
+        if keep_indices.numel() == 0:
+            return (
+                hidden_states.new_empty((0, hidden_size)),
+                hidden_states.new_empty((0, hc_count * hidden_size)),
+            )
+
+        idx_l = keep_indices.to(torch.long)
+        hs_sub = hidden_states.index_select(0, idx_l)
+        inj_sub = injection.index_select(0, idx_l)
+        hs_sub, mlp_in_sub, inj_sub = layer.mlp_hyper_connection.combine_and_mix(
+            hs_sub, attn_out_sub, inj_sub
+        )
+        mlp_out_sub = layer.mlp(mlp_in_sub)
+        multi_hidden, sample_hidden, _ = self.hyper_connection_mixer.combine_and_mix(
+            hs_sub, mlp_out_sub, inj_sub
+        )
+        return sample_hidden, multi_hidden
+
     def forward(
         self,
         input_ids: torch.Tensor | None,
@@ -486,6 +553,25 @@ class Qwen4ExpMTP(
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
+
+    def supports_prefill_prune(self) -> bool:
+        return self.model.supports_prefill_prune()
+
+    def forward_prefill_pruned(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        keep_indices: torch.Tensor,
+        inputs_embeds: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.model.forward_prefill_pruned(
+            input_ids=input_ids,
+            positions=positions,
+            hidden_states=hidden_states,
+            keep_indices=keep_indices,
+            inputs_embeds=inputs_embeds,
+        )
 
     def forward(
         self,

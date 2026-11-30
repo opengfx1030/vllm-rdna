@@ -762,16 +762,20 @@ def _rdna2_fused_moe(
         )
 
         # --- Reuse pre-allocated buffers when possible ---
+        # Whole-K v2 W4A8 writes every active w1_out row directly (no atomicAdd),
+        # so zero-initializing w1_out is unnecessary; unmapped EP rows are never
+        # read by w2 (which iterates sorted_token_ids of local experts only).
+        w1_direct_store = w4a8 and _w4a8_single_k_block(block_size_m, hidden_size)
         if total_tokens <= layer.rdna2_w1_buf.shape[0]:
             w1_out = layer.rdna2_w1_buf[:total_tokens]
-            w1_out.zero_()
+            if not w1_direct_store:
+                w1_out.zero_()
             act_out = layer.rdna2_act_buf[:total_tokens]
         else:
-            w1_out = torch.zeros(
-                total_tokens,
-                N_gate_up,
-                dtype=dtype,
-                device=device,
+            w1_out = (
+                torch.empty(total_tokens, N_gate_up, dtype=dtype, device=device)
+                if w1_direct_store
+                else torch.zeros(total_tokens, N_gate_up, dtype=dtype, device=device)
             )
             act_out = torch.empty(
                 total_tokens,

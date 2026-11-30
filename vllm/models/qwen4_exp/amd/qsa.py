@@ -428,10 +428,10 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
         """Run sparse attention over the owner's indexer-selected K/V rows."""
         num_tokens = attn_metadata.num_actual_tokens
         from .ops import qsa as _qsa_ops
+        from .ops import qsa_rdna2 as _qsa_rdna2
 
-        if _qsa_ops.MONO_QSA:
-            # MonoKernel QSA: the sparse kernel writes every live row; only
-            # padding needs zeros
+        if _qsa_ops.MONO_QSA or _qsa_rdna2.qsa_use_rdna2(query.dtype):
+            # MonoKernel / HIP RDNA2 QSA writes every live row; only padding needs zeros
             if output.shape[0] > num_tokens:
                 output[num_tokens:].zero_()
         else:
@@ -980,6 +980,101 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             flat_output = flat_output * torch.sigmoid(gate)
         output, _ = self.o_proj(flat_output)
         return output
+
+    def forward_prefill_pruned(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        keep_indices: torch.Tensor,
+    ) -> torch.Tensor:
+        """Update KV + indexer caches for all tokens, attend only on keep_indices."""
+        qkv, _ = self.qkv_proj(hidden_states)
+        num_tokens = hidden_states.shape[0]
+        metadata = get_forward_context().attn_metadata
+        if isinstance(metadata, list):
+            metadata = metadata[0]
+        if not isinstance(metadata, dict):
+            return hidden_states.new_zeros((keep_indices.numel(), self.hidden_size))
+        main_metadata = cast(Qwen4ExpQSAMetadata, metadata[self.layer_name])
+        if self.kv_cache.numel() == 0:
+            raise RuntimeError("QSA main K/V cache is not bound")
+        num_actual = main_metadata.num_actual_tokens
+        indexer_metadata = cast(
+            QSAIndexerMetadata,
+            metadata[self.indexer.raw_key_cache.prefix],
+        )
+
+        gate: torch.Tensor | None = None
+        query: torch.Tensor | None = None
+        if self.use_fused_qsa_prepare:
+            gate = qkv.new_empty(num_tokens, self.num_heads, self.head_dim)
+            selected, main_outputs = self.indexer(
+                hidden_states,
+                positions,
+                self.topk_indices_buffer[:num_actual],
+                attn=self,
+                qkv=qkv,
+                slot_mapping=main_metadata.slot_mapping,
+                gate_out=gate,
+                keep_indices=keep_indices,
+            )
+            assert main_outputs is not None
+            query, _ = main_outputs
+        else:
+            q, k, v, gate = self._project_qkv_gate(qkv, positions)
+            query = q.view(num_tokens, self.num_heads, self.head_dim)
+            key = k.view(num_tokens, self.num_kv_heads, self.head_dim)
+            value = v.view(num_tokens, self.num_kv_heads, self.head_dim)
+            selected, _ = self.indexer(
+                hidden_states,
+                positions,
+                self.topk_indices_buffer[:num_actual],
+                attn=self,
+                keep_indices=keep_indices,
+            )
+            self.impl.do_kv_cache_update(
+                self,
+                key,
+                value,
+                self.kv_cache,
+                main_metadata.slot_mapping,
+            )
+
+        k_keep = keep_indices.numel()
+        if k_keep == 0:
+            return hidden_states.new_empty((0, self.hidden_size))
+
+        idx_l = keep_indices.to(torch.long)
+        query_sub = query.index_select(0, idx_l)
+        t2r_sub = indexer_metadata.token_to_req[:num_actual].index_select(0, idx_l)
+        layout = resolve_main_kv_layout(
+            self.kv_cache, self.kv_cache_dtype, self.num_kv_heads, self.head_dim
+        )
+        key_cache, value_cache = layout.key_cache, layout.value_cache
+        if not layout.is_int4 and self.kv_cache_dtype in ("fp8", "fp8_e4m3"):
+            fp8_dtype = current_platform.fp8_dtype()
+            key_cache = key_cache.view(fp8_dtype)
+            value_cache = value_cache.view(fp8_dtype)
+
+        from .ops.qsa import qsa_sparse_paged_attention
+
+        attn_out_sub = torch.empty_like(query_sub)
+        qsa_sparse_paged_attention(
+            query_sub,
+            key_cache,
+            value_cache,
+            selected,
+            main_metadata.block_table,
+            t2r_sub,
+            attn_out_sub,
+            int4_scales=((layout.k_scale, layout.v_scale) if layout.is_int4 else None),
+        )
+        flat_sub = attn_out_sub.view(k_keep, -1)
+        if gate is not None:
+            gate_sub = gate.index_select(0, idx_l).view(k_keep, -1)
+            flat_sub = flat_sub * torch.sigmoid(gate_sub)
+        output_sub, _ = self.o_proj(flat_sub)
+        return output_sub
 
 
 @eager_break_during_capture
