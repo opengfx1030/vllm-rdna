@@ -1112,6 +1112,13 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "Tensor token_to_req, Tensor? out) -> Tensor");
   rocm_ops.impl("qsa_sparse_paged_attention_rdna2", torch::kCUDA,
                 &qsa_sparse_paged_attention_rdna2);
+  rocm_ops.def(
+      "qsa_dense_causal_paged_attention_rdna2(Tensor q, Tensor k_cache, "
+      "Tensor v_cache, Tensor block_table, Tensor query_start_loc, "
+      "Tensor logical_positions, int max_query_len, "
+      "Tensor? out=None) -> Tensor");
+  rocm_ops.impl("qsa_dense_causal_paged_attention_rdna2", torch::kCUDA,
+                &qsa_dense_causal_paged_attention_rdna2);
 
   // Packed INT4 + FP16 block-scale main KV cache. The scale views alias the
   // tail of the same physical records as the payload views.

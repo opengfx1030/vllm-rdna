@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import replace
 from typing import ClassVar, NamedTuple, cast
 
@@ -786,6 +787,60 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         )
         if indexer_metadata.num_actual_tokens != num_tokens:
             raise RuntimeError("QSA main and side metadata token counts disagree")
+        from .ops import qsa_rdna2 as _qsa_rdna2
+
+        use_dense_causal = (
+            os.environ.get("VLLM_RDNA_QSA_DENSE_CAUSAL", "1") != "0"
+            and num_tokens >= 64
+            and self.head_dim == 256
+            and indexer_metadata.max_seq_len <= self.indexer.token_topk
+            and not getattr(self, "is_draft_layer", False)
+            and self.impl.octave_fmt is None
+            and self.kv_cache_dtype in ("auto", "float16", "fp16")
+            and _qsa_rdna2.qsa_use_rdna2(hidden_states.dtype)
+            and hasattr(torch.ops._rocm_C, "qsa_dense_causal_paged_attention_rdna2")
+        )
+        if use_dense_causal:
+            # All tokens attend causally to 0..pos (<= token_topk), so top-k
+            # selection is exact identity; keep_indices=empty skips mqa/expand
+            # while still populating KV + compressed indexer caches.
+            empty_idx = positions.new_empty((0,), dtype=torch.int32)
+            _, main_outputs = self.indexer(
+                hidden_states,
+                positions,
+                self.topk_indices_buffer[:num_tokens],
+                attn=self,
+                qkv=qkv,
+                slot_mapping=main_metadata.slot_mapping,
+                gate_out=gate,
+                keep_indices=empty_idx,
+            )
+            if main_outputs is None:
+                assert key is not None and value is not None
+                self.impl.do_kv_cache_update(
+                    self, key, value, self.kv_cache, main_metadata.slot_mapping
+                )
+            else:
+                query, _ = main_outputs
+                assert gate is not None
+                gate[num_tokens:].zero_()
+            assert query is not None
+            if output.shape[0] > num_tokens:
+                output[num_tokens:].zero_()
+            layout = resolve_main_kv_layout(
+                self.kv_cache, self.kv_cache_dtype, self.num_kv_heads, self.head_dim
+            )
+            torch.ops._rocm_C.qsa_dense_causal_paged_attention_rdna2(
+                query[:num_tokens],
+                layout.key_cache,
+                layout.value_cache,
+                main_metadata.block_table.to(torch.int32),
+                indexer_metadata.query_start_loc.to(torch.int32),
+                indexer_metadata.logical_positions[:num_tokens].to(torch.int32),
+                int(main_metadata.max_query_len),
+                output[:num_tokens],
+            )
+            return
         selected, main_outputs = self.indexer(
             hidden_states,
             positions,
