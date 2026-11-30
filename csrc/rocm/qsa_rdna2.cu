@@ -2849,19 +2849,22 @@ static torch::Tensor qsa_sparse_paged_attention_rdna2_impl(
         auto* idx_ptr =
             reinterpret_cast<const TIdx*>(logical_indices.const_data_ptr());
 #define QSA_SPARSE_BQ4_LAUNCH(NW)                                            \
-  qsa_sparse_paged_gqa_bq4_kernel<NW, TIdx>                                  \
-      <<<bq4_grid, NW * 32, 0, stream>>>(                                    \
-          reinterpret_cast<const half*>(q.const_data_ptr()),                 \
-          reinterpret_cast<const half*>(k_cache.const_data_ptr()),           \
-          reinterpret_cast<const half*>(v_cache.const_data_ptr()), idx_ptr,  \
-          block_table.const_data_ptr<int32_t>(),                             \
-          token_to_req.const_data_ptr<int32_t>(), out_ptr, q.stride(0),      \
-          q.stride(1), k_cache.stride(0), k_cache.stride(1),                 \
-          k_cache.stride(2), logical_indices.stride(0),                      \
-          block_table.stride(0), result.stride(0), result.stride(1),         \
-          (int)rows, num_cache_blocks, (int)num_requests, (int)topk,         \
-          (int)page_size, (int)page_table_width, (int)group_size,            \
-          (int)num_query_heads)
+  do {                                                                       \
+    qsa_sparse_paged_gqa_bq4_kernel<NW, TIdx>                                \
+        <<<bq4_grid, NW * 32, 0, stream>>>(                                  \
+            reinterpret_cast<const half*>(q.const_data_ptr()),               \
+            reinterpret_cast<const half*>(k_cache.const_data_ptr()),         \
+            reinterpret_cast<const half*>(v_cache.const_data_ptr()),         \
+            idx_ptr, block_table.const_data_ptr<int32_t>(),                  \
+            token_to_req.const_data_ptr<int32_t>(), out_ptr, q.stride(0),    \
+            q.stride(1), k_cache.stride(0), k_cache.stride(1),               \
+            k_cache.stride(2), logical_indices.stride(0),                    \
+            block_table.stride(0), result.stride(0), result.stride(1),       \
+            (int)rows, num_cache_blocks, (int)num_requests, (int)topk,       \
+            (int)page_size, (int)page_table_width, (int)group_size,          \
+            (int)num_query_heads);                                           \
+    C10_CUDA_KERNEL_LAUNCH_CHECK();                                          \
+  } while (0)
         if (group_size == 4) {
           QSA_SPARSE_BQ4_LAUNCH(4);
         } else if (group_size == 6) {
@@ -2876,7 +2879,6 @@ static torch::Tensor qsa_sparse_paged_attention_rdna2_impl(
       } else {
         launch_bq4((int64_t)0);
       }
-      C10_CUDA_KERNEL_LAUNCH_CHECK();
       return result;
     }
   }

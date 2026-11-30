@@ -975,46 +975,28 @@ void moe_w4a8_gemm_rdna2(torch::Tensor a, torch::Tensor c,
     const int blk_thr = std::min<int>(
         256, static_cast<int>(((g_per_row * block_size_m + 31) / 32) * 32));
     const dim3 grid(static_cast<unsigned>(num_token_blocks));
+    auto launch_silu = [&](auto bm_tag) {
+      constexpr int kBM = decltype(bm_tag)::value;
+      mw::moe_w4a8_silu_quant_active_kernel<kBM>
+          <<<grid, dim3(blk_thr), 0, stream>>>(
+              reinterpret_cast<const ex::f16_t*>(a.data_ptr()), a.stride(0),
+              reinterpret_cast<int8_t*>(ws.a_i8.data_ptr()),
+              reinterpret_cast<float*>(ws.a_scale.data_ptr()),
+              reinterpret_cast<int32_t*>(ws.a_sum.data_ptr()),
+              sorted_token_ids.data_ptr<int32_t>(),
+              expert_ids.data_ptr<int32_t>(),
+              num_tokens_post_padded.data_ptr<int32_t>(),
+              static_cast<int>(size_m), static_cast<int>(size_k),
+              static_cast<int>(groups));
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+    };
     if (block_size_m == 4) {
-      mw::moe_w4a8_silu_quant_active_kernel<4>
-          <<<grid, dim3(blk_thr), 0, stream>>>(
-              reinterpret_cast<const ex::f16_t*>(a.data_ptr()), a.stride(0),
-              reinterpret_cast<int8_t*>(ws.a_i8.data_ptr()),
-              reinterpret_cast<float*>(ws.a_scale.data_ptr()),
-              reinterpret_cast<int32_t*>(ws.a_sum.data_ptr()),
-              sorted_token_ids.data_ptr<int32_t>(),
-              expert_ids.data_ptr<int32_t>(),
-              num_tokens_post_padded.data_ptr<int32_t>(),
-              static_cast<int>(size_m), static_cast<int>(size_k),
-              static_cast<int>(groups));
+      launch_silu(std::integral_constant<int, 4>{});
     } else if (block_size_m == 8) {
-      mw::moe_w4a8_silu_quant_active_kernel<8>
-          <<<grid, dim3(blk_thr), 0, stream>>>(
-              reinterpret_cast<const ex::f16_t*>(a.data_ptr()), a.stride(0),
-              reinterpret_cast<int8_t*>(ws.a_i8.data_ptr()),
-              reinterpret_cast<float*>(ws.a_scale.data_ptr()),
-              reinterpret_cast<int32_t*>(ws.a_sum.data_ptr()),
-              sorted_token_ids.data_ptr<int32_t>(),
-              expert_ids.data_ptr<int32_t>(),
-              num_tokens_post_padded.data_ptr<int32_t>(),
-              static_cast<int>(size_m), static_cast<int>(size_k),
-              static_cast<int>(groups));
+      launch_silu(std::integral_constant<int, 8>{});
     } else {
-      mw::moe_w4a8_silu_quant_active_kernel<16>
-          <<<grid, dim3(blk_thr), 0, stream>>>(
-              reinterpret_cast<const ex::f16_t*>(a.data_ptr()), a.stride(0),
-              reinterpret_cast<int8_t*>(ws.a_i8.data_ptr()),
-              reinterpret_cast<float*>(ws.a_scale.data_ptr()),
-              reinterpret_cast<int32_t*>(ws.a_sum.data_ptr()),
-              sorted_token_ids.data_ptr<int32_t>(),
-              expert_ids.data_ptr<int32_t>(),
-              num_tokens_post_padded.data_ptr<int32_t>(),
-              static_cast<int>(size_m), static_cast<int>(size_k),
-              static_cast<int>(groups));
+      launch_silu(std::integral_constant<int, 16>{});
     }
-    const hipError_t e = hipGetLastError();
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    TORCH_CHECK(e == hipSuccess, "moe_w4a8_silu_quant_active_kernel failed");
   } else {
     const dim3 grid(
         static_cast<unsigned>((size_m + mw::kMTile - 1) / mw::kMTile));
