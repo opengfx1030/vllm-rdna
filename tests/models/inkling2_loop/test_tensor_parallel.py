@@ -57,6 +57,7 @@ from test_paged_model import (  # noqa: E402
 
 from vllm.models.inkling2_loop.amd import glue as glue_mod  # noqa: E402
 from vllm.models.inkling2_loop.amd import (
+    hi2,  # noqa: E402
     loader,  # noqa: E402
     parallel,  # noqa: E402
 )
@@ -112,12 +113,31 @@ def test_real_model_is_supported_at_1_2_4_only():
         parallel.check_supported(cfg, parallel.TensorParallel(size, 0))
     for size, needles in (
         (3, ["8 KV heads"]),
-        (8, ["3 q heads per rank", "MoE intermediate size 1152 / 8"]),
+        (8, ["MoE intermediate size 1152 / 8"]),
     ):
         with pytest.raises(ValueError, match="cannot run with") as err:
             parallel.check_supported(cfg, parallel.TensorParallel(size, 0))
         for needle in needles:
             assert needle in str(err.value)
+        assert "3 q heads per rank" not in str(err.value)
+
+    # HI2 allows K % 8 == 0 per rank (1152 / 8 = 144), unlocking TP=8.
+    parallel.check_supported(
+        cfg,
+        parallel.TensorParallel(8, 0),
+        moe_granule=parallel._MOE_GRANULE_HI2,
+    )
+
+
+def test_hi2_unlocks_tp8_while_stock_refuses_tp8_on_model_init():
+    with pytest.raises(ValueError, match="MoE intermediate size 1152 / 8"):
+        _real_rank(8, 0, fmt="nvfp4")
+
+    lm, _ = _real_rank(8, 0, fmt="hi2")
+    assert lm.model.layers[0].self_attn.num_heads == 3
+    assert lm.model.layers[0].self_attn.num_kv_heads == 1
+    assert lm.model.layers[0].mlp.intermediate_dim == 144
+    assert lm.model.layers[0].mlp.quant_format == "hi2"
 
 
 def test_hidden_size_must_pack_into_the_conv_state():
@@ -830,10 +850,10 @@ def test_tp_fp16_conv_ring_only_rounds_the_history(stable, size, chunk):
 HIP_SHAPE = {"head_dim": 128, "d_rel": 16, "num_heads": 24, "num_kv_heads": 8}
 
 
-@pytest.mark.parametrize("size", [1, 2, 4])
+@pytest.mark.parametrize("size", [1, 2, 4, 8])
 def test_workspace_is_sized_for_the_rank_share(size):
     cfg = text_config(**HIP_SHAPE)
-    ws = glue_mod.Inkling2GlueWorkspace(cfg, 48, "cpu", tp_size=size)
+    ws = glue_mod.Inkling2GlueWorkspace(cfg, 48, "cpu", tp_size=size, hi2=(size == 8))
     inter = cfg.intermediate_size // size
     assert inter == ws.I
     assert ws.f16["gu"].numel() == ws.moe_chunk * ws.K * 2 * inter
@@ -846,8 +866,120 @@ def test_workspace_is_sized_for_the_rank_share(size):
     assert (
         glue_mod.attention_workspace_numel(24 // size, 8 // size) <= ws.attn_ws.numel()
     )
+    sink = ws.segment("sink", 24 // size)
+    assert sink.stride(0) % 2 == 0
+    if size == 8:
+        assert sink.shape == (48, 3)
+        assert sink.stride() == (4, 1)
     with pytest.raises(ValueError, match="not divisible"):
         glue_mod.Inkling2GlueWorkspace(cfg, 48, "cpu", tp_size=3)
+
+
+def _pack_lsb_cpu(codes: torch.Tensor, nbits: int) -> torch.Tensor:
+    per = 32 // nbits
+    n = codes.shape[-1]
+    c = codes.to(torch.int64).reshape(*codes.shape[:-1], n // per, per)
+    shifts = torch.arange(0, 32, nbits, dtype=torch.int64)
+    u = (c << shifts).sum(dim=-1)
+    return torch.where(u >= (1 << 31), u - (1 << 32), u).to(torch.int32)
+
+
+def _make_hi2_stack_cpu(
+    experts: int, parts: int, rows_per_part: int, k: int, *, seed: int
+) -> dict[str, torch.Tensor]:
+    g = torch.Generator(device="cpu").manual_seed(seed)
+    codes_list: list[torch.Tensor] = []
+    co = [0]
+    nb_rows = []
+    po = [0]
+    total_rows = 0
+    # Mix INT2 and INT4 rows (fast on CPU) so both code widths are exercised.
+    nb_choices = torch.tensor([2, 4], dtype=torch.uint8)
+    for _e in range(experts):
+        for _p in range(parts):
+            r_nb = nb_choices[torch.randint(0, 2, (rows_per_part,), generator=g)]
+            nb_rows.append(r_nb)
+            for r in range(rows_per_part):
+                nb = int(r_nb[r])
+                c = torch.randint(0, 1 << nb, (k,), generator=g)
+                w = _pack_lsb_cpu(c, nb)
+                codes_list.append(w)
+                co.append(co[-1] + w.numel())
+            total_rows += rows_per_part
+            po.append(total_rows)
+    return {
+        "codes": torch.cat(codes_list),
+        "code_off": torch.tensor(co, dtype=torch.int32),
+        "row_scale": (0.04 + 0.03 * torch.rand(total_rows, generator=g)).to(
+            torch.float16
+        ),
+        "row_nbits": torch.cat(nb_rows),
+        "part_off": torch.tensor(po, dtype=torch.int32),
+        "col_scale": (0.8 + 0.4 * torch.rand(experts, k, generator=g)).to(
+            torch.float16
+        ),
+    }
+
+
+def test_hi2_slice_stack_tp8_overlap_tiled_cpu():
+    """TP=8 splits inter=1152 into 144/rank; w2 overlaps 128-wide FWHT tiles
+    to K=256."""
+    experts, hidden, inter = 2, 256, 1152
+    local_inter = inter // 8
+    assert local_inter == 144
+    w13 = _make_hi2_stack_cpu(experts, 2, inter, hidden, seed=41)
+    w2 = _make_hi2_stack_cpu(experts, 1, hidden, inter, seed=42)
+
+    g = torch.Generator().manual_seed(9)
+    x = torch.randn(2, hidden, generator=g, dtype=torch.float16) * 0.4
+    topk_ids = torch.tensor([[0, 1], [1, 0]], dtype=torch.int32)
+    topk_w = torch.tensor([[0.6, 0.4], [0.3, 0.7]], dtype=torch.float32)
+
+    full_ref = hi2.reference_moe(
+        x, topk_ids, topk_w, w13, w2, 4.0, 25.0, experts=experts, int3_soa=False
+    )
+    part_sum = torch.zeros_like(full_ref, dtype=torch.float32)
+    for rank in range(8):
+        lo, hi_idx = rank * local_inter, (rank + 1) * local_inter
+        w13_r, col13, act13 = hi2.slice_stack(
+            w13,
+            "w13",
+            parts=2,
+            rows_per_part=inter,
+            k=hidden,
+            lo=lo,
+            hi=hi_idx,
+            experts=experts,
+        )
+        w2_r, col2, act2 = hi2.slice_stack(
+            w2,
+            "w2",
+            parts=1,
+            rows_per_part=hidden,
+            k=inter,
+            lo=lo,
+            hi=hi_idx,
+            experts=experts,
+        )
+        assert (col13, act13) == (0, 0)
+        expected_col2 = (lo // 128) * 128
+        expected_act2 = lo - expected_col2
+        assert (col2, act2, hi2.infer_k(w2_r)) == (expected_col2, expected_act2, 256)
+        part_sum += hi2.reference_moe(
+            x,
+            topk_ids,
+            topk_w,
+            w13_r,
+            w2_r,
+            4.0,
+            25.0,
+            experts=experts,
+            w13_col_off=col13,
+            w2_col_off=col2,
+            w2_act_offset=act2,
+            int3_soa=False,
+        ).float()
+    assert torch.allclose(full_ref.float(), part_sum, atol=3e-2, rtol=3e-2)
 
 
 # ---------------------------------------------------------------------------
@@ -866,7 +998,7 @@ REAL_PAGES = {
 }
 
 
-def _real_rank(size: int, rank: int = 0, drafts: int = 0):
+def _real_rank(size: int, rank: int = 0, drafts: int = 0, fmt: str = "nvfp4"):
     """The model of rank ``rank`` of ``size`` of the real Inkling-2-Mini (meta device)
     and the vLLM config slice it was built with."""
     fake = fake_vllm_config(
@@ -877,7 +1009,7 @@ def _real_rank(size: int, rank: int = 0, drafts: int = 0):
     try:
         with (
             patched(state_mod, "get_current_vllm_config", lambda: fake),
-            patched(loader, "read_expert_formats", lambda m, r, n: ["nvfp4"] * n),
+            patched(loader, "read_expert_formats", lambda m, r, n: [fmt] * n),
             torch.device("meta"),
         ):
             lm = model_mod.Inkling2LoopTextForCausalLM(

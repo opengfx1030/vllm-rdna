@@ -49,8 +49,11 @@ __all__ = [
 ]
 
 #: the MoE expert GEMM kernels need ``K % 32 == 0`` (``w2``'s K is the local
-#: intermediate size, the NVFP4 / MXFP8 scale blocks are 16 / 32 wide)
+#: intermediate size, the NVFP4 / MXFP8 scale blocks are 16 / 32 wide);
+#: HI2 v4 uses 128-tile overlap slicing in ``hi2.slice_stack`` and its GEMMs
+#: require only ``K % 8 == 0`` on the rank's unpadded slice (e.g. 144 at TP=8).
 _MOE_GRANULE = 32
+_MOE_GRANULE_HI2 = 8
 
 
 class TensorParallel:
@@ -178,15 +181,17 @@ def lm_head_shard(
     return lo, per, max(min(lo + per, vocab_size) - lo, 0)
 
 
-def check_supported(cfg, tp: TensorParallel) -> None:
+def check_supported(
+    cfg, tp: TensorParallel, *, moe_granule: int = _MOE_GRANULE
+) -> None:
     """Refuse a tensor-parallel degree the sharding or the kernels cannot serve
     (an error naming every reason, like ``glue.check_kernel_shapes``)."""
     if not tp.enabled:
         return
     problems: list[str] = []
-    for name, nh, nkv in (
-        ("swa", cfg.swa_num_attention_heads, cfg.swa_num_key_value_heads),
-        ("full", cfg.num_attention_heads, cfg.num_key_value_heads),
+    for name, nkv in (
+        ("swa", cfg.swa_num_key_value_heads),
+        ("full", cfg.num_key_value_heads),
     ):
         if nkv % tp.size:
             problems.append(
@@ -194,11 +199,6 @@ def check_supported(cfg, tp: TensorParallel) -> None:
                 "tp must divide it)"
             )
             continue
-        if (nh // tp.size) % 2:
-            problems.append(
-                f"{name} heads {nh}/{nkv} leave {nh // tp.size} q heads per rank "
-                "(the attention kernels need an even count)"
-            )
         width, rest = divmod(cfg.hidden_size, nkv // tp.size)
         if rest or width % 4:
             problems.append(
@@ -207,11 +207,11 @@ def check_supported(cfg, tp: TensorParallel) -> None:
                 "attention / MLP streams head-major)"
             )
     inter = cfg.intermediate_size
-    if inter % (tp.size * _MOE_GRANULE):
+    if inter % (tp.size * moe_granule):
         problems.append(
             f"MoE intermediate size {inter} / {tp.size} is not a multiple of "
-            f"{_MOE_GRANULE} (the expert GEMMs need K % 32 == 0 in the down "
-            "projection)"
+            f"{moe_granule} (the expert GEMMs need K % {moe_granule} == 0 in the "
+            "down projection)"
         )
     if problems:
         raise ValueError(
