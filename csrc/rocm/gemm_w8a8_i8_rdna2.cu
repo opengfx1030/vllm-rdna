@@ -1081,6 +1081,99 @@ void gemm_w8a8_i8_prequant_multiseg_rdna2(const at::Tensor& x_i8_all,
   }
 }
 
+// Pre-quantized entry point (used by W5-B hc_combine_norm_quant_rdna2): skips
+// w8a8_act_quant_per_token_k and runs the exact same INT8 sdot4 GEMM dispatch.
+at::Tensor gemm_w8a8_i8_prequant_act_rdna2(
+    const at::Tensor& a_i8, const at::Tensor& a_scale, const at::Tensor& a_base,
+    const at::Tensor& w_i8, const at::Tensor& w_scale,
+    const std::optional<at::Tensor>& bias, int64_t design,
+    const std::optional<at::Tensor>& w_colsum, bool asym) {
+  TORCH_CHECK(a_i8.is_cuda() && w_i8.is_cuda() && w_scale.is_cuda(),
+              "gemm_w8a8_i8_prequant_act_rdna2: CUDA tensors required");
+  TORCH_CHECK(a_i8.dtype() == torch::kInt8 && w_i8.dtype() == torch::kInt8 &&
+                  w_scale.dtype() == torch::kFloat16,
+              "gemm_w8a8_i8_prequant_act_rdna2: dtype mismatch");
+  TORCH_CHECK(a_i8.dim() == 2 && w_i8.dim() == 2 && w_scale.dim() == 1,
+              "gemm_w8a8_i8_prequant_act_rdna2: rank mismatch");
+  const int64_t M = a_i8.size(0);
+  const int64_t K = a_i8.size(1);
+  const int64_t N = w_i8.size(0);
+  TORCH_CHECK(w_i8.size(1) == K && w_scale.size(0) == N,
+              "gemm_w8a8_i8_prequant_act_rdna2: shape mismatch");
+  TORCH_CHECK(K % 32 == 0,
+              "gemm_w8a8_i8_prequant_act_rdna2: K must be % 32");
+
+  const at::Tensor a_c = a_i8.contiguous();
+  const at::Tensor asc_c = a_scale.contiguous();
+  const at::Tensor ab_c = a_base.contiguous();
+  const at::Tensor w_c = w_i8.contiguous();
+  const at::Tensor s_c = w_scale.contiguous();
+  const _Float16* bias_ptr = nullptr;
+  at::Tensor b_c;
+  if (bias.has_value() && bias->defined()) {
+    b_c = bias->contiguous();
+    bias_ptr = reinterpret_cast<const _Float16*>(b_c.data_ptr());
+  }
+  const int32_t* cs_ptr = nullptr;
+  at::Tensor cs_c;
+  if (asym && w_colsum.has_value() && w_colsum->defined()) {
+    cs_c = w_colsum->contiguous();
+    cs_ptr = cs_c.data_ptr<int32_t>();
+  }
+
+  c10::cuda::CUDAGuard device_guard(a_c.device());
+  hipStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+  at::Tensor out = at::empty({M, N}, w_scale.options());
+  if (M == 0 || N == 0 || K == 0) return out;
+
+  int pick = static_cast<int>(design);
+  if (K % 64 != 0) {
+    pick = 5;
+  } else if (pick < 0) {
+    if (N <= 384 && M >= 512)
+      pick = 3;
+    else if (M <= 256 || N <= 384)
+      pick = 2;
+    else
+      pick = 0;
+  }
+
+  const int8_t* a_ptr = a_c.data_ptr<int8_t>();
+  const float* asc_ptr = asc_c.data_ptr<float>();
+  const float* gemm_abase = asym ? ab_c.data_ptr<float>() : nullptr;
+  const int8_t* w_ptr = w_c.data_ptr<int8_t>();
+  const _Float16* wsc_ptr = reinterpret_cast<const _Float16*>(s_c.data_ptr());
+  _Float16* out_ptr = reinterpret_cast<_Float16*>(out.data_ptr());
+
+  if (pick == 1) {
+    vllm::gemm_w8a8_i8_rdna2::launch_i8<vllm::gemm_w8a8_i8_rdna2::D4_I8>(
+        a_ptr, w_ptr, asc_ptr, gemm_abase, cs_ptr, wsc_ptr, bias_ptr, out_ptr,
+        M, N, K, N, 0, stream);
+  } else if (pick == 2) {
+    vllm::gemm_w8a8_i8_rdna2::launch_i8<vllm::gemm_w8a8_i8_rdna2::D6_I8>(
+        a_ptr, w_ptr, asc_ptr, gemm_abase, cs_ptr, wsc_ptr, bias_ptr, out_ptr,
+        M, N, K, N, 0, stream);
+  } else if (pick == 3) {
+    vllm::gemm_w8a8_i8_rdna2::launch_i8<vllm::gemm_w8a8_i8_rdna2::D7_I8>(
+        a_ptr, w_ptr, asc_ptr, gemm_abase, cs_ptr, wsc_ptr, bias_ptr, out_ptr,
+        M, N, K, N, 0, stream);
+  } else if (pick == 4) {
+    vllm::gemm_w8a8_i8_rdna2::launch_i8<vllm::gemm_w8a8_i8_rdna2::D8_I8>(
+        a_ptr, w_ptr, asc_ptr, gemm_abase, cs_ptr, wsc_ptr, bias_ptr, out_ptr,
+        M, N, K, N, 0, stream);
+  } else if (pick == 5) {
+    vllm::gemm_w8a8_i8_rdna2::launch_i8<vllm::gemm_w8a8_i8_rdna2::D9_I8>(
+        a_ptr, w_ptr, asc_ptr, gemm_abase, cs_ptr, wsc_ptr, bias_ptr, out_ptr,
+        M, N, K, N, 0, stream);
+  } else {
+    vllm::gemm_w8a8_i8_rdna2::launch_i8<vllm::gemm_w8a8_i8_rdna2::D1_I8>(
+        a_ptr, w_ptr, asc_ptr, gemm_abase, cs_ptr, wsc_ptr, bias_ptr, out_ptr,
+        M, N, K, N, 0, stream);
+  }
+  return out;
+}
+
 // ===========================================================================
 // Phase 1.2.3: Native INT8 v_dot4 HC up-projection + sigmoid + gated mean
 //   lora[m, r] = silu(dai[m, r] / 4) -> quantize to int8 + f32 scale

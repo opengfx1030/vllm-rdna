@@ -63,6 +63,11 @@ void gemm_w8a8_i8_prequant_multiseg_rdna2(const at::Tensor& x_i8_all,
                                           const at::Tensor& w_scale_f32,
                                           at::Tensor& out, int64_t end0,
                                           int64_t end1);
+at::Tensor gemm_w8a8_i8_prequant_act_rdna2(
+    const at::Tensor& a_i8, const at::Tensor& a_scale, const at::Tensor& a_base,
+    const at::Tensor& w_i8, const at::Tensor& w_scale,
+    const std::optional<at::Tensor>& bias, int64_t design,
+    const std::optional<at::Tensor>& w_colsum, bool asym);
 at::Tensor rdna_hc_up_gate_mix_prefill_i8(
     const at::Tensor& dai, const at::Tensor& w_up_i8,
     const at::Tensor& w_up_scale, const at::Tensor& xn, int64_t lora_rank,
@@ -1257,6 +1262,13 @@ void hc_combine_norm_rdna2(torch::Tensor residual,          // [N, DIM] fp16
                            torch::Tensor out,  // [N, DIM] fp16 (combined)
                            torch::Tensor y,    // [N, DIM] fp16 (post-norm)
                            int64_t hc_count, double eps);
+
+void hc_combine_norm_quant_rdna2(
+    torch::Tensor residual, torch::Tensor block_output,
+    torch::Tensor injection_logits, torch::Tensor norm_weight,
+    std::optional<torch::Tensor> chan_shift, torch::Tensor out, torch::Tensor y,
+    torch::Tensor y_i8, torch::Tensor y_scale, torch::Tensor y_base,
+    int64_t hc_count, double eps, bool asym);
 
 // ---------------------------------------------------------------------------
 // QSA decode HIP kernels for Qwen4Exp / Qwen3.8-Flash-Next on gfx1030.

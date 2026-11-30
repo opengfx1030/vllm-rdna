@@ -3757,6 +3757,10 @@ def qwen_gdn_full_forward(
     layer_name = _resolve_layer_name(layer_name)
     forward_context: ForwardContext = get_forward_context()
     self = forward_context.no_compile_layers[layer_name]
+    # Prefill (>64 tokens, eager — outside decode piecewise CUDA graphs):
+    # return result directly instead of copying 10.5 MB x 36 layers into `output`.
+    if not torch.cuda.is_current_stream_capturing() and hidden_states.shape[0] > 64:
+        return self._forward_method(hidden_states)
     self._full_forward(hidden_states=hidden_states, output=output)
     return output
 
