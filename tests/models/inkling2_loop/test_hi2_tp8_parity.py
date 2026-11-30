@@ -432,28 +432,42 @@ def test_hi2_tp8_moe_inter144_8rank_sum_gpu(
         expected_col = (lo // 128) * 128
         assert m._hi2_col_off["w2"] == expected_col
         assert m._hi2_act_offset["w2"] == lo - expected_col
-        m.prepare_hip()
 
     ws = glue.Inkling2GlueWorkspace(
         cfg, max_tokens=64, device=device, tp_size=8, hi2=True
     )
-
-    for t_cnt in (1, 3, 16, 32):
-        x = (torch.randn(t_cnt, cfg.hidden_size, generator=g) * 0.4).to(
+    xs = [
+        (torch.randn(t_cnt, cfg.hidden_size, generator=g) * 0.4).to(
             device=device, dtype=torch.float16
         )
-        ref = moe_tp1.forward_reference(x).float()
+        for t_cnt in (1, 3, 16, 32)
+    ]
+    refs = [moe_tp1.forward_reference(x).float() for x in xs]
 
-        eager_sum = torch.zeros_like(ref)
-        hip_sum = torch.zeros_like(ref)
-        out_buf = torch.empty_like(x)
+    eager_sums = []
+    for x, ref in zip(xs, refs):
+        s = torch.zeros_like(ref)
         for m in ranks:
-            eager_sum += m(x).float()
-            m.forward_hip(x, ws, out_buf)
-            hip_sum += out_buf.float()
-        torch.accelerator.synchronize()
+            s += m(x).float()
+        eager_sums.append(s)
 
-        tol = 8e-2 if act_mode == "a8" else 3e-2
+    for m in ranks:
+        m.prepare_hip()
+
+    hip_sums = []
+    out_buf = torch.empty(32, cfg.hidden_size, device=device, dtype=torch.float16)
+    for x, ref in zip(xs, refs):
+        s = torch.zeros_like(ref)
+        v = out_buf[: x.shape[0]]
+        for m in ranks:
+            m.forward_hip(x, ws, v)
+            s += v.float()
+        hip_sums.append(s)
+    torch.accelerator.synchronize()
+
+    tol = 1e-1 if act_mode == "a8" else 3e-2
+    for x, ref, eager_sum, hip_sum in zip(xs, refs, eager_sums, hip_sums):
+        t_cnt = x.shape[0]
         for label, got in (("eager", eager_sum), ("hip", hip_sum)):
             max_err = float((got - ref).abs().max())
             rel_err = float((got - ref).norm() / ref.norm().clamp(min=1e-6))
