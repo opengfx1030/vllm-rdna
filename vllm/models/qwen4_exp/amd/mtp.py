@@ -333,7 +333,8 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         keep_indices: torch.Tensor,
         inputs_embeds: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Bit-exact MTP prefill: update KV/indexer for all tokens, run QSA/MLP only on keep_indices."""
+        """Bit-exact MTP prefill: update KV/indexer for all tokens, run
+        QSA/MLP only on keep_indices."""
         hc_count = self.hc_count
         hidden_size = self.hidden_size
         if inputs_embeds is None:

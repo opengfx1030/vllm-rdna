@@ -3,6 +3,7 @@
 #include <torch/all.h>
 
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
 
 namespace vllm {
@@ -166,4 +167,5 @@ void mrope_forward_rdna2(torch::Tensor q, torch::Tensor k, torch::Tensor cos,
       cos.stride(1), sin.stride(0), sin.stride(1), num_tokens_i, n_qh_i, n_kh_i,
       hd_i, rd_i, (int)sec_t, (int)sec_h, (int)sec_w, is_interleaved,
       is_neox_style);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
