@@ -209,6 +209,8 @@ if TYPE_CHECKING:
     VLLM_HIPPIHX_CODE_OBJECT: str | None = None
     VLLM_RDNA_AR: str = "0"
     VLLM_RDNA_AR_HIER: str = "auto"
+    VLLM_RDNA_TP_DBO: bool = False
+    VLLM_RDNA_TP_DBO_MIN_TOKENS: int = 2048
     VLLM_KV_CACHE_MARGIN_FLOOR_MIB: int | None = None
     VLLM_INKLING2_MOE_OFFLOAD_SLOTS: int = 0
     VLLM_INKLING2_MOE_OFFLOAD_COPY: str = "tensor"
@@ -1654,6 +1656,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Related: VLLM_RDNA_AR_HIER_ISLANDS, _ALGO, _MAX_KB, _X, _BLOCKS.
     "VLLM_RDNA_AR_HIER": lambda: (
         os.getenv("VLLM_RDNA_AR_HIER", "auto").strip().lower() or "auto"
+    ),
+    # Opt-in prefill dual-batch overlap for RDNA TP all-reduce when dp_size=1.
+    "VLLM_RDNA_TP_DBO": lambda: (
+        os.getenv("VLLM_RDNA_TP_DBO", "0").strip().lower() in ("1", "true")
+    ),
+    "VLLM_RDNA_TP_DBO_MIN_TOKENS": lambda: max(
+        2, int(os.getenv("VLLM_RDNA_TP_DBO_MIN_TOKENS", "2048"))
     ),
     # Custom quick allreduce kernel for MI3* cards
     # Choice of quantization level: FP, INT8, INT6, INT4, INT3 or NONE

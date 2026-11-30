@@ -41,6 +41,7 @@ from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
+from vllm.v1.worker.ubatch_utils import rdna_tp_dbo_enabled
 
 logger = init_logger(__name__)
 
@@ -458,7 +459,10 @@ def FusedMoEFactory(
         moe_config=moe_config,
         router=router,
         routed_experts=routed_experts,
-        enable_dbo=vllm_config.parallel_config.enable_dbo,
+        enable_dbo=(
+            vllm_config.parallel_config.enable_dbo
+            or rdna_tp_dbo_enabled(vllm_config.parallel_config)
+        ),
         gate=gate,
         shared_expert_gate=shared_expert_gate,
         shared_experts=shared_experts,

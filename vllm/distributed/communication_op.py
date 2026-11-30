@@ -6,16 +6,37 @@ from typing import Any
 import torch
 import torch.distributed
 
+from vllm.logger import init_logger
 from vllm.platforms.rdna import on_rdna_family
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from .parallel_state import get_tp_group
 
+logger = init_logger(__name__)
+
 # Resolved once: these wrappers run inside Dynamo-traced model code.
 _ON_RDNA = on_rdna_family()
+_ubatching_mod: Any = None
 
 
 def _tp_all_reduce(input_: torch.Tensor) -> torch.Tensor:
+    if _ON_RDNA and not torch.cuda.is_current_stream_capturing():
+        global _ubatching_mod
+        if _ubatching_mod is None:
+            from vllm.v1.worker import ubatching as _ubatching_mod  # noqa: PLC0415
+        if _ubatching_mod.dbo_enabled():
+            tp_group = get_tp_group()
+            rdna_ar_comm = getattr(tp_group.device_communicator, "rdna_ar_comm", None)
+            if rdna_ar_comm is None or not rdna_ar_comm.should_use(input_):
+                logger.info_once(
+                    "RDNA TP-DBO overlap active on TP all_reduce (numel=%d, dtype=%s)",
+                    input_.numel(),
+                    input_.dtype,
+                )
+                _ubatching_mod.dbo_switch_to_comm_sync()
+                out = tp_group.all_reduce(input_)
+                _ubatching_mod.dbo_yield_and_switch_from_comm_to_compute()
+                return out
     return get_tp_group().all_reduce(input_)
 
 

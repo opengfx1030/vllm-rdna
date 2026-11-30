@@ -28,11 +28,14 @@ from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.cp_utils import prepare_dcp_local_seq_lens
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.model_states.interface import ModelState
+from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.ubatch_utils import (
     UBatchSlice,
     UBatchSlices,
     create_sm_control_context,
+    get_num_ubatches,
     maybe_create_ubatch_slices,
+    rdna_tp_dbo_enabled,
 )
 from vllm.v1.worker.ubatching import make_ubatch_contexts
 from vllm.v1.worker.utils import AttentionGroup
@@ -49,6 +52,8 @@ class UBatchState(NamedTuple):
 
     slices: UBatchSlices
     forward_contexts: list[ForwardContext]
+    full_query_start_loc_np: np.ndarray | None = None
+    ubatch_query_start_locs: list[torch.Tensor] | None = None
 
 
 def create_ubatch_slices(
@@ -72,6 +77,27 @@ def create_ubatch_slices(
         reqs_per_ubatch = num_tokens // (uniform_token_count * num_ubatches)
         if reqs_per_ubatch > 0:
             split_point = reqs_per_ubatch * uniform_token_count
+    elif (
+        num_ubatches == 2
+        and input_batch.num_reqs > 0
+        and input_batch.query_start_loc_np is not None
+    ):
+        mid = input_batch.num_tokens_after_padding // num_ubatches
+        qsl = input_batch.query_start_loc_np
+        is_pref = input_batch.is_prefilling_np
+        prad = input_batch.prefill_runs_as_decode_np
+        for r in range(input_batch.num_reqs):
+            r_start, r_stop = int(qsl[r]), int(qsl[r + 1])
+            if r_start < mid < r_stop:
+                is_decode_row = (not bool(is_pref[r])) or (
+                    prad is not None and bool(prad[r])
+                )
+                if is_decode_row:
+                    if r_start > 0:
+                        split_point = r_start
+                    elif r_stop < input_batch.num_tokens_after_padding:
+                        split_point = r_stop
+                break
     _, ubatch_slices = maybe_create_ubatch_slices(
         True,
         input_batch.num_scheduled_tokens,
@@ -178,9 +204,10 @@ def _slice_input_batch(
             num_reqs_padded=num_reqs_padded,
         )
 
+    real_req_stop = min(req_stop, input_batch.num_reqs)
     return replace(
         input_batch,
-        req_ids=input_batch.req_ids[req_start : min(req_stop, input_batch.num_reqs)],
+        req_ids=input_batch.req_ids[req_start:real_req_stop],
         num_reqs=num_reqs,
         num_reqs_after_padding=num_reqs_padded,
         idx_mapping=input_batch.idx_mapping[req_start:req_stop],
@@ -188,21 +215,28 @@ def _slice_input_batch(
         num_scheduled_tokens=num_scheduled_tokens,
         num_tokens=num_tokens,
         num_tokens_after_padding=num_tokens_padded,
+        num_draft_tokens_per_req=(
+            None
+            if input_batch.num_draft_tokens_per_req is None
+            else input_batch.num_draft_tokens_per_req[req_start:real_req_stop]
+        ),
         query_start_loc=query_start_loc,
         query_start_loc_np=query_start_loc_np,
         seq_lens=seq_lens,
         seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
         dcp_local_seq_lens=dcp_local_seq_lens,
-        num_computed_tokens_np=input_batch.num_computed_tokens_np[req_start:req_stop],
-        prefill_len_np=input_batch.prefill_len_np[req_start:req_stop],
-        num_computed_prefill_tokens_np=input_batch.num_computed_prefill_tokens_np[
-            req_start:req_stop
+        num_computed_tokens_np=input_batch.num_computed_tokens_np[
+            req_start:real_req_stop
         ],
-        is_prefilling_np=input_batch.is_prefilling_np[req_start:req_stop],
+        prefill_len_np=input_batch.prefill_len_np[req_start:real_req_stop],
+        num_computed_prefill_tokens_np=input_batch.num_computed_prefill_tokens_np[
+            req_start:real_req_stop
+        ],
+        is_prefilling_np=input_batch.is_prefilling_np[req_start:real_req_stop],
         prefill_runs_as_decode_np=(
             None
             if input_batch.prefill_runs_as_decode_np is None
-            else input_batch.prefill_runs_as_decode_np[req_start:req_stop]
+            else input_batch.prefill_runs_as_decode_np[req_start:real_req_stop]
         ),
         input_ids=input_batch.input_ids[tok_start:tok_stop],
         positions=input_batch.positions[tok_start:tok_stop],
@@ -257,9 +291,14 @@ def _slice_seq_lens(
 
 
 def slice_model_inputs(
-    model_inputs: dict[str, Any], token_slice: slice
+    model_inputs: dict[str, Any],
+    token_slice: slice,
+    *,
+    ubatch_slice: UBatchSlice | None = None,
+    ubatch_query_start_loc: torch.Tensor | None = None,
+    full_query_start_loc_np: np.ndarray | None = None,
 ) -> dict[str, Any]:
-    """Narrow the model's per-token inputs to one microbatch."""
+    """Narrow the model's per-token (and optional PLE) inputs to one microbatch."""
     sliced = dict(model_inputs)
     for key in ("input_ids", "inputs_embeds"):
         value = model_inputs.get(key)
@@ -267,14 +306,52 @@ def slice_model_inputs(
             sliced[key] = value[token_slice]
 
     positions = model_inputs["positions"]
-    # M-RoPE carries a leading section dim.
+    # M-RoPE carries a leading section dim; keep sliced tensors contiguous so
+    # compiled stride guards matching (3, num_tokens), (num_tokens, 1) hold.
     sliced["positions"] = (
-        positions[:, token_slice] if positions.ndim == 2 else positions[token_slice]
+        positions[:, token_slice].contiguous()
+        if positions.ndim == 2
+        else positions[token_slice]
     )
 
     intermediate_tensors = model_inputs.get("intermediate_tensors")
     if intermediate_tensors is not None:
         sliced["intermediate_tensors"] = intermediate_tensors[token_slice]
+
+    if (
+        ubatch_slice is not None
+        and ubatch_query_start_loc is not None
+        and "query_start_loc" in model_inputs
+    ):
+        sliced["query_start_loc"] = ubatch_query_start_loc
+
+    ngram_context = model_inputs.get("ngram_context")
+    if (
+        ngram_context is not None
+        and ubatch_slice is not None
+        and full_query_start_loc_np is not None
+    ):
+        req_start = ubatch_slice.request_slice.start
+        req_stop = ubatch_slice.request_slice.stop
+        ub_ctx = ngram_context[req_start:req_stop].clone()
+        tok_start = token_slice.start
+        req_tok_start = int(full_query_start_loc_np[req_start])
+        if tok_start > req_tok_start and ub_ctx.shape[0] > 0:
+            full_ids = model_inputs.get("input_ids")
+            if full_ids is not None:
+                k = ub_ctx.shape[1]
+                avail = tok_start - req_tok_start
+                if avail >= k:
+                    ub_ctx[0].copy_(
+                        full_ids[tok_start - k : tok_start].to(ub_ctx.dtype)
+                    )
+                else:
+                    if k - avail > 0:
+                        ub_ctx[0, : k - avail].copy_(ngram_context[req_start, avail:])
+                    ub_ctx[0, k - avail :].copy_(
+                        full_ids[req_tok_start:tok_start].to(ub_ctx.dtype)
+                    )
+        sliced["ngram_context"] = ub_ctx
     return sliced
 
 
@@ -320,7 +397,7 @@ class UBatchRunner:
     ):
         self.vllm_config = vllm_config
         self.parallel_config = vllm_config.parallel_config
-        self.num_ubatches = self.parallel_config.num_ubatches
+        self.num_ubatches = get_num_ubatches(self.parallel_config)
         self.dcp_size = self.parallel_config.decode_context_parallel_size
         self.dcp_rank = get_dcp_group().rank_in_group if self.dcp_size > 1 else 0
         self.cp_interleave = self.parallel_config.cp_kv_cache_interleave_size
@@ -385,6 +462,8 @@ class UBatchRunner:
         attn_metadata = []
         slot_mappings_by_layer = []
         is_padding = []
+        ubatch_query_start_locs = []
+        is_mamba_hybrid = isinstance(self.model_state, MambaHybridModelState)
         for i, ubatch_slice in enumerate(ubatch_slices):
             ubatch = _slice_input_batch(
                 input_batch,
@@ -396,9 +475,15 @@ class UBatchRunner:
                 dcp_rank=self.dcp_rank,
                 cp_interleave=self.cp_interleave,
             )
+            ubatch_query_start_locs.append(ubatch.query_start_loc)
             ubatch_slot_mappings = slot_mappings[:, ubatch_slice.token_slice]
             ubatch_block_tables = tuple(
                 block_table[ubatch_slice.request_slice] for block_table in block_tables
+            )
+            extra_prepare_kwargs = (
+                {"full_seq_lens": input_batch.seq_lens[ubatch_slice.request_slice]}
+                if is_mamba_hybrid
+                else {}
             )
             attn_metadata.append(
                 self.model_state.prepare_attn(
@@ -410,6 +495,7 @@ class UBatchRunner:
                     self.kv_cache_config,
                     ubatch_idx=i,
                     for_capture=for_capture,
+                    **extra_prepare_kwargs,
                 )
             )
             slot_mappings_by_layer.append(
@@ -422,6 +508,8 @@ class UBatchRunner:
             forward_contexts=self._make_forward_contexts(
                 ubatch_slices, attn_metadata, slot_mappings_by_layer, is_padding
             ),
+            full_query_start_loc_np=input_batch.query_start_loc_np,
+            ubatch_query_start_locs=ubatch_query_start_locs,
         )
 
     def _make_forward_contexts(
@@ -438,19 +526,25 @@ class UBatchRunner:
         DP rank alike, so each rank can assume that count for the others too.
         """
         dp_size = self.parallel_config.data_parallel_size
+        needs_dp_metadata = (
+            dp_size > 1 or self.parallel_config.use_sequence_parallel_moe
+        ) and self.parallel_config.is_moe_model is not False
         forward_contexts = []
         for i, ubatch_slice in enumerate(ubatch_slices):
             num_tokens = ubatch_slice.num_tokens
-            num_tokens_across_dp = torch.full(
-                (dp_size,), num_tokens, dtype=torch.int32, device="cpu"
-            )
+            dp_metadata = None
+            if needs_dp_metadata:
+                num_tokens_across_dp = torch.full(
+                    (dp_size,), num_tokens, dtype=torch.int32, device="cpu"
+                )
+                dp_metadata = DPMetadata.make(
+                    self.parallel_config, num_tokens, num_tokens_across_dp
+                )
             forward_contexts.append(
                 create_forward_context(
                     attn_metadata[i],
                     self.vllm_config,
-                    dp_metadata=DPMetadata.make(
-                        self.parallel_config, num_tokens, num_tokens_across_dp
-                    ),
+                    dp_metadata=dp_metadata,
                     cudagraph_runtime_mode=CUDAGraphMode.NONE,
                     slot_mapping=slot_mappings_by_layer[i],
                     is_padding=is_padding[i],
@@ -535,12 +629,23 @@ class UBatchRunner:
         stack.enter_context(self.sm_control)
 
         threads = []
-        for ubatch_context, ubatch_slice in zip(ubatch_contexts, ubatch_slices):
+        ubatch_qsls = ubatch_state.ubatch_query_start_locs or [None] * len(
+            ubatch_slices
+        )
+        for ubatch_context, ubatch_slice, ubatch_qsl in zip(
+            ubatch_contexts, ubatch_slices, ubatch_qsls
+        ):
             thread = threading.Thread(
                 target=run_ubatch,
                 args=(
                     ubatch_context,
-                    slice_model_inputs(model_inputs, ubatch_slice.token_slice),
+                    slice_model_inputs(
+                        model_inputs,
+                        ubatch_slice.token_slice,
+                        ubatch_slice=ubatch_slice,
+                        ubatch_query_start_loc=ubatch_qsl,
+                        full_query_start_loc_np=ubatch_state.full_query_start_loc_np,
+                    ),
                 ),
             )
             threads.append(thread)
@@ -594,7 +699,10 @@ def maybe_build_ubatch_runner(
     available with more than one DP rank.
     """
     parallel_config = vllm_config.parallel_config
-    if not parallel_config.use_ubatching or parallel_config.data_parallel_size <= 1:
+    if not (
+        (parallel_config.use_ubatching and parallel_config.data_parallel_size > 1)
+        or rdna_tp_dbo_enabled(parallel_config)
+    ):
         return None
 
     logger.info_once("Dual batch overlap is enabled.")

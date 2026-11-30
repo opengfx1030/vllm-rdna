@@ -11,6 +11,7 @@ import vllm.envs as envs
 from vllm.config import ParallelConfig
 from vllm.distributed import get_ep_group
 from vllm.platforms import current_platform
+from vllm.platforms.rdna import on_rdna_family
 from vllm.utils.deep_gemm import set_num_sms as deep_gemm_set_num_sms
 from vllm.utils.import_utils import has_deep_gemm
 from vllm.utils.platform_utils import num_compute_units
@@ -89,10 +90,10 @@ def create_sm_control_context(
         and parallel_config.enable_dbo
         and parallel_config.all2all_backend == "deepep_high_throughput"
     )
-    if rocm_deepep_ht_dbo:
-        # On ROCm, reserving CUs for DeepEP HT communication under DBO
-        # corrupts DP+EP generation accuracy. Keep the backend active, but
-        # leave all CUs visible to the compute and communication kernels.
+    if rocm_deepep_ht_dbo or rdna_tp_dbo_enabled(parallel_config):
+        # On ROCm/RDNA, reserving CUs for DBO either corrupts DP+EP accuracy or
+        # asserts/throttles compute CUs (<= 64 CUs on some RDNA GPUs). Keep all
+        # CUs visible to both compute and RCCL streams.
         comm_sms = 0
 
     set_comm_sms = lambda sms: None
@@ -131,20 +132,34 @@ def is_last_ubatch_empty(
     return (padded_num_tokens // num_ubatches) * (num_ubatches - 1) >= orig_num_tokens
 
 
+def rdna_tp_dbo_enabled(parallel_config: ParallelConfig | None) -> bool:
+    """Whether opt-in RDNA prefill TP all-reduce DBO is active for dp_size=1."""
+    return (
+        parallel_config is not None
+        and on_rdna_family()
+        and envs.VLLM_RDNA_TP_DBO
+        and parallel_config.tensor_parallel_size > 1
+        and parallel_config.data_parallel_size == 1
+    )
+
+
 def get_num_ubatches(parallel_config: ParallelConfig) -> int:
     """How many microbatches a step is split into; 1 when microbatching is off."""
-    return parallel_config.num_ubatches if parallel_config.use_ubatching else 1
+    if parallel_config.use_ubatching:
+        return parallel_config.num_ubatches
+    return 2 if rdna_tp_dbo_enabled(parallel_config) else 1
 
 
 def check_ubatch_thresholds(
     config: ParallelConfig, num_tokens: int, uniform_decode: bool
 ) -> bool:
-    if not config.use_ubatching:
-        return False
-    if uniform_decode:
-        return num_tokens >= config.dbo_decode_token_threshold
-    else:
+    if config.use_ubatching:
+        if uniform_decode:
+            return num_tokens >= config.dbo_decode_token_threshold
         return num_tokens >= config.dbo_prefill_token_threshold
+    if rdna_tp_dbo_enabled(config):
+        return (not uniform_decode) and (num_tokens >= envs.VLLM_RDNA_TP_DBO_MIN_TOKENS)
+    return False
 
 
 # This pads the last ubatch slice out to the total number of tokens

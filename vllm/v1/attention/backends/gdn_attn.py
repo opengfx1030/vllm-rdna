@@ -404,9 +404,9 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             # Not isinstance: KDA's RecoverSSM/checkpoint metadata is per group.
             and type(self) is GDNAttentionMetadataBuilder
         )
-        if self.supports_update_block_table:
-            # Opts into MRV2's aligned-index precompute.
-            self.mamba_aligned_state_indices: torch.Tensor | None = None
+        # Opts into MRV2's aligned-index precompute (when supports_update_block_table
+        # is enabled, or transiently per ubatch under RDNA prefill DBO).
+        self.mamba_aligned_state_indices: torch.Tensor | None = None
 
         self.spec_state_indices_tensor: torch.Tensor = torch.zeros(
             (self.decode_cudagraph_max_bs, self.num_spec + 1),

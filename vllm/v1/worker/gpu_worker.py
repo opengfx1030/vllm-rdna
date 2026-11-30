@@ -131,6 +131,10 @@ from vllm.v1.worker.startup_plan import (
     maybe_apply_startup_plan,
     maybe_save_startup_plan,
 )
+from vllm.v1.worker.ubatch_utils import (
+    get_num_ubatches,
+    rdna_tp_dbo_enabled,
+)
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 from vllm.v1.worker.workspace import init_workspace_manager
 
@@ -338,7 +342,7 @@ class Worker(WorkerBase):
             unsupported.append(f"PCP={parallel_config.prefill_context_parallel_size}")
         if parallel_config.decode_context_parallel_size != 1:
             unsupported.append(f"DCP={parallel_config.decode_context_parallel_size}")
-        if parallel_config.use_ubatching:
+        if parallel_config.use_ubatching or rdna_tp_dbo_enabled(parallel_config):
             unsupported.append("ubatching/DBO")
         if self.model_config.architecture not in {
             "Qwen4ExpForCausalLM",
@@ -696,7 +700,7 @@ class Worker(WorkerBase):
     def _init_workspace_and_model_runner(self) -> None:
         """Set up the workspace manager, build the model runner, report usage."""
         # DSpark target and draft CUDA graphs retain workspace views concurrently.
-        num_ubatches = 2 if self.vllm_config.parallel_config.enable_dbo else 1
+        num_ubatches = get_num_ubatches(self.vllm_config.parallel_config)
         init_workspace_manager(
             self.device,
             num_ubatches,
