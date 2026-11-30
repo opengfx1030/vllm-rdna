@@ -194,6 +194,15 @@ if TYPE_CHECKING:
     # environment before the process starts. The gfx950 device-length-aware
     # kernels are not covered.
     VLLM_RDNA2_MOE_DETERMINISTIC: bool = False
+    # gfx10x bf16 decode GEMMs (1..8 rows, bf16 x and weight) through
+    # gemv_f32acc_rdna2 instead of rocBLAS: fixed-order fp32 accumulation, so
+    # bit-identical run to run and independent of the batch size. Off by
+    # default (the launcher serves fp16; numerics differ from rocBLAS).
+    VLLM_RDNA2_GEMV_BF16: bool = False
+    # gfx10x MoE router (GateLinear with out_dtype fp32, fp16 or bf16 weight,
+    # 1..8 rows) through gemv_f32acc_rdna2 with an fp32 output: the logits are
+    # no longer rounded to the model dtype before the cast. Off by default.
+    VLLM_RDNA2_ROUTER_GEMV: bool = False
     # hippihx V1 consume (github.com/BlivionIaG/hippihx). Off by default.
     VLLM_HIPPIHX: bool = False
     VLLM_HIPPIHX_LIB: str | None = None
@@ -1613,6 +1622,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_RDNA2_MOE_DETERMINISTIC": lambda: (
         os.getenv("VLLM_RDNA2_MOE_DETERMINISTIC", "0").lower() in ("true", "1")
+    ),
+    "VLLM_RDNA2_GEMV_BF16": lambda: (
+        os.getenv("VLLM_RDNA2_GEMV_BF16", "0").lower() in ("true", "1")
+    ),
+    "VLLM_RDNA2_ROUTER_GEMV": lambda: (
+        os.getenv("VLLM_RDNA2_ROUTER_GEMV", "0").lower() in ("true", "1")
     ),
     # hippihx V1 consume. VLLM_HIPPIHX=1 loads VLLM_HIPPIHX_LIB
     # (libhippihx_v1.so) and the current device's code object from

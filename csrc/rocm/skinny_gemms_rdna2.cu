@@ -534,3 +534,196 @@ at::Tensor gemv_i8_rdna2(const at::Tensor& x, const at::Tensor& w,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return y;
 }
+
+// ---------------------------------------------------------------------------
+// fp32-FMA skinny GEMM for gfx10x decode (M <= 8): y[M,N] = x[M,K].w[N,K]^T
+// (+ bias), x/w both bf16 or both fp16, output in the input dtype or fp32.
+//
+// Covers what gemv_f16_rdna2 does not: bf16 operands (gfx1030 has no bf16 dot
+// instruction, so rocBLAS runs bf16 decode GEMMs as MT32x128 Tensile tiles at
+// ~20% of HBM bandwidth) and an fp32 output for MoE router logits (no fp16/bf16
+// rounding of the logits, no separate cast kernel).
+//
+// Fixed summation order, so the output is run-to-run bit-identical and does
+// not depend on M (row m of an M-row call equals the same row of a 1-row call):
+// lane l owns the 8-element chunks starting at K offsets l*8 + j*256, chunks
+// ascending, elements ascending within a chunk, each a single fmaf into an fp32
+// accumulator; then a fixed wave32 butterfly (__shfl_xor 16, 8, 4, 2, 1); then
+// the bias as one fp32 add; then one RNE cast to the output dtype. NR (output
+// columns per wave) only changes how many columns a wave owns, not any per-
+// column arithmetic, so the result is the same for every NR.
+// ---------------------------------------------------------------------------
+template <bool BF16>
+__device__ __forceinline__ void rdna2_f32acc_load8(const uint4 q, float o[8]) {
+  if constexpr (BF16) {
+    const unsigned u[4] = {q.x, q.y, q.z, q.w};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      o[2 * i] = __uint_as_float(u[i] << 16);
+      o[2 * i + 1] = __uint_as_float(u[i] & 0xffff0000u);
+    }
+  } else {
+    const half2* h = reinterpret_cast<const half2*>(&q);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float2 f = __half22float2(h[i]);
+      o[2 * i] = f.x;
+      o[2 * i + 1] = f.y;
+    }
+  }
+}
+
+template <bool BF16>
+__device__ __forceinline__ float rdna2_f32acc_elem(const uint16_t* p, int i) {
+  if constexpr (BF16) {
+    return __uint_as_float(static_cast<unsigned>(p[i]) << 16);
+  } else {
+    return __half2float(reinterpret_cast<const half*>(p)[i]);
+  }
+}
+
+template <bool BF16, bool OUT_F32>
+__device__ __forceinline__ void rdna2_f32acc_store(void* y, size_t idx,
+                                                   float v) {
+  if constexpr (OUT_F32) {
+    reinterpret_cast<float*>(y)[idx] = v;
+  } else if constexpr (BF16) {
+    reinterpret_cast<c10::BFloat16*>(y)[idx] = c10::BFloat16(v);  // RNE
+  } else {
+    reinterpret_cast<half*>(y)[idx] = __float2half_rn(v);
+  }
+}
+
+template <bool BF16, bool OUT_F32, int NR>
+__global__ void __launch_bounds__(256)
+    gemv_f32acc_rdna2_(const uint16_t* __restrict__ x,
+                       const uint16_t* __restrict__ w,
+                       const uint16_t* __restrict__ bias, void* __restrict__ y,
+                       const int M, const int N, const int K) {
+  constexpr int MMAX = 8;
+  const int lane = threadIdx.x % 32, wave = threadIdx.x / 32;
+  const int n0 = (blockIdx.x * (blockDim.x / 32) + wave) * NR;
+  if (n0 >= N) return;
+  float acc[NR][MMAX];
+#pragma unroll
+  for (int r = 0; r < NR; ++r)
+#pragma unroll
+    for (int m = 0; m < MMAX; ++m) acc[r][m] = 0.f;
+  for (int base = lane * 8; base < K; base += 256) {
+    float xv[MMAX][8];
+#pragma unroll
+    for (int m = 0; m < MMAX; ++m) {
+      if (m < M)
+        rdna2_f32acc_load8<BF16>(
+            *reinterpret_cast<const uint4*>(x + (size_t)m * K + base), xv[m]);
+    }
+#pragma unroll
+    for (int r = 0; r < NR; ++r) {
+      const int n = n0 + r;
+      if (n < N) {
+        float wv[8];
+        rdna2_f32acc_load8<BF16>(
+            *reinterpret_cast<const uint4*>(w + (size_t)n * K + base), wv);
+#pragma unroll
+        for (int m = 0; m < MMAX; ++m) {
+          if (m < M) {
+#pragma unroll
+            for (int v = 0; v < 8; ++v)
+              acc[r][m] = __fmaf_rn(xv[m][v], wv[v], acc[r][m]);
+          }
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < NR; ++r) {
+#pragma unroll
+    for (int m = 0; m < MMAX; ++m) {
+      float s = acc[r][m];
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1)
+        s = __fadd_rn(s, __shfl_xor(s, off, 32));
+      acc[r][m] = s;
+    }
+  }
+  if (lane == 0) {
+#pragma unroll
+    for (int r = 0; r < NR; ++r) {
+      const int n = n0 + r;
+      if (n >= N) break;
+      const float b = bias ? rdna2_f32acc_elem<BF16>(bias, n) : 0.f;
+      for (int m = 0; m < M; ++m) {
+        const float v = bias ? __fadd_rn(acc[r][m], b) : acc[r][m];
+        rdna2_f32acc_store<BF16, OUT_F32>(y, (size_t)m * N + n, v);
+      }
+    }
+  }
+}
+
+template <bool BF16, bool OUT_F32>
+static void gemv_f32acc_rdna2_launch(const uint16_t* x, const uint16_t* w,
+                                     const uint16_t* bias, void* y, int M,
+                                     int N, int K, int cu_count,
+                                     cudaStream_t s) {
+  // More columns per wave once the grid is at least ~16 waves per CU, so each
+  // x chunk is reused across NR weight rows. 256 threads = 8 waves per block.
+  const int nr = N >= 32 * 2 * cu_count ? 4 : (N >= 16 * 2 * cu_count ? 2 : 1);
+  const dim3 block(256), grid((N + 8 * nr - 1) / (8 * nr));
+  if (nr == 4)
+    gemv_f32acc_rdna2_<BF16, OUT_F32, 4>
+        <<<grid, block, 0, s>>>(x, w, bias, y, M, N, K);
+  else if (nr == 2)
+    gemv_f32acc_rdna2_<BF16, OUT_F32, 2>
+        <<<grid, block, 0, s>>>(x, w, bias, y, M, N, K);
+  else
+    gemv_f32acc_rdna2_<BF16, OUT_F32, 1>
+        <<<grid, block, 0, s>>>(x, w, bias, y, M, N, K);
+}
+
+at::Tensor gemv_f32acc_rdna2(const at::Tensor& x, const at::Tensor& w,
+                             const std::optional<at::Tensor>& bias,
+                             bool out_fp32) {
+  TORCH_CHECK(x.dim() == 2 && w.dim() == 2,
+              "gemv_f32acc_rdna2: x[M,K], w[N,K]");
+  const int M = x.size(0), K = x.size(1), N = w.size(0);
+  TORCH_CHECK(M >= 1 && M <= 8, "gemv_f32acc_rdna2: M must be 1..8");
+  TORCH_CHECK(w.size(1) == K, "gemv_f32acc_rdna2: K mismatch");
+  TORCH_CHECK(K % 8 == 0, "gemv_f32acc_rdna2: K % 8 == 0");
+  const auto dt = x.scalar_type();
+  TORCH_CHECK((dt == at::kBFloat16 || dt == at::kHalf) && w.scalar_type() == dt,
+              "gemv_f32acc_rdna2: x and w both bf16 or both fp16");
+  TORCH_CHECK(x.is_contiguous() && w.is_contiguous(),
+              "gemv_f32acc_rdna2: contiguous operands");
+  TORCH_CHECK(reinterpret_cast<uintptr_t>(x.const_data_ptr()) % 16 == 0 &&
+                  reinterpret_cast<uintptr_t>(w.const_data_ptr()) % 16 == 0,
+              "gemv_f32acc_rdna2: 16-byte aligned operands");
+  const uint16_t* bp = nullptr;
+  if (bias.has_value()) {
+    TORCH_CHECK(bias->scalar_type() == dt && bias->is_contiguous() &&
+                    bias->numel() == N,
+                "gemv_f32acc_rdna2: bias must be contiguous [N] in x's dtype");
+    bp = reinterpret_cast<const uint16_t*>(bias->const_data_ptr());
+  }
+  const at::cuda::OptionalCUDAGuard guard(x.device());
+  const cudaDeviceProp* prop = at::cuda::getCurrentDeviceProperties();
+  TORCH_CHECK(prop->warpSize == 32, "gemv_f32acc_rdna2: wave32 only");
+  auto y = at::empty({M, N}, x.options().dtype(out_fp32 ? at::kFloat : dt));
+  const cudaStream_t s = at::cuda::getCurrentCUDAStream();
+  const auto* xp = reinterpret_cast<const uint16_t*>(x.const_data_ptr());
+  const auto* wp = reinterpret_cast<const uint16_t*>(w.const_data_ptr());
+  void* yp = y.mutable_data_ptr();
+  const int cu = prop->multiProcessorCount;
+  if (dt == at::kBFloat16) {
+    if (out_fp32)
+      gemv_f32acc_rdna2_launch<true, true>(xp, wp, bp, yp, M, N, K, cu, s);
+    else
+      gemv_f32acc_rdna2_launch<true, false>(xp, wp, bp, yp, M, N, K, cu, s);
+  } else {
+    if (out_fp32)
+      gemv_f32acc_rdna2_launch<false, true>(xp, wp, bp, yp, M, N, K, cu, s);
+    else
+      gemv_f32acc_rdna2_launch<false, false>(xp, wp, bp, yp, M, N, K, cu, s);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return y;
+}
