@@ -250,8 +250,6 @@ class GatedResidual(nn.Module):
                 self.hc_count,
                 getattr(lin, "weight_i8_colsum", None),
                 getattr(up, "weight_i8_colsum", None),
-                getattr(lin, "prefix", ""),
-                getattr(up, "prefix", ""),
             )
             injection = inj if self.use_combine else None
             return hidden_states, block_input, injection
