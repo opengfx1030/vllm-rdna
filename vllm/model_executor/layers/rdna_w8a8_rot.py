@@ -143,3 +143,9 @@ def rotate(x: torch.Tensor, mode: int = ROT) -> torch.Tensor:
             y = yb.reshape(*lead, k)
         return y
     return x
+
+
+def clear() -> None:
+    """Release rotated INT8 shadow caches and pointer mappings."""
+    _rot.clear()
+    _ptr_to_key.clear()

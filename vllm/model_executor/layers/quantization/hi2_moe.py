@@ -36,6 +36,80 @@ _GROUP_ALIASES: dict[str, str] = {
 }
 _BLOCK_M_WIDE = 8
 _MAX_TOKENS_PER_CALL = 1024
+_WS_CHUNK_ELEMS = 256 * 1024
+
+
+def _align_up(n: int, step: int) -> int:
+    return ((n + step - 1) // step) * step
+
+
+class _HI2MoEWorkspace:
+    """Per-device persistent workspace shared across all HI2 MoE layers."""
+
+    def __init__(self, device: torch.device) -> None:
+        self.device = device
+        self.act_i8 = torch.empty(0, dtype=torch.int8, device=device)
+        self.act_sc = torch.empty(0, dtype=torch.float32, device=device)
+        self.inter_f16 = torch.empty(0, dtype=torch.float16, device=device)
+        self.act_f16 = torch.empty(0, dtype=torch.float16, device=device)
+        self.empty_i32 = torch.empty(0, dtype=torch.int32, device=device)
+
+    def ensure_f16(self, need_f16: int) -> torch.Tensor:
+        if self.inter_f16.numel() < need_f16:
+            self.inter_f16 = torch.empty(
+                _align_up(need_f16, _WS_CHUNK_ELEMS),
+                dtype=torch.float16,
+                device=self.device,
+            )
+        return self.inter_f16.narrow(0, 0, need_f16)
+
+    def ensure_a8(
+        self, need_i8: int, need_sc: int, need_f16: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self.act_i8.numel() < need_i8:
+            self.act_i8 = torch.empty(
+                _align_up(need_i8, _WS_CHUNK_ELEMS),
+                dtype=torch.int8,
+                device=self.device,
+            )
+        if self.act_sc.numel() < need_sc:
+            self.act_sc = torch.empty(
+                _align_up(need_sc, _WS_CHUNK_ELEMS),
+                dtype=torch.float32,
+                device=self.device,
+            )
+        return (
+            self.act_i8.narrow(0, 0, need_i8),
+            self.act_sc.narrow(0, 0, need_sc),
+            self.ensure_f16(need_f16),
+        )
+
+    def ensure_a16(
+        self, need_act_f16: int, need_f16: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.act_f16.numel() < need_act_f16:
+            self.act_f16 = torch.empty(
+                _align_up(need_act_f16, _WS_CHUNK_ELEMS),
+                dtype=torch.float16,
+                device=self.device,
+            )
+        return self.act_f16.narrow(0, 0, need_act_f16), self.ensure_f16(need_f16)
+
+
+_WORKSPACES: dict[torch.device, _HI2MoEWorkspace] = {}
+
+
+def _get_workspace(device: torch.device) -> _HI2MoEWorkspace:
+    ws = _WORKSPACES.get(device)
+    if ws is None:
+        ws = _HI2MoEWorkspace(device)
+        _WORKSPACES[device] = ws
+    return ws
+
+
+def release_hi2_workspaces() -> None:
+    """Free cached per-device HI2 MoE scratch workspaces."""
+    _WORKSPACES.clear()
 
 
 def hi2_kernels_available() -> bool:
@@ -191,155 +265,168 @@ class HI2MoEMethod(FusedMoEMethodBase):
         hi = (tp_rank + 1) * inter_part
         req = set(hu.FIELDS) | {"part_off"}
 
-        for group, (stage, nparts) in hu.STACK_GROUPS.items():
-            raw_dict = layer._hi2_staging.get(group)
-            if not raw_dict:
-                raise RuntimeError(
-                    f"{layer.layer_name}: missing staged HI2 group {group!r}"
-                )
-            missing = req - set(raw_dict)
-            if missing:
-                raise RuntimeError(
-                    f"{layer.layer_name}.{group}: missing HI2 fields {sorted(missing)}"
-                )
-            raw = {
-                k: v.to(device).contiguous()
-                for k, v in hu.canonicalize_stack(raw_dict).items()
-            }
-            raw_dict.clear()
-
-            rows_per_part = inter_full if stage == "w13" else hidden_size
-            k_full = hidden_size if stage == "w13" else inter_full
-            sliced, col_off, act_offset = hu.slice_stack(
-                raw,
-                stage,
-                parts=nparts,
-                rows_per_part=rows_per_part,
-                k=k_full,
-                lo=lo,
-                hi=hi,
-                experts=num_experts,
-            )
-            del raw
-            grouped = hu.group_rows_by_nbits(sliced)
-            del sliced
-            soa = hu.repack_int3_soa(grouped)
-            del grouped
-
-            layer._hi2_col_off[stage] = col_off
-            layer._hi2_act_offset[stage] = act_offset
-            layer._hi2_k[stage] = hu.infer_k(soa)
-            dev_map: dict[str, torch.Tensor] = {}
-            total_slices = int(soa["part_off"].numel()) - 1
-
-            if self.act_mode == "a8":
-                kf = hu.repack_kfirst_i8_blane(soa)
-                cb_i8 = hu.pack_codebooks_i8(
-                    kf.get("cb2"),
-                    kf.get("cb3"),
-                    kf.get("cb4"),
-                    kf["row_scale"],
-                    kf["part_off"],
-                    kf["width_off"],
-                    total_slices,
-                    device,
-                    codebook=self.codebook,
-                )
-                del soa
-                drop_raw = {"row_scale", "cb2", "cb3", "cb4"}
-                for k, v in kf.items():
-                    if k in drop_raw:
-                        continue
-                    t = v.contiguous()
-                    layer.register_buffer(f"_hi2_{stage}_{k}", t, persistent=False)
-                    dev_map[k] = t
-                for k, v in cb_i8.items():
-                    t = v.contiguous()
-                    layer.register_buffer(f"_hi2_{stage}_{k}", t, persistent=False)
-                    dev_map[k] = t
-                if "col_scale" not in dev_map:
-                    empty = torch.empty(0, dtype=torch.float16, device=device)
-                    layer.register_buffer(
-                        f"_hi2_{stage}_col_scale", empty, persistent=False
+        try:
+            for group, (stage, nparts) in hu.STACK_GROUPS.items():
+                raw_dict = layer._hi2_staging.get(group)
+                if not raw_dict:
+                    raise RuntimeError(
+                        f"{layer.layer_name}: missing staged HI2 group {group!r}"
                     )
-                    dev_map["col_scale"] = empty
-            else:
-                kf = hu.repack_kfirst(soa)
-                del soa
-                for k, v in kf.items():
-                    t = v.contiguous()
-                    layer.register_buffer(f"_hi2_{stage}_{k}", t, persistent=False)
-                    dev_map[k] = t
-                for opt in hu.OPTIONAL_FIELDS:
-                    if opt not in dev_map:
+                missing = req - set(raw_dict)
+                if missing:
+                    raise RuntimeError(
+                        f"{layer.layer_name}.{group}: "
+                        f"missing HI2 fields {sorted(missing)}"
+                    )
+                raw = {
+                    k: v.to(device).contiguous()
+                    for k, v in hu.canonicalize_stack(raw_dict).items()
+                }
+                raw_dict.clear()
+
+                rows_per_part = inter_full if stage == "w13" else hidden_size
+                k_full = hidden_size if stage == "w13" else inter_full
+                sliced, col_off, act_offset = hu.slice_stack(
+                    raw,
+                    stage,
+                    parts=nparts,
+                    rows_per_part=rows_per_part,
+                    k=k_full,
+                    lo=lo,
+                    hi=hi,
+                    experts=num_experts,
+                )
+                del raw
+                grouped = hu.group_rows_by_nbits(sliced)
+                del sliced
+                soa = hu.repack_int3_soa(grouped)
+                del grouped
+
+                layer._hi2_col_off[stage] = col_off
+                layer._hi2_act_offset[stage] = act_offset
+                layer._hi2_k[stage] = hu.infer_k(soa)
+                dev_map: dict[str, torch.Tensor] = {}
+                total_slices = int(soa["part_off"].numel()) - 1
+
+                if self.act_mode == "a8":
+                    kf = hu.repack_kfirst_i8_blane(soa)
+                    cb_i8 = hu.pack_codebooks_i8(
+                        kf.get("cb2"),
+                        kf.get("cb3"),
+                        kf.get("cb4"),
+                        kf["row_scale"],
+                        kf["part_off"],
+                        kf["width_off"],
+                        total_slices,
+                        device,
+                        codebook=self.codebook,
+                    )
+                    del soa
+                    drop_raw = {"row_scale", "cb2", "cb3", "cb4"}
+                    for k, v in kf.items():
+                        if k in drop_raw:
+                            continue
+                        t = v.contiguous()
+                        layer.register_buffer(f"_hi2_{stage}_{k}", t, persistent=False)
+                        dev_map[k] = t
+                    for k, v in cb_i8.items():
+                        t = v.contiguous()
+                        layer.register_buffer(f"_hi2_{stage}_{k}", t, persistent=False)
+                        dev_map[k] = t
+                    if "col_scale" not in dev_map:
                         empty = torch.empty(0, dtype=torch.float16, device=device)
                         layer.register_buffer(
-                            f"_hi2_{stage}_{opt}", empty, persistent=False
+                            f"_hi2_{stage}_col_scale", empty, persistent=False
                         )
-                        dev_map[opt] = empty
-                cb3_pack = hu.pack_cb3_perm(dev_map["cb3"], total_slices, device)
+                        dev_map["col_scale"] = empty
+                else:
+                    kf = hu.repack_kfirst(soa)
+                    del soa
+                    for k, v in kf.items():
+                        t = v.contiguous()
+                        layer.register_buffer(f"_hi2_{stage}_{k}", t, persistent=False)
+                        dev_map[k] = t
+                    for opt in hu.OPTIONAL_FIELDS:
+                        if opt not in dev_map:
+                            empty = torch.empty(0, dtype=torch.float16, device=device)
+                            layer.register_buffer(
+                                f"_hi2_{stage}_{opt}", empty, persistent=False
+                            )
+                            dev_map[opt] = empty
+                    cb3_pack = hu.pack_cb3_perm(dev_map["cb3"], total_slices, device)
+                    layer.register_buffer(
+                        f"_hi2_{stage}_cb3_pack", cb3_pack, persistent=False
+                    )
+                    dev_map["cb3_pack"] = cb3_pack
+
+                cs = dev_map["col_scale"]
+                if cs.numel() > 0 and bool((cs == 1.0).all().item()):
+                    cs = torch.empty(0, dtype=torch.float16, device=device)
+                    layer.register_buffer(
+                        f"_hi2_{stage}_col_scale", cs, persistent=False
+                    )
+                    dev_map["col_scale"] = cs
+                inv_cs = (
+                    (1.0 / cs.float()).to(torch.float16).contiguous()
+                    if cs.numel() > 0
+                    else torch.empty(0, dtype=torch.float16, device=device)
+                )
                 layer.register_buffer(
-                    f"_hi2_{stage}_cb3_pack", cb3_pack, persistent=False
+                    f"_hi2_{stage}_inv_col_scale", inv_cs, persistent=False
                 )
-                dev_map["cb3_pack"] = cb3_pack
+                dev_map["inv_col_scale"] = inv_cs
 
-            cs = dev_map["col_scale"]
-            inv_cs = (
-                (1.0 / cs.float()).to(torch.float16).contiguous()
-                if cs.numel() > 0
-                else torch.empty(0, dtype=torch.float16, device=device)
-            )
-            layer.register_buffer(
-                f"_hi2_{stage}_inv_col_scale", inv_cs, persistent=False
-            )
-            dev_map["inv_col_scale"] = inv_cs
-
-            empty_i32 = torch.empty(0, dtype=torch.int32, device=device)
-            layer.register_buffer(
-                f"_hi2_{stage}_empty_i32", empty_i32, persistent=False
-            )
-            dev_map["empty_i32"] = empty_i32
-
-            wo = dev_map["width_off"]
-            c3 = wo[:, 1]
-            c4 = wo[:, 2] - wo[:, 1]
-            c2 = wo[:, 3] - wo[:, 2]
-            layer._hi2_max_tiles64[stage] = (
-                int(((c3 + 63) // 64 + (c4 + 63) // 64 + (c2 + 63) // 64).max().item())
-                if wo.numel()
-                else 0
-            )
-            layer._hi2_max_tiles128[stage] = (
-                int(
-                    ((c3 + 127) // 128 + (c4 + 127) // 128 + (c2 + 127) // 128)
-                    .max()
-                    .item()
+                empty_i32 = torch.empty(0, dtype=torch.int32, device=device)
+                layer.register_buffer(
+                    f"_hi2_{stage}_empty_i32", empty_i32, persistent=False
                 )
-                if wo.numel()
-                else 0
-            )
-            layer._hi2_max_tiles256[stage] = (
-                int(
-                    ((c3 + 255) // 256 + (c4 + 255) // 256 + (c2 + 255) // 256)
-                    .max()
-                    .item()
-                )
-                if wo.numel()
-                else 0
-            )
-            layer._hi2_max_tiles512[stage] = (
-                int(
-                    ((c3 + 511) // 512 + (c4 + 511) // 512 + (c2 + 511) // 512)
-                    .max()
-                    .item()
-                )
-                if wo.numel()
-                else 0
-            )
-            layer._hi2_weights[stage] = dev_map
+                dev_map["empty_i32"] = empty_i32
 
-        layer._hi2_staging.clear()
-        layer._hi2_processed = True
+                wo = dev_map["width_off"]
+                c3 = wo[:, 1]
+                c4 = wo[:, 2] - wo[:, 1]
+                c2 = wo[:, 3] - wo[:, 2]
+                layer._hi2_max_tiles64[stage] = (
+                    int(
+                        ((c3 + 63) // 64 + (c4 + 63) // 64 + (c2 + 63) // 64)
+                        .max()
+                        .item()
+                    )
+                    if wo.numel()
+                    else 0
+                )
+                layer._hi2_max_tiles128[stage] = (
+                    int(
+                        ((c3 + 127) // 128 + (c4 + 127) // 128 + (c2 + 127) // 128)
+                        .max()
+                        .item()
+                    )
+                    if wo.numel()
+                    else 0
+                )
+                layer._hi2_max_tiles256[stage] = (
+                    int(
+                        ((c3 + 255) // 256 + (c4 + 255) // 256 + (c2 + 255) // 256)
+                        .max()
+                        .item()
+                    )
+                    if wo.numel()
+                    else 0
+                )
+                layer._hi2_max_tiles512[stage] = (
+                    int(
+                        ((c3 + 511) // 512 + (c4 + 511) // 512 + (c2 + 511) // 512)
+                        .max()
+                        .item()
+                    )
+                    if wo.numel()
+                    else 0
+                )
+                layer._hi2_weights[stage] = dev_map
+
+            layer._hi2_processed = True
+        finally:
+            layer._hi2_staging.clear()
 
     def _apply_chunk(
         self,
@@ -360,7 +447,7 @@ class HI2MoEMethod(FusedMoEMethodBase):
 
         x16 = x.to(torch.float16).contiguous()
         flat = topk_ids.to(torch.int32).reshape(-1).contiguous()
-        prefill = tokens >= self.prefill_min_tokens
+        prefill = tokens >= self.prefill_min_tokens and num_experts <= 1024
         bm = _BLOCK_M_WIDE if prefill else _block_size_m(tokens, top_k, num_experts)
 
         sorted_ids, expert_ids, ntpp = moe_align_block_size(
@@ -373,23 +460,77 @@ class HI2MoEMethod(FusedMoEMethodBase):
 
         w13, w2 = layer._hi2_weights["w13"], layer._hi2_weights["w2"]
         k13, k2 = layer._hi2_k["w13"], layer._hi2_k["w2"]
-        gu = torch.empty(pairs, 2 * inter_dim, dtype=torch.float16, device=device)
-        y = torch.empty(pairs, hidden_dim, dtype=torch.float16, device=device)
         cta = (
             ops.moe_prefill_cta_rdna2(expert_ids, ntpp, num_experts, bm)
             if prefill
             else None
         )
+        ws = _get_workspace(device)
+        out = torch.empty(tokens, hidden_dim, dtype=torch.float16, device=device)
+        topk_w_f32 = (
+            topk_weights
+            if topk_weights.dtype == torch.float32 and topk_weights.is_contiguous()
+            else topk_weights.to(torch.float32).contiguous()
+        )
+        need_f16 = max(pairs * 2 * inter_dim, pairs * hidden_dim)
 
         if self.act_mode == "a8":
             has_cs13 = w13["inv_col_scale"].numel() > 0
             x13_rows = pairs if has_cs13 else tokens
+            act_i8, act_sc, inter_f16 = ws.ensure_a8(
+                max(x13_rows * k13, pairs * k2),
+                max(x13_rows, pairs),
+                need_f16,
+            )
+            use_fused = os.environ.get(
+                "VLLM_HI2_FUSED_FORWARD", "1"
+            ) != "0" and hasattr(torch.ops._rocm_C, "hi2_moe_forward_a8_rdna2")
+            if use_fused:
+                ops.hi2_moe_forward_a8_rdna2(
+                    x16,
+                    flat,
+                    topk_w_f32,
+                    sorted_ids,
+                    expert_ids,
+                    ntpp,
+                    ws.empty_i32 if cta is None else cta,
+                    w13,
+                    w2,
+                    layer._hi2_col_off["w13"],
+                    layer._hi2_act_offset["w13"],
+                    layer._hi2_col_off["w2"],
+                    layer._hi2_act_offset["w2"],
+                    layer._hi2_max_tiles512["w13"],
+                    layer._hi2_max_tiles128["w13"],
+                    layer._hi2_max_tiles64["w13"],
+                    layer._hi2_max_tiles512["w2"],
+                    layer._hi2_max_tiles128["w2"],
+                    layer._hi2_max_tiles64["w2"],
+                    bm,
+                    inter_dim,
+                    hidden_dim,
+                    k13,
+                    k2,
+                    gate_cap,
+                    up_cap,
+                    swiglu_mode,
+                    act_i8,
+                    act_sc,
+                    inter_f16,
+                    out,
+                )
+                return out.to(x.dtype)
+
+            gu = inter_f16.narrow(0, 0, pairs * 2 * inter_dim).view(
+                pairs, 2 * inter_dim
+            )
+            y = inter_f16.narrow(0, 0, pairs * hidden_dim).view(pairs, hidden_dim)
             x13_sdiv = top_k if has_cs13 else 1
             x13_eids = flat if has_cs13 else w13["empty_i32"]
             gemm13_sdiv = 1 if has_cs13 else top_k
 
-            xp_i8 = torch.empty(x13_rows, k13, dtype=torch.int8, device=device)
-            xp_sc = torch.empty(x13_rows, dtype=torch.float32, device=device)
+            xp_i8 = act_i8.narrow(0, 0, x13_rows * k13).view(x13_rows, k13)
+            xp_sc = act_sc.narrow(0, 0, x13_rows)
             ops.hi2_moe_transform_i8_rdna2(
                 x16,
                 x13_sdiv,
@@ -432,8 +573,8 @@ class HI2MoEMethod(FusedMoEMethodBase):
                     gu,
                 )
 
-            hp_i8 = torch.empty(pairs, k2, dtype=torch.int8, device=device)
-            hp_sc = torch.empty(pairs, dtype=torch.float32, device=device)
+            hp_i8 = act_i8.narrow(0, 0, pairs * k2).view(pairs, k2)
+            hp_sc = act_sc.narrow(0, 0, pairs)
             ops.hi2_moe_swiglu_transform_i8_rdna2(
                 gu,
                 flat,
@@ -478,7 +619,15 @@ class HI2MoEMethod(FusedMoEMethodBase):
                     y,
                 )
         else:
-            xp = torch.empty(pairs, k13, dtype=torch.float16, device=device)
+            act_f16, inter_f16 = ws.ensure_a16(
+                max(pairs * k13, pairs * k2),
+                need_f16,
+            )
+            gu = inter_f16.narrow(0, 0, pairs * 2 * inter_dim).view(
+                pairs, 2 * inter_dim
+            )
+            y = inter_f16.narrow(0, 0, pairs * hidden_dim).view(pairs, hidden_dim)
+            xp = act_f16.narrow(0, 0, pairs * k13).view(pairs, k13)
             ops.hi2_moe_transform_rdna2(
                 x16,
                 top_k,
@@ -516,7 +665,7 @@ class HI2MoEMethod(FusedMoEMethodBase):
                     gu,
                 )
 
-            hp = torch.empty(pairs, k2, dtype=torch.float16, device=device)
+            hp = act_f16.narrow(0, 0, pairs * k2).view(pairs, k2)
             ops.hi2_moe_swiglu_transform_rdna2(
                 gu,
                 flat,
@@ -556,8 +705,7 @@ class HI2MoEMethod(FusedMoEMethodBase):
                     y,
                 )
 
-        out = torch.empty(tokens, hidden_dim, dtype=torch.float16, device=device)
-        ops.hi2_moe_reduce_rdna2(y, topk_weights.to(torch.float32).contiguous(), out)
+        ops.hi2_moe_reduce_rdna2(y, topk_w_f32, out)
         return out.to(x.dtype)
 
     def apply(

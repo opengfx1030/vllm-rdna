@@ -76,7 +76,13 @@ def is_released(weight: torch.Tensor) -> bool:
     return weight.numel() == 0
 
 
-_SCRATCH: dict[tuple, torch.Tensor] = {}
+_SCRATCH: dict[torch.device, torch.Tensor] = {}
+
+
+def clear_scratch() -> None:
+    """Release persistent per-device FP16 dequant scratch buffers."""
+    _SCRATCH.clear()
+
 
 _DEQUANT_HIP: bool | None = None
 _DEQUANT_HIP_AVAIL: bool | None = None
@@ -140,11 +146,13 @@ def dequant(weight_i8: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     shape.
     """
     n, k = weight_i8.shape
-    key = (n, k, weight_i8.device)
-    buf = _SCRATCH.get(key)
-    if buf is None:
-        buf = torch.empty((n, k), dtype=torch.float16, device=weight_i8.device)
-        _SCRATCH[key] = buf
+    need = n * k
+    dev = weight_i8.device
+    flat = _SCRATCH.get(dev)
+    if flat is None or flat.numel() < need:
+        flat = torch.empty(need, dtype=torch.float16, device=dev)
+        _SCRATCH[dev] = flat
+    buf = flat.narrow(0, 0, need).view(n, k)
     if _dequant_hip_ok(weight_i8, scale):
         torch.ops._rocm_C.dequant_i8_f16_rdna2(weight_i8, scale, buf)
     else:

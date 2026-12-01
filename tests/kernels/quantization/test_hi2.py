@@ -998,3 +998,171 @@ def test_gpu_hi2_moe_method_routed_experts_parity_and_tp4(
         )
         assert float((out_tp1.float() - ref.float()).abs().max()) < tol and rel1 < 2e-2
         assert float((out_tp4 - ref.float()).abs().max()) < tol and rel4 < 2e-2
+
+
+@pytest.mark.skipif(not _gpu_hi2_available(), reason="needs gfx1030 and built _rocm_C")
+@pytest.mark.parametrize("hidden", [1536, 132])
+def test_gpu_hi2_reduce_vec8_and_fallback_bit_exact(hidden: int):
+    from vllm import _custom_ops as ops
+
+    device = torch.device("cuda:0")
+    gen = torch.Generator(device="cpu").manual_seed(55 + hidden)
+    tokens, top_k = 5, 8
+    rows = torch.randn(tokens * top_k, hidden, generator=gen).to(
+        device=device, dtype=torch.float16
+    )
+    tw = torch.softmax(torch.randn(tokens, top_k, generator=gen), dim=-1).to(
+        device=device, dtype=torch.float32
+    )
+    out = torch.empty(tokens, hidden, dtype=torch.float16, device=device)
+    ops.hi2_moe_reduce_rdna2(rows, tw, out)
+
+    acc = torch.zeros(tokens, hidden, dtype=torch.float32, device=device)
+    rows_3d = rows.view(tokens, top_k, hidden)
+    for j in range(top_k):
+        acc = torch.addcmul(acc, rows_3d[:, j, :].float(), tw[:, j : j + 1])
+    want = acc.to(torch.float16)
+    assert torch.equal(out, want)
+
+
+@pytest.mark.skipif(not _gpu_hi2_available(), reason="needs gfx1030 and built _rocm_C")
+def test_gpu_hi2_fused_forward_parity_and_no_leak(monkeypatch: pytest.MonkeyPatch):
+    from types import SimpleNamespace
+
+    from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+    from vllm.model_executor.layers.quantization.hi2 import HI2Config
+    from vllm.model_executor.layers.quantization.hi2_moe import (
+        HI2MoEMethod,
+        release_hi2_workspaces,
+    )
+
+    monkeypatch.setenv("VLLM_HI2_ACT", "a8")
+    experts, hidden, inter, top_k = 8, 256, 256, 2
+    w13 = _make_synthetic_stack(experts, 2, inter, hidden, seed=41)
+    w2 = _make_synthetic_stack(experts, 1, hidden, inter, seed=42)
+    # Verify all-1.0 col_scale is dropped during processing.
+    w13["col_scale"] = torch.ones(experts, hidden, dtype=torch.float16)
+
+    cfg = HI2Config.from_config({"quant_method": "hi2", "format_version": "4.1"})
+    moe_cfg = make_dummy_moe_config(
+        num_experts=experts,
+        experts_per_token=top_k,
+        hidden_dim=hidden,
+        intermediate_size=inter,
+        in_dtype=torch.float16,
+    )
+    moe_cfg.moe_parallel_config.tp_size = 1
+    moe_cfg.moe_parallel_config.tp_rank = 0
+    moe_cfg.intermediate_size_per_partition = inter
+    moe_cfg.swiglu_limit = 10.0
+    exp_mgr = SimpleNamespace(
+        local_num_experts=experts,
+        num_fused_shared_experts=0,
+        placement_strategy="linear",
+        expert_map=None,
+        expert_mask=None,
+        routing_tables=None,
+        map_global_to_local=lambda idx: idx,
+    )
+    layer = RoutedExperts(
+        "model.layers.1.mlp.experts",
+        torch.float16,
+        moe_cfg,
+        cfg,
+        expert_map_manager=exp_mgr,
+        swiglu_limit=10.0,
+    )
+    assert isinstance(layer.quant_method, HI2MoEMethod)
+    weight_items = [(f"gate_up.hi2v4_{fld}", t) for fld, t in w13.items()] + [
+        (f"down.hi2v4_{fld}", t) for fld, t in w2.items()
+    ]
+    list(layer.load_weights(weight_items))
+    device = torch.device("cuda:0")
+    layer.to(device)
+    layer.quant_method.process_weights_after_loading(layer)
+    assert layer._hi2_weights["w13"]["inv_col_scale"].numel() == 0
+
+    g = torch.Generator(device="cpu").manual_seed(99)
+    for tokens in (2, 24):
+        x = (torch.randn(tokens, hidden, generator=g) * 0.5).to(
+            device=device, dtype=torch.float16
+        )
+        logits = torch.randn(tokens, experts, generator=g)
+        topk_ids = torch.topk(logits, top_k, dim=-1).indices.to(device=device)
+        topk_w = torch.softmax(logits.gather(1, topk_ids.cpu()), dim=-1).to(
+            device=device, dtype=torch.float32
+        )
+        monkeypatch.setenv("VLLM_HI2_FUSED_FORWARD", "0")
+        out_unfused = layer.quant_method.apply(layer, x, topk_w, topk_ids, None, None)
+        monkeypatch.setenv("VLLM_HI2_FUSED_FORWARD", "1")
+        out_fused = layer.quant_method.apply(layer, x, topk_w, topk_ids, None, None)
+        assert isinstance(out_unfused, torch.Tensor)
+        assert isinstance(out_fused, torch.Tensor)
+        assert torch.equal(out_fused, out_unfused)
+
+    # Zero steady-state workspace growth / leak check across repeated calls.
+    x_loop = (torch.randn(24, hidden, generator=g) * 0.5).to(
+        device=device, dtype=torch.float16
+    )
+    logits = torch.randn(24, experts, generator=g)
+    topk_ids = torch.topk(logits, top_k, dim=-1).indices.to(device=device)
+    topk_w = torch.softmax(logits.gather(1, topk_ids.cpu()), dim=-1).to(
+        device=device, dtype=torch.float32
+    )
+    for _ in range(3):
+        warm_out = layer.quant_method.apply(layer, x_loop, topk_w, topk_ids, None, None)
+        del warm_out
+    torch.accelerator.synchronize()
+    baseline_alloc = torch.accelerator.memory_allocated(device)
+    for _ in range(50):
+        out = layer.quant_method.apply(layer, x_loop, topk_w, topk_ids, None, None)
+        del out
+    torch.accelerator.synchronize()
+    assert torch.accelerator.memory_allocated(device) == baseline_alloc
+    release_hi2_workspaces()
+    assert torch.accelerator.memory_allocated(device) < baseline_alloc
+
+
+@pytest.mark.skipif(not _gpu_hi2_available(), reason="needs gfx1030 and built _rocm_C")
+def test_gpu_moe_prefill_cta_512_experts():
+    from vllm import _custom_ops as ops
+    from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
+        moe_align_block_size,
+    )
+
+    device = torch.device("cuda:0")
+    tokens, top_k, num_experts, bm = 32, 16, 512, 8
+    g = torch.Generator(device="cpu").manual_seed(123)
+    logits = torch.randn(tokens, num_experts, generator=g)
+    topk_ids = torch.topk(logits, top_k, dim=-1).indices.to(
+        device=device, dtype=torch.int32
+    )
+    _, expert_ids, ntpp = moe_align_block_size(
+        topk_ids.reshape(tokens * top_k, 1),
+        bm,
+        num_experts,
+        pad_sorted_ids=True,
+        ignore_invalid_experts=True,
+    )
+    cta = ops.moe_prefill_cta_rdna2(expert_ids, ntpp, num_experts, bm)
+    assert cta.ndim == 2 and cta.shape[1] == 4
+
+    total_padded = int(ntpp.item())
+    nblk = total_padded // bm
+    active_exp_ids = expert_ids[:nblk].cpu()
+    active_cta = cta[cta[:, 0] >= 0].cpu()
+    assert active_cta.numel() > 0
+    assert ((active_cta[:, 0] >= 0) & (active_cta[:, 0] < num_experts)).all()
+    assert ((active_cta[:, 2] > 0) & (active_cta[:, 2] <= 32)).all()
+    assert (active_cta[:, 2] % bm == 0).all()
+    assert int(active_cta[:, 2].sum().item()) == total_padded
+
+    # Verify total covered blocks per expert match expert_ids[:nblk].
+    cta_exp_counts = torch.zeros(num_experts, dtype=torch.int64)
+    for row in active_cta:
+        cta_exp_counts[int(row[0])] += int(row[2]) // bm
+    expected_counts = torch.bincount(
+        active_exp_ids.to(torch.int64), minlength=num_experts
+    )
+    assert torch.equal(cta_exp_counts, expected_counts)

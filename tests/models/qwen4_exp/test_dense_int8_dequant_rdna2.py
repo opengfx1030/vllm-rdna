@@ -243,3 +243,29 @@ def test_make_shadow_excludes_kv_b_proj_by_default(monkeypatch):
     di.make_shadow(kv_b_allowed)
     assert hasattr(kv_b_allowed, "weight_i8")
     assert kv_b_allowed.weight.numel() == 0
+
+
+def test_dequant_scratch_single_flat_buffer_no_leak(monkeypatch):
+    """Single per-device scratch flat buffer prevents multi-shape VRAM leaks."""
+    from vllm.model_executor.layers import rdna_dense_int8 as di
+
+    monkeypatch.setattr(di, "_DEQUANT_HIP", True)
+    di.clear_scratch()
+
+    def run_shape(n: int, k: int) -> torch.Tensor:
+        w = torch.randint(-127, 128, (n, k), dtype=torch.int8, device="cuda")
+        s = torch.rand(n, dtype=torch.float16, device="cuda") + 0.1
+        return di.dequant(w, s)
+
+    big = run_shape(512, 512)
+    ptr = big.data_ptr()
+    alloc_after_big = torch.accelerator.memory_allocated()
+    for n, k in ((128, 256), (256, 128), (64, 512)):
+        buf = run_shape(n, k)
+        assert buf.data_ptr() == ptr
+        assert torch.accelerator.memory_allocated() == alloc_after_big
+
+    del big, buf
+    di.clear_scratch()
+    assert len(di._SCRATCH) == 0
+    assert torch.accelerator.memory_allocated() < alloc_after_big
