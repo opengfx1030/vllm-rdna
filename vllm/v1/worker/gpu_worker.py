@@ -1995,6 +1995,25 @@ class Worker(WorkerBase):
     def elastic_ep_execute(self, execute_method: str, *args, **kwargs):
         return self.elastic_ep_executor.execute(execute_method, *args, **kwargs)
 
+    def hot_reload_forward(
+        self,
+        module_path: str,
+        sha256: str,
+        recapture_graphs: bool | str = True,
+    ) -> dict[str, Any]:
+        return self.model_runner.hot_reload_forward(
+            module_path, sha256, recapture_graphs=recapture_graphs
+        )
+
+    def restore_forward(
+        self,
+        recapture_graphs: bool | str = True,
+    ) -> dict[str, Any]:
+        return self.model_runner.restore_forward(recapture_graphs=recapture_graphs)
+
+    def forward_hot_reload_status(self) -> dict[str, Any]:
+        return self.model_runner.forward_hot_reload_status()
+
 
 def init_worker_distributed_environment(
     vllm_config: VllmConfig,
