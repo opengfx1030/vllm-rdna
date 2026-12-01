@@ -189,10 +189,10 @@ class HYV4FlashModel(nn.Module):
         )
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers,
-            lambda layer_prefix: HYV4FlashDecoderLayer(
+            lambda prefix: HYV4FlashDecoderLayer(
                 config=config,
                 vllm_config=vllm_config,
-                prefix=layer_prefix,
+                prefix=prefix,
                 topk_indices_buffer=self.topk_indices_buffer,
             ),
             prefix=f"{prefix}.layers",

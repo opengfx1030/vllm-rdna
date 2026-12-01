@@ -39,6 +39,8 @@ namespace vllm {
 namespace rdna {
 namespace hy4 {
 
+#if defined(__HIP__RDNA2__) || !defined(__HIP_DEVICE_COMPILE__)
+
 constexpr int kNopeDim = 512;
 constexpr int kRopeDim = 64;
 constexpr int kCombDim = kNopeDim + kRopeDim;  // 576
@@ -66,8 +68,6 @@ static SparseMLAWorkspace& get_sparse_mla_workspace() {
   static SparseMLAWorkspace ws;
   return ws;
 }
-
-#if defined(__HIP__RDNA2__) || !defined(__HIP_DEVICE_COMPILE__)
 
 template <typename ScalarT, bool IS_SWA, bool SPLIT>
 __global__ __launch_bounds__(32) void sparse_mla_fp16_kernel(

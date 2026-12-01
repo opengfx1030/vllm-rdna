@@ -39,11 +39,9 @@ namespace vllm {
 namespace rdna {
 namespace hy4 {
 
-constexpr int kIndexDim = 128;
-constexpr int kRopeHalf = 32;
-constexpr int kPoolPageSize = 64;
-
 #if defined(__HIP__RDNA2__) || !defined(__HIP_DEVICE_COMPILE__)
+
+constexpr int kIndexDim = 128;
 
 // ── Shared Wave32 helpers: RoPE, 128-pt FWHT, FP8 power-of-two quant ───────
 
@@ -942,7 +940,7 @@ void indexpool_expand_groups_rdna2(torch::Tensor logits, torch::Tensor upper,
 
   const int count = std::min<int>(static_cast<int>(budget), width);
   TORCH_CHECK(count <= 1024, "indexpool_expand_groups_rdna2: count <= 1024");
-  auto topk_res = logits.topk(count, -1, false, false);
+  auto topk_res = logits.topk(count, -1, /*largest=*/true, /*sorted=*/false);
   torch::Tensor values = std::get<0>(topk_res).contiguous();
   torch::Tensor indices = std::get<1>(topk_res).contiguous();
 

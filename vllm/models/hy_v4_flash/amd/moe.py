@@ -28,7 +28,10 @@ def _defers_allreduce(config: HYV4FlashConfig) -> bool:
 def _post_norm(norm: RMSNorm | None, x: torch.Tensor, reduce: bool) -> torch.Tensor:
     if norm is None:
         return x
-    return fused_allreduce_rms_norm(x, None, norm)[0] if reduce else norm(x)
+    if not reduce:
+        return norm(x)
+    out = fused_allreduce_rms_norm(x, None, norm)
+    return out[0] if isinstance(out, tuple) else out
 
 
 class HYV4FlashFeedForward(HYV4FeedForward):

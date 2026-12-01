@@ -522,8 +522,13 @@ torch::Tensor engram_hash_ids_rdna2(
   const int num_tokens = static_cast<int>(input_ids.numel());
   const int num_layers = static_cast<int>(multipliers.size(0));
   const int max_ngram = static_cast<int>(multipliers.size(1));
-  const int num_heads = static_cast<int>(primes.size(-1));
   const int n_hash_cols = static_cast<int>(offsets.size(1));
+  TORCH_CHECK(
+      max_ngram >= 2 && n_hash_cols % (max_ngram - 1) == 0,
+      "engram_hash_ids_rdna2: n_hash_cols must be divisible by max_ngram - 1");
+  const int num_heads = n_hash_cols / (max_ngram - 1);
+  TORCH_CHECK(primes.numel() == static_cast<int64_t>(num_layers) * n_hash_cols,
+              "engram_hash_ids_rdna2: primes element count mismatch");
   const int num_reqs = static_cast<int>(seq_lens.numel());
 
   auto out = torch::empty({num_layers, num_tokens, n_hash_cols},

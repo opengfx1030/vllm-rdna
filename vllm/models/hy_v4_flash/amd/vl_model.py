@@ -8,6 +8,7 @@ import torch
 from torch import nn
 
 from vllm.config import VllmConfig
+from vllm.logger import init_logger
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     WeightsMapper,
@@ -15,6 +16,8 @@ from vllm.model_executor.models.utils import (
 )
 
 from .model import HYV4FlashForCausalLM
+
+logger = init_logger(__name__)
 
 
 class HYV4FlashVLForConditionalGeneration(nn.Module):
@@ -38,10 +41,8 @@ class HYV4FlashVLForConditionalGeneration(nn.Module):
         super().__init__()
         self.config = vllm_config.model_config.hf_config
         text_config = vllm_config.model_config.hf_text_config
-        self.language_model_only = bool(
-            vllm_config.model_config.multimodal_config is not None
-            and vllm_config.model_config.multimodal_config.language_model_only
-        )
+        mm_cfg = vllm_config.model_config.multimodal_config
+        self.language_model_only = bool(mm_cfg is None or mm_cfg.language_model_only)
         self.language_model = HYV4FlashForCausalLM(
             vllm_config=vllm_config.with_hf_config(text_config),
             prefix=maybe_prefix(prefix, "language_model"),
@@ -77,6 +78,10 @@ class HYV4FlashVLForConditionalGeneration(nn.Module):
         for name, value in weights:
             if name.startswith(("vit.", "visual.", "vision_model.")):
                 if self.language_model_only:
+                    logger.warning_once(
+                        "HYV4Flash vision tower is not ported to RDNA2 yet; "
+                        "skipping vision weights (language-model-only mode)."
+                    )
                     continue
                 raise NotImplementedError(
                     "HYV4Flash vision tower is not ported to RDNA2 yet; "

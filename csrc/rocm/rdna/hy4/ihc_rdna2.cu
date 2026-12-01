@@ -32,6 +32,9 @@ namespace rdna {
 namespace hy4 {
 
 constexpr int kHc = 4;
+
+#if defined(__HIP__RDNA2__) || !defined(__HIP_DEVICE_COMPILE__)
+
 constexpr int kMix = 2 * kHc;  // 8 (4 pre + 4 post)
 constexpr int kThreads = 256;
 constexpr int kPreSplits = 32;
@@ -39,8 +42,6 @@ constexpr int kPreSplits = 32;
 __device__ __forceinline__ float ihc_sigmoidf(float x) {
   return 1.0f / (1.0f + expf(-x));
 }
-
-#if defined(__HIP__RDNA2__) || !defined(__HIP_DEVICE_COMPILE__)
 
 template <typename T>
 __global__ void ihc_post_kernel(const uint16_t* __restrict__ x,    // [T, H]

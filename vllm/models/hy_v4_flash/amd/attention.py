@@ -227,4 +227,5 @@ class HYV4FlashAttention(nn.Module):
         out = self.o_proj(out)[0]
         if self.post_proj_norm is None:
             return out
-        return fused_allreduce_rms_norm(out, None, self.post_proj_norm)[0]
+        normed = fused_allreduce_rms_norm(out, None, self.post_proj_norm)
+        return normed[0] if isinstance(normed, tuple) else normed

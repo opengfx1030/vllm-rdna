@@ -194,6 +194,84 @@ def test_engram_ops_and_uva_rdna2():
     assert (hashes[:, 4:, :] == -1).all()
     assert (hashes[:, :4, :] >= 0).all()
 
+    # Verify exact rolling-hash math (shift=1, 2) + no OOB write when last token live.
+    tmap_cpu = token_map.tolist()
+    mult_cpu = multipliers.tolist()
+    prm_cpu = primes.flatten(1).tolist()
+    off_cpu = offsets.tolist()
+    inp_cpu = input_ids.tolist()
+    qsl_cpu = qsl.tolist()
+    sl_cpu = seq_lens.tolist()
+    lb_cpu = lookback.tolist()
+    ref_hashes = torch.full((num_layers, 7, n_cols), -1, dtype=torch.int32)
+    mask64 = (1 << 64) - 1
+    for layer in range(num_layers):
+        for req, (st, en) in enumerate(zip(qsl_cpu, qsl_cpu[1:])):
+            chunk_start = sl_cpu[req] - (en - st)
+            for t in range(st, en):
+                if inp_cpu[t] in (61, 63):
+                    continue
+                logical = chunk_start + (t - st)
+                rolling_u = 0
+                blocked = False
+                for shift in range(max_ngram):
+                    lb_pos = logical - shift
+                    if lb_pos >= chunk_start:
+                        bid = inp_cpu[t - shift]
+                        src = tmap_cpu[bid] if 0 <= bid < vocab else -1
+                    else:
+                        col = chunk_start - 1 - lb_pos
+                        if 0 <= col < (max_ngram - 1):
+                            wid = lb_cpu[req][col]
+                            src = (
+                                0 if wid < 0 else (tmap_cpu[wid] if wid < vocab else -1)
+                            )
+                        else:
+                            src = 0
+                    if lb_pos < 0 or src == -1:
+                        blocked = True
+                    val = 0 if blocked else src
+                    rolling_u ^= (val * mult_cpu[layer][shift]) & mask64
+                    if shift > 0:
+                        rolling_s = (
+                            rolling_u - (1 << 64) if (rolling_u >> 63) else rolling_u
+                        )
+                        for h in range(num_heads):
+                            col_idx = (shift - 1) * num_heads + h
+                            prime = prm_cpu[layer][col_idx]
+                            offset = off_cpu[layer][col_idx]
+                            rem = abs(rolling_s) % prime
+                            if rolling_s < 0:
+                                rem = -rem
+                            hashed = rem + offset
+                            if hashed < offset:
+                                hashed += prime
+                            ref_hashes[layer, t, col_idx] = hashed
+    assert torch.equal(hashes.cpu(), ref_hashes)
+
+    # Run with all 7 tokens active (last token live, id=2) to ensure no OOB write.
+    input_live = torch.tensor(
+        [5, 6, 7, 10, 61, 63, 2], device="cuda", dtype=torch.int32
+    )
+    qsl_live = torch.tensor([0, 3, 7], device="cuda", dtype=torch.int32)
+    hashes_live = ops.engram_hash_ids_rdna2(
+        input_live,
+        token_map,
+        qsl_live,
+        seq_lens,
+        lookback,
+        multipliers,
+        primes.flatten(1).contiguous(),
+        offsets,
+        visual_ids,
+        7,
+        0,
+        63,
+        -1,
+    )
+    assert (hashes_live[:, 6, :] >= 0).all()
+    assert (hashes_live[:, 4:6, :] == -1).all()
+
     # Check UVA pinned CPU int8 + fp16 scale lookup & RMSNorm
     total_rows = int((primes[0].sum()).item()) + 16
     head_dim = 96
