@@ -501,20 +501,40 @@ __global__ __launch_bounds__(32) void pool_quantize_write_kernel(
 
 // ── 4. expand_groups: mask columns + LDS bitonic sort + expand & pad -1 ──────
 
-__global__ void mask_columns_kernel(float* __restrict__ logits,
-                                    const int32_t* __restrict__ upper,
-                                    int64_t stride0, int width) {
+__device__ __forceinline__ int64_t pack_logit_key(float v, int col) {
+  uint32_t bits = float_as_u32(v);
+  const uint32_t abs_bits = bits & 0x7FFFFFFFu;
+  if (abs_bits > 0x7F800000u || bits == 0xFF800000u) {
+    return LLONG_MIN;
+  }
+  if (abs_bits == 0u) {
+    bits = 0u;  // canonicalize -0.0f to +0.0f
+  }
+  const uint32_t ordered = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
+  const int64_t hi =
+      static_cast<int64_t>(static_cast<int32_t>(ordered ^ 0x80000000u));
+  const uint64_t lo = static_cast<uint64_t>(0x7FFFFFFF - col);
+  return static_cast<int64_t>((static_cast<uint64_t>(hi) << 31) | lo);
+}
+
+__global__ void mask_and_pack_keys_kernel(const float* __restrict__ logits,
+                                          const int32_t* __restrict__ upper,
+                                          int64_t* __restrict__ keys,
+                                          int64_t stride0, int width) {
   const int row = blockIdx.y;
   const int col = blockIdx.x * blockDim.x + threadIdx.x;
   if (col >= width) return;
-  if (col >= upper[row]) {
-    logits[static_cast<int64_t>(row) * stride0 + col] = -INFINITY;
+  int64_t key = LLONG_MIN;
+  if (col < upper[row]) {
+    key =
+        pack_logit_key(logits[static_cast<int64_t>(row) * stride0 + col], col);
   }
+  keys[static_cast<int64_t>(row) * width + col] = key;
 }
 
 template <int COUNT_P2>
 __global__ __launch_bounds__(COUNT_P2) void expand_groups_kernel(
-    const float* __restrict__ values,     // [rows, count]
+    const int64_t* __restrict__ values,   // [rows, count]
     const int64_t* __restrict__ indices,  // [rows, count]
     const int64_t* __restrict__ logical,  // [rows]
     const uint8_t* __restrict__ active,   // [rows]
@@ -525,9 +545,9 @@ __global__ __launch_bounds__(COUNT_P2) void expand_groups_kernel(
   __shared__ int s_idx[COUNT_P2];
 
   if (tid < count) {
-    const float v = values[static_cast<int64_t>(row) * count + tid];
+    const int64_t v = values[static_cast<int64_t>(row) * count + tid];
     const int64_t idx = indices[static_cast<int64_t>(row) * count + tid];
-    s_idx[tid] = (v != -INFINITY) ? static_cast<int>(idx) : INT_MAX;
+    s_idx[tid] = (v != LLONG_MIN) ? static_cast<int>(idx) : INT_MAX;
   } else {
     s_idx[tid] = INT_MAX;
   }
@@ -932,22 +952,23 @@ void indexpool_expand_groups_rdna2(torch::Tensor logits, torch::Tensor upper,
   const at::cuda::CUDAGuard device_guard(logits.device());
   auto stream = at::cuda::getCurrentCUDAStream();
 
+  auto keys = torch::empty({rows, width}, logits.options().dtype(torch::kLong));
   dim3 mask_grid((width + 255) / 256, rows);
-  vllm::rdna::hy4::mask_columns_kernel<<<mask_grid, 256, 0, stream>>>(
-      logits.data_ptr<float>(), upper.data_ptr<int32_t>(), logits.stride(0),
-      width);
+  vllm::rdna::hy4::mask_and_pack_keys_kernel<<<mask_grid, 256, 0, stream>>>(
+      logits.data_ptr<float>(), upper.data_ptr<int32_t>(),
+      keys.data_ptr<int64_t>(), logits.stride(0), width);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 
   const int count = std::min<int>(static_cast<int>(budget), width);
   TORCH_CHECK(count <= 1024, "indexpool_expand_groups_rdna2: count <= 1024");
-  auto topk_res = logits.topk(count, -1, /*largest=*/true, /*sorted=*/false);
+  auto topk_res = keys.topk(count, -1, /*largest=*/true, /*sorted=*/false);
   torch::Tensor values = std::get<0>(topk_res).contiguous();
   torch::Tensor indices = std::get<1>(topk_res).contiguous();
 
   auto exp_launch = [&](auto p2_tag) {
     constexpr int P2 = decltype(p2_tag)::value;
     vllm::rdna::hy4::expand_groups_kernel<P2><<<rows, P2, 0, stream>>>(
-        values.data_ptr<float>(), indices.data_ptr<int64_t>(),
+        values.data_ptr<int64_t>(), indices.data_ptr<int64_t>(),
         logical.data_ptr<int64_t>(),
         reinterpret_cast<const uint8_t*>(active.data_ptr<bool>()),
         out.data_ptr<int32_t>(), count, static_cast<int>(ratio), out_width,

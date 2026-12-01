@@ -751,3 +751,60 @@ def test_hy4_ihc_large_batch_deterministic(tokens: int):
     hg = torch.sigmoid(hm * head_sc + head_base) + hc_eps
     href = (hg.unsqueeze(-1) * res.float()).sum(dim=1).half()
     torch.testing.assert_close(h0, href, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.parametrize("rows,width", [(16, 640), (6, 4096)])
+def test_indexpool_expand_groups_tied_logits_deterministic(rows, width):
+    ratio = 4
+    budget = 511
+    out_width = 2048
+    upper_val = 625
+
+    # Heavy ties across positive, +/-0.0, and negative logits around the 511th boundary.
+    pattern = torch.tensor(
+        [1.25, -0.5, 0.0, -0.0, 2.5, -3.25, 0.0, -0.5, -1.75, 1.25] * 4,
+        device="cuda",
+        dtype=torch.float32,
+    )
+    cols = torch.arange(width, device="cuda")
+    logits_base = (
+        pattern[cols % pattern.numel()].unsqueeze(0).expand(rows, width).clone()
+    )
+    logits_base[:, :8] = 10.0
+    logits_base[:, 200] = float("-inf")
+    logits_base[0, 120:140] = -4.0
+
+    upper = torch.full((rows,), upper_val, device="cuda", dtype=torch.int32)
+    logical = upper.to(torch.int64) * ratio + 2
+    active = torch.ones((rows,), device="cuda", dtype=torch.bool)
+
+    ref_idx = torch.full((rows, out_width), -1, device="cuda", dtype=torch.int32)
+    masked = logits_base.clone()
+    masked[:, upper_val:] = float("-inf")
+    _, sorted_cols = torch.sort(masked, dim=-1, descending=True, stable=True)
+    for r in range(rows):
+        cand = sorted_cols[r, :budget]
+        valid = masked[r, cand] != float("-inf")
+        chosen = torch.sort(cand[valid]).values
+        pos = 0
+        for g in chosen.tolist():
+            for m in range(ratio):
+                if pos < out_width:
+                    ref_idx[r, pos] = g * ratio + m
+                    pos += 1
+        for m in range(3):
+            if pos < out_width:
+                ref_idx[r, pos] = upper_val * ratio + m
+                pos += 1
+
+    first = torch.empty((rows, out_width), device="cuda", dtype=torch.int32)
+    ops.indexpool_expand_groups_rdna2(
+        logits_base.clone(), upper, budget, logical, active, ratio, first
+    )
+    assert torch.equal(first, ref_idx)
+    for _ in range(10):
+        again = torch.empty_like(first)
+        ops.indexpool_expand_groups_rdna2(
+            logits_base.clone(), upper, budget, logical, active, ratio, again
+        )
+        assert torch.equal(first, again)
