@@ -772,7 +772,12 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         if indexer_metadata.num_actual_tokens != num_tokens:
             raise RuntimeError("QSA main and side metadata token counts disagree")
         layerwise_streamer = getattr(self, "_layerwise_streamer", None)
-        if layerwise_streamer is not None:
+        use_sparse_stream = (
+            layerwise_streamer is not None
+            and not self.use_fused_qsa_prepare
+            and layerwise_streamer.is_sparse_qsa_step(self.layer_name)
+        )
+        if layerwise_streamer is not None and not use_sparse_stream:
             layerwise_streamer.before_layer(self.layer_name)
         try:
             selected, main_outputs = self.indexer(
@@ -789,6 +794,14 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 self.indexer.output_width,
             ):
                 raise RuntimeError("QSA indexer returned an invalid selection shape")
+            if use_sparse_stream:
+                assert layerwise_streamer is not None
+                layerwise_streamer.prepare_sparse_qsa_layer(
+                    self.layer_name,
+                    selected,
+                    indexer_metadata.token_to_req[:num_tokens],
+                    main_metadata,
+                )
             impl = self.impl
             if main_outputs is None:
                 assert key is not None and value is not None

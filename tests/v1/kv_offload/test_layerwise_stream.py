@@ -11,6 +11,7 @@ import torch
 from tests.v1.core.utils import get_kv_cache_configs
 from vllm.config import ModelConfig, VllmConfig
 from vllm.sampling_params import SamplingParams
+from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
@@ -804,6 +805,469 @@ def test_fresh_stage_blocks_zeroed_in_place(device_type: str) -> None:
         streamer.before_layer(layer_names[1])
         assert torch.all(group.stage_byte_views[1][1:3] == 0)
         assert torch.all(group.stage_byte_views[1][0] == 0x5A)
+        streamer.after_layer(layer_names[1])
+        streamer.finish_step()
+    finally:
+        streamer.shutdown()
+
+
+def _make_streamer_harness(
+    *,
+    device: torch.device,
+    layout: str = "LBNHC",
+    block_size: int = 8,
+    num_layers: int = 4,
+    host_num_blocks: int = 24,
+    stage_num_blocks: int = 12,
+    hot_num_blocks: int = 0,
+    max_num_reqs: int = 4,
+    max_model_len: int = 64,
+    is_qsa: bool = False,
+):
+    from dataclasses import dataclass
+
+    @dataclass
+    class _DummyQSA:
+        name: str
+        kv_cache: torch.Tensor
+        indexer: object = object()
+        topk_indices_buffer: torch.Tensor = torch.empty(0)
+        use_fused_qsa_prepare: bool = False
+
+    class _DummyAttn:
+        def __init__(self, name: str) -> None:
+            self.name = name
+            self.kv_cache = torch.tensor([])
+
+    vllm_config = _make_config(
+        max_model_len=max_model_len, max_num_seqs=max_num_reqs, layout=layout
+    )
+    layer_names = [f"model.layers.{i}.attn" for i in range(num_layers)]
+    spec = FullAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=2,
+        head_size=16,
+        dtype=torch.float16,
+    )
+    page_bytes = spec.page_size_bytes
+    host_size = num_layers * host_num_blocks * page_bytes
+    kv_cache_config = KVCacheConfig(
+        num_blocks=host_num_blocks,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=host_size,
+                layers=layer_names,
+                layer_stride=host_num_blocks * page_bytes,
+                block_stride=page_bytes,
+                offset=0,
+                host_resident=True,
+            )
+        ],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                layer_names=layer_names,
+                kv_cache_spec=spec,
+                host_resident=True,
+                enable_kv_transfer=False,
+                role=KVCacheGroupRole.LAYERWISE_HOST,
+            )
+        ],
+        layerwise_host_num_blocks=host_num_blocks,
+        layerwise_stage_num_blocks=stage_num_blocks,
+        layerwise_num_slots=2,
+        layerwise_hot_num_blocks=hot_num_blocks,
+    )
+    forward_ctx = {
+        n: (_DummyQSA(n, torch.tensor([])) if is_qsa else _DummyAttn(n))
+        for n in layer_names
+    }
+    block_tables = BlockTables(
+        block_sizes=[block_size],
+        max_num_reqs=max_num_reqs,
+        max_num_batched_tokens=max_model_len,
+        max_num_blocks_per_group=[cdiv(max_model_len, block_size) + 4],
+        device=device,
+    )
+    _, streamer = allocate_layerwise_kv_caches(
+        kv_cache_config=kv_cache_config,
+        vllm_config=vllm_config,
+        device=device,
+        kernel_block_sizes=[block_size],
+        forward_context=forward_ctx,
+        block_tables=block_tables,
+    )
+    return layer_names, forward_ctx, block_tables, streamer
+
+
+@pytest.mark.parametrize(
+    "device_type",
+    ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"],
+)
+def test_lbnhc_subblock_dirty_d2h(
+    device_type: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sub-block D2H writes only [t_lo..t_hi) and leaves host tail untouched."""
+    monkeypatch.setenv("VLLM_KV_LAYERWISE_OFFLOAD", "1")
+    monkeypatch.setenv("VLLM_KV_LAYERWISE_OFFLOAD_HOT_GIB", "0")
+    device = torch.device(device_type)
+    layer_names, forward_ctx, block_tables, streamer = _make_streamer_harness(
+        device=device, layout="LBNHC", block_size=8, num_layers=3, hot_num_blocks=0
+    )
+    try:
+        group = streamer.groups[0]
+        assert group.can_subblock_d2h
+        tok_bytes = group.token_bytes
+
+        # Fill host block 4 with distinct sentinel (0x3C) on every token slot.
+        for hv in group.host_byte_views:
+            hv[4].fill_(0x3C)
+
+        block_tables.append_block_ids(0, ([4],), overwrite=True)
+        # Step computes tokens [5..6] (n_comp=5, seq_len=6, rollback=1 -> [4..6)).
+        pos = torch.tensor([5], dtype=torch.int64, device=device)
+        streamer.prepare_step(
+            dummy_run=False,
+            num_reqs=1,
+            idx_mapping_np=np.asarray([0], dtype=np.int32),
+            num_computed_tokens_np=np.asarray([5], dtype=np.int32),
+            seq_lens_np=np.asarray([6], dtype=np.int32),
+            query_start_loc_np=np.asarray([0, 1], dtype=np.int32),
+            positions=pos,
+            num_tokens_padded=1,
+            block_tables=block_tables,
+            num_reqs_padded=1,
+            max_spec_rollback=1,
+        )
+        assert group.layer_plans[0].store_sizes.tolist() == [2 * tok_bytes]
+        for lname in layer_names:
+            streamer.before_layer(lname)
+            # Dirty slots [4, 5] get poisoned to 0x77 in host after store,
+            # while compute mutates stage slots [4, 5] only.
+            cache = forward_ctx[lname].kv_cache
+            sid = int(block_tables.input_block_tables[0][0, 0].item())
+            cache.view(torch.int8).reshape(-1, group.page_size_bytes)[
+                sid, 4 * tok_bytes : 6 * tok_bytes
+            ] = 0x77
+            streamer.after_layer(lname)
+        streamer.finish_step()
+        streamer.wait_for_stores()
+
+        for l_idx in range(len(layer_names)):
+            blk = group.host_byte_views[l_idx][4]
+            assert torch.all(blk[: 4 * tok_bytes] == 0x3C)
+            assert torch.all(blk[4 * tok_bytes : 6 * tok_bytes] == 0x77)
+            assert torch.all(blk[6 * tok_bytes :] == 0x3C)
+    finally:
+        streamer.shutdown()
+
+
+@pytest.mark.parametrize(
+    "device_type",
+    ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"],
+)
+def test_hot_cache_hit_lru_cow_and_zeroing(
+    device_type: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Hot cache serves hits with zero H2D, evicts LRU, and handles CoW."""
+    monkeypatch.setenv("VLLM_KV_LAYERWISE_OFFLOAD", "1")
+    device = torch.device(device_type)
+    # hot_num_blocks=4 -> hot_cap=3 (slots 1, 2, 3)
+    layer_names, forward_ctx, block_tables, streamer = _make_streamer_harness(
+        device=device,
+        layout="LBNHC",
+        block_size=8,
+        num_layers=3,
+        host_num_blocks=20,
+        stage_num_blocks=8,
+        hot_num_blocks=4,
+    )
+    try:
+        group = streamer.groups[0]
+        assert group.hot_cap == 3
+        for hv in group.hot_byte_views:
+            hv.fill_(0x5A)
+
+        # Prefill 3 fresh blocks [2, 3, 4] (18 tokens): fits inside hot_cap=3.
+        block_tables.append_block_ids(0, ([2, 3, 4],), overwrite=True)
+        streamer.prepare_step(
+            dummy_run=False,
+            num_reqs=1,
+            idx_mapping_np=np.asarray([0], dtype=np.int32),
+            num_computed_tokens_np=np.asarray([0], dtype=np.int32),
+            seq_lens_np=np.asarray([18], dtype=np.int32),
+            query_start_loc_np=np.asarray([0, 18], dtype=np.int32),
+            positions=torch.arange(18, dtype=torch.int64, device=device),
+            num_tokens_padded=18,
+            block_tables=block_tables,
+            num_reqs_padded=1,
+        )
+        assert group.step_mode == "hot"
+        for l_idx, lname in enumerate(layer_names):
+            streamer.before_layer(lname)
+            assert forward_ctx[lname].kv_cache.data_ptr() == group.hot_ptrs[l_idx]
+            assert torch.all(group.hot_byte_views[l_idx][1:4] == 0)
+            # Stamp distinct value for token 17 in block 4 so host stays synced.
+            hsid = int(block_tables.input_block_tables[0][0, 2].item())
+            forward_ctx[lname].kv_cache.view(torch.int8).reshape(
+                -1, group.page_size_bytes
+            )[hsid, group.token_bytes : 2 * group.token_bytes] = 0x21 + l_idx
+            streamer.after_layer(lname)
+        streamer.finish_step()
+
+        # Decode token 18 on [2, 3, 4]: 100% hot hit -> zero H2D load!
+        streamer.prepare_step(
+            dummy_run=False,
+            num_reqs=1,
+            idx_mapping_np=np.asarray([0], dtype=np.int32),
+            num_computed_tokens_np=np.asarray([18], dtype=np.int32),
+            seq_lens_np=np.asarray([19], dtype=np.int32),
+            query_start_loc_np=np.asarray([0, 1], dtype=np.int32),
+            positions=torch.tensor([18], dtype=torch.int64, device=device),
+            num_tokens_padded=1,
+            block_tables=block_tables,
+            num_reqs_padded=1,
+        )
+        assert all(p.load_src_host.size == 0 for p in group.layer_plans)
+        for lname in layer_names:
+            streamer.before_layer(lname)
+            streamer.after_layer(lname)
+        streamer.finish_step()
+
+        # CoW copy host block 4 -> block 9, then verify block 9 is evicted from hot.
+        streamer.copy_host_blocks([KVCacheBlockCopy(src_block_id=4, dst_block_id=9)])
+        assert all(9 not in hm for hm in group.hot_maps)
+        # Switch req0 to [3, 4, 9] -> block 2 (LRU) evicted, block 9 loads.
+        block_tables.append_block_ids(0, ([3, 4, 9],), overwrite=True)
+        streamer.prepare_step(
+            dummy_run=False,
+            num_reqs=1,
+            idx_mapping_np=np.asarray([0], dtype=np.int32),
+            num_computed_tokens_np=np.asarray([19], dtype=np.int32),
+            seq_lens_np=np.asarray([20], dtype=np.int32),
+            query_start_loc_np=np.asarray([0, 1], dtype=np.int32),
+            positions=torch.tensor([19], dtype=torch.int64, device=device),
+            num_tokens_padded=1,
+            block_tables=block_tables,
+            num_reqs_padded=1,
+        )
+        assert group.layer_plans[0].load_src_host.tolist() == [9]
+        assert 2 not in group.hot_maps[0]
+        for l_idx, lname in enumerate(layer_names):
+            streamer.before_layer(lname)
+            hsid9 = int(block_tables.input_block_tables[0][0, 2].item())
+            blk9 = group.hot_byte_views[l_idx][hsid9]
+            assert torch.all(
+                blk9[group.token_bytes : 2 * group.token_bytes] == 0x21 + l_idx
+            )
+            streamer.after_layer(lname)
+        streamer.finish_step()
+    finally:
+        streamer.shutdown()
+
+
+@pytest.mark.parametrize(
+    "device_type",
+    ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"],
+)
+def test_hybrid_overflow_d2d_and_dirty_mirror(
+    device_type: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Overflow step reuses hot blocks via D2D and mirrors dirty slices."""
+    monkeypatch.setenv("VLLM_KV_LAYERWISE_OFFLOAD", "1")
+    device = torch.device(device_type)
+    # hot_cap=2 (hot_num_blocks=3); overflow with 3 active blocks -> stage mode.
+    layer_names, forward_ctx, block_tables, streamer = _make_streamer_harness(
+        device=device,
+        layout="LBNHC",
+        block_size=8,
+        num_layers=3,
+        host_num_blocks=20,
+        stage_num_blocks=8,
+        hot_num_blocks=3,
+    )
+    try:
+        group = streamer.groups[0]
+        for l_idx in range(len(layer_names)):
+            group.host_byte_views[l_idx][2].fill_(0x11)
+            group.host_byte_views[l_idx][3].fill_(0x22)
+            group.host_byte_views[l_idx][4].fill_(0x33)
+
+        # Step 1: warm blocks [2, 3] in hot cache (hot_cap=2).
+        block_tables.append_block_ids(0, ([2, 3],), overwrite=True)
+        streamer.prepare_step(
+            dummy_run=False,
+            num_reqs=1,
+            idx_mapping_np=np.asarray([0], dtype=np.int32),
+            num_computed_tokens_np=np.asarray([16], dtype=np.int32),
+            seq_lens_np=np.asarray([16], dtype=np.int32),
+            query_start_loc_np=np.asarray([0, 1], dtype=np.int32),
+            positions=torch.tensor([15], dtype=torch.int64, device=device),
+            num_tokens_padded=1,
+            block_tables=block_tables,
+            num_reqs_padded=1,
+        )
+        assert group.step_mode == "hot"
+        for lname in layer_names:
+            streamer.before_layer(lname)
+            streamer.after_layer(lname)
+        streamer.finish_step()
+
+        # Step 2: overflow with 3 blocks [2, 3, 4] (> hot_cap=2), dirty tail = blk 4.
+        block_tables.append_block_ids(0, ([2, 3, 4],), overwrite=True)
+        streamer.prepare_step(
+            dummy_run=False,
+            num_reqs=1,
+            idx_mapping_np=np.asarray([0], dtype=np.int32),
+            num_computed_tokens_np=np.asarray([16], dtype=np.int32),
+            seq_lens_np=np.asarray([17], dtype=np.int32),
+            query_start_loc_np=np.asarray([0, 1], dtype=np.int32),
+            positions=torch.tensor([16], dtype=torch.int64, device=device),
+            num_tokens_padded=1,
+            block_tables=block_tables,
+            num_reqs_padded=1,
+        )
+        assert group.step_mode == "stage"
+        # Blocks [2, 3] must come via D2D from hot; block [4] is fresh.
+        assert group.layer_plans[0].d2d_src_hot.size == 2
+        assert group.layer_plans[0].load_src_host.size == 0
+        for l_idx, lname in enumerate(layer_names):
+            slot = l_idx % 2
+            streamer.before_layer(lname)
+            assert forward_ctx[lname].kv_cache.data_ptr() == group.stage_ptrs[slot]
+            sid2 = int(block_tables.input_block_tables[0][0, 0].item())
+            sid3 = int(block_tables.input_block_tables[0][0, 1].item())
+            assert torch.all(group.stage_byte_views[slot][sid2] == 0x11)
+            assert torch.all(group.stage_byte_views[slot][sid3] == 0x22)
+            streamer.after_layer(lname)
+        streamer.finish_step()
+        streamer.wait_for_stores()
+
+        # Step 3: warm block 6 into hot_maps, then overflow [2, 3, 6] writing blk 6
+        # and verify dirty slice is mirrored back into hot_byte_views.
+        block_tables.append_block_ids(0, ([6],), overwrite=True)
+        streamer.prepare_step(
+            dummy_run=False,
+            num_reqs=1,
+            idx_mapping_np=np.asarray([0], dtype=np.int32),
+            num_computed_tokens_np=np.asarray([0], dtype=np.int32),
+            seq_lens_np=np.asarray([2], dtype=np.int32),
+            query_start_loc_np=np.asarray([0, 2], dtype=np.int32),
+            positions=torch.tensor([0, 1], dtype=torch.int64, device=device),
+            num_tokens_padded=2,
+            block_tables=block_tables,
+            num_reqs_padded=1,
+        )
+        for lname in layer_names:
+            streamer.before_layer(lname)
+            streamer.after_layer(lname)
+        streamer.finish_step()
+
+        block_tables.append_block_ids(0, ([2, 3, 6],), overwrite=True)
+        streamer.prepare_step(
+            dummy_run=False,
+            num_reqs=1,
+            idx_mapping_np=np.asarray([0], dtype=np.int32),
+            num_computed_tokens_np=np.asarray([20], dtype=np.int32),
+            seq_lens_np=np.asarray([21], dtype=np.int32),
+            query_start_loc_np=np.asarray([0, 1], dtype=np.int32),
+            positions=torch.tensor([20], dtype=torch.int64, device=device),
+            num_tokens_padded=1,
+            block_tables=block_tables,
+            num_reqs_padded=1,
+        )
+        assert group.step_mode == "stage"
+        hsid6 = group.hot_maps[0][6]
+        sid6 = int(block_tables.input_block_tables[0][0, 2].item())
+        for l_idx, lname in enumerate(layer_names):
+            streamer.before_layer(lname)
+            group.stage_byte_views[l_idx % 2][sid6][
+                4 * group.token_bytes : 5 * group.token_bytes
+            ] = 0x6E
+            streamer.after_layer(lname)
+        streamer.finish_step()
+        streamer.wait_for_stores()
+        hot_blk6 = group.hot_byte_views[0][hsid6]
+        assert torch.all(
+            hot_blk6[4 * group.token_bytes : 5 * group.token_bytes] == 0x6E
+        )
+    finally:
+        streamer.shutdown()
+
+
+@pytest.mark.parametrize(
+    "device_type",
+    ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"],
+)
+def test_qsa_sparse_topk_fetches_selected_blocks_only(
+    device_type: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """QSA sparse decode transfers only top-k selected + dirty tail blocks."""
+    monkeypatch.setenv("VLLM_KV_LAYERWISE_OFFLOAD", "1")
+    monkeypatch.setenv("VLLM_KV_LAYERWISE_OFFLOAD_QSA_SPARSE", "1")
+    device = torch.device(device_type)
+    layer_names, forward_ctx, block_tables, streamer = _make_streamer_harness(
+        device=device,
+        layout="LBNHC",
+        block_size=8,
+        num_layers=2,
+        host_num_blocks=24,
+        stage_num_blocks=10,
+        hot_num_blocks=6,
+        max_model_len=64,
+        is_qsa=True,
+    )
+    try:
+        group = streamer.groups[0]
+        # 5 logical blocks (tokens 0..39): host IDs [10, 11, 12, 13, 14].
+        for hid in range(10, 15):
+            for hv in group.host_byte_views:
+                hv[hid].fill_(hid)
+
+        block_tables.append_block_ids(0, ([10, 11, 12, 13, 14],), overwrite=True)
+        streamer.prepare_step(
+            dummy_run=False,
+            num_reqs=1,
+            idx_mapping_np=np.asarray([0], dtype=np.int32),
+            num_computed_tokens_np=np.asarray([36], dtype=np.int32),
+            seq_lens_np=np.asarray([37], dtype=np.int32),
+            query_start_loc_np=np.asarray([0, 1], dtype=np.int32),
+            positions=torch.tensor([36], dtype=torch.int64, device=device),
+            num_tokens_padded=1,
+            block_tables=block_tables,
+            num_reqs_padded=1,
+        )
+        assert group.step_mode == "sparse_qsa"
+
+        # Layer 0 selects token 2 (block 0 -> hid 10) and token 17 (block 2 -> hid 12),
+        # plus tail dirty block 4 (hid 14). Blocks 1 (hid 11) and 3 (hid 13) skipped!
+        selected_l0 = torch.tensor([[2, 17, -1]], dtype=torch.int32, device=device)
+        tok_to_req = torch.tensor([0], dtype=torch.int32, device=device)
+        from vllm.models.qwen4_exp.common.qsa import Qwen4ExpQSAMetadata
+
+        md = Qwen4ExpQSAMetadata(
+            num_actual_tokens=1,
+            max_query_len=1,
+            block_table=block_tables.input_block_tables[0],
+            slot_mapping=block_tables.slot_mappings[0],
+        )
+        streamer.prepare_sparse_qsa_layer(layer_names[0], selected_l0, tok_to_req, md)
+        plan0 = group.layer_plans[0]
+        assert set(plan0.load_src_host.tolist()) == {10, 12, 14}
+        bt0 = block_tables.input_block_tables[0][0, :5].tolist()
+        assert bt0[0] > 0 and bt0[2] > 0 and bt0[4] > 0
+        assert bt0[1] == 0 and bt0[3] == 0
+        # slot_mapping for pos=36 (block 4, offset 4) points at hot slot bt0[4].
+        assert int(md.slot_mapping[0].item()) == bt0[4] * 8 + 4
+        assert torch.all(group.hot_byte_views[0][bt0[2]] == 12)
+        streamer.after_layer(layer_names[0])
+
+        # Layer 1 independently selects token 9 (block 1 -> hid 11) + dirty block 4.
+        selected_l1 = torch.tensor([[9, -1, -1]], dtype=torch.int32, device=device)
+        streamer.prepare_sparse_qsa_layer(layer_names[1], selected_l1, tok_to_req, md)
+        assert set(group.layer_plans[1].load_src_host.tolist()) == {11, 14}
+        bt1 = block_tables.input_block_tables[0][0, :5].tolist()
+        assert bt1[1] > 0 and bt1[4] > 0
+        assert bt1[0] == 0 and bt1[2] == 0 and bt1[3] == 0
         streamer.after_layer(layer_names[1])
         streamer.finish_step()
     finally:

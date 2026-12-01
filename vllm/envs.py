@@ -427,6 +427,8 @@ if TYPE_CHECKING:
     VLLM_KV_LAYERWISE_OFFLOAD_HOST_GIB: float = 0.0
     VLLM_KV_LAYERWISE_OFFLOAD_SLOTS: int = 2
     VLLM_KV_LAYERWISE_OFFLOAD_STAGE_BLOCKS: int = 0
+    VLLM_KV_LAYERWISE_OFFLOAD_HOT_GIB: float = -1.0
+    VLLM_KV_LAYERWISE_OFFLOAD_QSA_SPARSE: bool = True
     VLLM_WSL2_ENABLE_PIN_MEMORY: bool = False
     VLLM_DISABLE_LOG_LOGO: bool = False
     VLLM_LORA_DISABLE_PDL: bool = False
@@ -2578,6 +2580,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (0 = auto-size from max_model_len, max_num_seqs, and available GPU memory).
     "VLLM_KV_LAYERWISE_OFFLOAD_STAGE_BLOCKS": lambda: int(
         os.getenv("VLLM_KV_LAYERWISE_OFFLOAD_STAGE_BLOCKS", "0")
+    ),
+    # Per-rank GPU hot-block LRU cache budget in GiB for LayerwiseKVStream
+    # (-1.0 = auto-size from headroom, 0.0 = disabled / pure 2-slot ping-pong).
+    "VLLM_KV_LAYERWISE_OFFLOAD_HOT_GIB": lambda: float(
+        os.getenv("VLLM_KV_LAYERWISE_OFFLOAD_HOT_GIB", "-1.0")
+    ),
+    # On QSA sparse-attention models, prefetch only blocks referenced by
+    # topk_indices_buffer during decode/verify steps when layerwise offload is on.
+    "VLLM_KV_LAYERWISE_OFFLOAD_QSA_SPARSE": lambda: bool(
+        int(os.getenv("VLLM_KV_LAYERWISE_OFFLOAD_QSA_SPARSE", "1"))
     ),
     # On WSL2 with a compatible kernel (>= 4.19.121), pinned memory is
     # supported but disabled by default due to a small performance regression.

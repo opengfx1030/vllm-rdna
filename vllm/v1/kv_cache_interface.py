@@ -1623,6 +1623,9 @@ class KVCacheConfig:
     layerwise_num_slots: int = 2
     """Number of GPU ping-pong staging slots per offloaded group."""
 
+    layerwise_hot_num_blocks: int = 0
+    """Per-layer GPU hot-block LRU cache capacity for LayerwiseKVStream."""
+
     kv_tp_replicas: int = 1
     """Consecutive TP ranks holding identical KV for every layer (1: none)."""
 

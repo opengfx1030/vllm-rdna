@@ -1704,7 +1704,7 @@ def get_kv_cache_configs(
         )
         if layerwise_stage_plan is not None:
             available_memory = [
-                max(0, m - layerwise_stage_plan.stage_bytes_per_worker)
+                max(0, m - layerwise_stage_plan.gpu_bytes_per_worker)
                 for m in available_memory
             ]
 
@@ -1730,7 +1730,7 @@ def get_kv_cache_configs(
             )
             if layerwise_stage_plan is not None:
                 available_memory = [
-                    max(0, m - layerwise_stage_plan.stage_bytes_per_worker)
+                    max(0, m - layerwise_stage_plan.gpu_bytes_per_worker)
                     for m in available_memory
                 ]
                 check_memory = [

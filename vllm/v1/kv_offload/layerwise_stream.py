@@ -34,8 +34,9 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+from collections import OrderedDict
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -83,6 +84,8 @@ class LayerwiseKVStreamConfig:
     host_gib: float = 0.0
     num_slots: int = 2
     stage_blocks: int = 0
+    hot_gib: float = -1.0
+    qsa_sparse: bool = True
 
     @classmethod
     def from_env(cls) -> LayerwiseKVStreamConfig:
@@ -110,11 +113,20 @@ class LayerwiseKVStreamConfig:
                 "VLLM_KV_LAYERWISE_OFFLOAD_STAGE_BLOCKS must be >= 0, "
                 f"got {stage_blocks}."
             )
+        hot_gib = float(envs.VLLM_KV_LAYERWISE_OFFLOAD_HOT_GIB)
+        if hot_gib < 0.0 and hot_gib != -1.0:
+            raise ValueError(
+                "VLLM_KV_LAYERWISE_OFFLOAD_HOT_GIB must be -1.0 (auto) or >= 0.0, "
+                f"got {hot_gib}."
+            )
+        qsa_sparse = bool(envs.VLLM_KV_LAYERWISE_OFFLOAD_QSA_SPARSE)
         return cls(
             enabled=True,
             host_gib=host_gib,
             num_slots=num_slots,
             stage_blocks=stage_blocks,
+            hot_gib=hot_gib,
+            qsa_sparse=qsa_sparse,
         )
 
 
@@ -374,13 +386,19 @@ def layer_execution_sort_key(
 
 @dataclass(frozen=True)
 class LayerwiseStagePlan:
-    """Resolved GPU staging + host pool geometry shared across workers."""
+    """Resolved GPU staging, hot cache, and host pool geometry across workers."""
 
     num_slots: int
     stage_num_blocks: int
     stage_bytes_per_worker: int
     host_num_blocks: int
     host_bytes_per_worker: int
+    hot_num_blocks: int = 0
+    hot_bytes_per_worker: int = 0
+
+    @property
+    def gpu_bytes_per_worker(self) -> int:
+        return self.stage_bytes_per_worker + self.hot_bytes_per_worker
 
 
 def _read_host_meminfo_bytes() -> tuple[int | None, int | None, int | None, int | None]:
@@ -540,12 +558,43 @@ def compute_layerwise_stage_plan(
         )
 
     host_bytes_per_worker = host_num_blocks * host_bytes_per_block
+
+    rem = limiting_available_memory - stage_bytes_per_worker
+    device_groups = [g for g in groups if not g.host_resident]
+    device_bpb = 0
+    if device_groups:
+        from vllm.v1.core.kv_cache_planning import _get_kv_cache_bytes_per_block
+
+        device_bpb = _get_kv_cache_bytes_per_block(device_groups, device_layout)
+
+    hot_num_blocks = 0
+    if rem > 0 and cfg.hot_gib != 0.0:
+        if cfg.hot_gib > 0.0:
+            hot_budget = min(int(cfg.hot_gib * (1 << 30)), int(rem * 0.80))
+            hot_num_blocks = min(host_num_blocks, hot_budget // host_bytes_per_block)
+        else:
+            if device_bpb > 0:
+                surplus = max(0, rem - host_num_blocks * device_bpb)
+                auto_budget = max(int(rem * 0.25), min(surplus, int(rem * 0.45)))
+                min_resident = max(
+                    int(rem * 0.50), (blocks_per_max_seq + 2) * device_bpb
+                )
+                auto_budget = min(auto_budget, max(0, rem - min_resident))
+            else:
+                auto_budget = int(rem * 0.50)
+            hot_num_blocks = min(host_num_blocks, auto_budget // host_bytes_per_block)
+        if hot_num_blocks < 4:
+            hot_num_blocks = 0
+
+    hot_bytes_per_worker = hot_num_blocks * host_bytes_per_block
     return LayerwiseStagePlan(
         num_slots=cfg.num_slots,
         stage_num_blocks=stage_num_blocks,
         stage_bytes_per_worker=stage_bytes_per_worker,
         host_num_blocks=host_num_blocks,
         host_bytes_per_worker=host_bytes_per_worker,
+        hot_num_blocks=hot_num_blocks,
+        hot_bytes_per_worker=hot_bytes_per_worker,
     )
 
 
@@ -640,10 +689,16 @@ def build_layerwise_host_kv_cache_config(
         )
 
     total_offloaded_layers = sum(len(g.layer_names) for g in host_groups)
+    hot_desc = (
+        f"; per-layer GPU hot LRU = {stage_plan.hot_num_blocks} blocks "
+        f"({stage_plan.hot_bytes_per_worker / 2**30:.2f} GiB)"
+        if stage_plan.hot_num_blocks > 0
+        else ""
+    )
     logger.info_once(
         "LayerwiseKVStream active (%s): offloaded %d layer(s) into %.2f GiB host "
         "pool (%d blocks); GPU ping-pong stage holds %d slots x %d blocks "
-        "(%.2f GiB, %.1fx full-KV GPU reduction from %d->%d layers); "
+        "(%.2f GiB, %.1fx full-KV GPU reduction from %d->%d layers)%s; "
         "resident GPU pool = %d blocks (host layout %s).",
         vllm_config.model_config.model,
         total_offloaded_layers,
@@ -655,6 +710,7 @@ def build_layerwise_host_kv_cache_config(
         total_offloaded_layers / stage_plan.num_slots,
         total_offloaded_layers,
         stage_plan.num_slots,
+        hot_desc,
         device_num_blocks,
         host_layout.name,
     )
@@ -669,6 +725,7 @@ def build_layerwise_host_kv_cache_config(
         layerwise_host_num_blocks=stage_plan.host_num_blocks,
         layerwise_stage_num_blocks=stage_plan.stage_num_blocks,
         layerwise_num_slots=stage_plan.num_slots,
+        layerwise_hot_num_blocks=stage_plan.hot_num_blocks,
     )
 
 
@@ -710,6 +767,64 @@ def _resolve_batch_memcpy_for_device(device: torch.device):
     return fn, load_attrs, store_attrs, attrs_idx, num_attrs, max_desc
 
 
+def _batch_memcpy_ranges(
+    *,
+    src_base: int,
+    dst_base: int,
+    src_offs: np.ndarray,
+    dst_offs: np.ndarray,
+    sizes: np.ndarray,
+    src_flat_bytes: torch.Tensor,
+    dst_flat_bytes: torch.Tensor,
+    stream: Any,
+    memcpy_ctx: Any | None,
+    is_h2d: bool,
+) -> None:
+    """Copy arbitrary ``[src_offs[i]..+sizes[i]) -> [dst_offs[i]..+sizes[i])`` async."""
+    count = int(src_offs.shape[0])
+    if count == 0:
+        return
+
+    if memcpy_ctx is None or (
+        src_flat_bytes.device.type != "cuda" and dst_flat_bytes.device.type != "cuda"
+    ):
+        for so, do, sz in zip(
+            src_offs.tolist(), dst_offs.tolist(), sizes.tolist(), strict=True
+        ):
+            dst_flat_bytes[do : do + sz].copy_(src_flat_bytes[so : so + sz])
+        return
+
+    fn, load_attrs, store_attrs, attrs_idx, num_attrs, max_desc = memcpy_ctx
+    attrs = load_attrs if is_h2d else store_attrs
+    src_ptrs = np.uint64(src_base) + src_offs.astype(np.uint64, copy=False)
+    dst_ptrs = np.uint64(dst_base) + dst_offs.astype(np.uint64, copy=False)
+    sizes_u64 = sizes.astype(np.uint64, copy=False)
+    fail_idx = ctypes.c_size_t(0)
+    stream_handle = stream.cuda_stream if stream is not None else 0
+
+    step = count if max_desc <= 0 else max_desc
+    for off in range(0, count, step):
+        cnt = min(step, count - off)
+        err = fn(
+            dst_ptrs[off : off + cnt].ctypes.data,
+            src_ptrs[off : off + cnt].ctypes.data,
+            sizes_u64[off : off + cnt].ctypes.data,
+            cnt,
+            ctypes.addressof(attrs),
+            ctypes.byref(attrs_idx),
+            num_attrs,
+            ctypes.byref(fail_idx),
+            stream_handle,
+        )
+        if err != 0:
+            raise RuntimeError(
+                f"LayerwiseKVStream batch memcpy failed: err={err}, "
+                f"failIdx={fail_idx.value}, count={count}, "
+                f"sizes0={int(sizes_u64[0])}, is_h2d={is_h2d}, "
+                f"stream={hex(stream_handle)}"
+            )
+
+
 def _batch_memcpy_blocks(
     *,
     src_base: int,
@@ -723,53 +838,118 @@ def _batch_memcpy_blocks(
     memcpy_ctx: Any | None,
     is_h2d: bool,
 ) -> None:
-    """Copy ``src_ids[i] -> dst_ids[i]`` asynchronously on ``stream``."""
+    """Copy full blocks ``src_ids[i] -> dst_ids[i]`` asynchronously on ``stream``."""
     count = int(src_ids.shape[0])
     if count == 0:
         return
+    stride = np.uint64(block_bytes)
+    _batch_memcpy_ranges(
+        src_base=src_base,
+        dst_base=dst_base,
+        src_offs=src_ids.astype(np.uint64, copy=False) * stride,
+        dst_offs=dst_ids.astype(np.uint64, copy=False) * stride,
+        sizes=np.full(count, block_bytes, dtype=np.uint64),
+        src_flat_bytes=src_blocks_view.reshape(-1),
+        dst_flat_bytes=dst_blocks_view.reshape(-1),
+        stream=stream,
+        memcpy_ctx=memcpy_ctx,
+        is_h2d=is_h2d,
+    )
 
-    if memcpy_ctx is None or (
-        src_blocks_view.device.type != "cuda" and dst_blocks_view.device.type != "cuda"
-    ):
-        src_t = torch.from_numpy(src_ids.astype(np.int64, copy=False))
-        dst_t = torch.from_numpy(dst_ids.astype(np.int64, copy=False))
-        dst_blocks_view[dst_t] = src_blocks_view[src_t]
+
+def _recompute_slot_mapping_on_device(
+    dst_slot_mapping: torch.Tensor,
+    bt_tensor: torch.Tensor,
+    block_size: int,
+    max_blocks_per_req: int,
+    tok_to_batch: torch.Tensor,
+    pos_1d: torch.Tensor,
+    num_tokens: int,
+) -> None:
+    """Recompute token slot mappings on device from remapped block tables."""
+    if num_tokens <= 0:
         return
+    tb = tok_to_batch[:num_tokens]
+    pos = pos_1d[:num_tokens]
+    valid_tok = tb >= 0
+    safe_req = tb.clamp(min=0)
+    blk_idx = pos // block_size
+    blk_off = pos % block_size
+    in_bounds = valid_tok & (blk_idx >= 0) & (blk_idx < max_blocks_per_req)
+    safe_blk = blk_idx.clamp(min=0, max=max_blocks_per_req - 1)
+    target_blks = bt_tensor[safe_req, safe_blk].to(torch.int64)
+    valid_slot = in_bounds & (target_blks > 0)
+    slot_vals = torch.where(valid_slot, target_blks * block_size + blk_off, PAD_SLOT_ID)
+    dst_slot_mapping[:num_tokens].copy_(slot_vals)
 
-    fn, load_attrs, store_attrs, attrs_idx, num_attrs, max_desc = memcpy_ctx
-    attrs = load_attrs if is_h2d else store_attrs
-    u64_stride = np.uint64(block_bytes)
-    src_ptrs = np.uint64(src_base) + src_ids.astype(np.uint64, copy=False) * u64_stride
-    dst_ptrs = np.uint64(dst_base) + dst_ids.astype(np.uint64, copy=False) * u64_stride
-    sizes = np.full(count, block_bytes, dtype=np.uint64)
-    fail_idx = ctypes.c_size_t(0)
-    stream_handle = stream.cuda_stream if stream is not None else 0
 
-    step = count if max_desc <= 0 else max_desc
-    for off in range(0, count, step):
-        cnt = min(step, count - off)
-        err = fn(
-            dst_ptrs[off : off + cnt].ctypes.data,
-            src_ptrs[off : off + cnt].ctypes.data,
-            sizes[off : off + cnt].ctypes.data,
-            cnt,
-            ctypes.addressof(attrs),
-            ctypes.byref(attrs_idx),
-            num_attrs,
-            ctypes.byref(fail_idx),
-            stream_handle,
+@dataclass
+class _LayerPlan:
+    """Resolved per-layer H2D, D2D, zeroing, mirroring, and D2H plan."""
+
+    use_hot: bool = False
+    load_src_host: np.ndarray = field(
+        default_factory=lambda: np.empty(0, dtype=np.int64)
+    )
+    load_dst_ids: np.ndarray = field(
+        default_factory=lambda: np.empty(0, dtype=np.int64)
+    )
+    d2d_src_hot: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.int64))
+    d2d_dst_stage: np.ndarray = field(
+        default_factory=lambda: np.empty(0, dtype=np.int64)
+    )
+    zero_ids: torch.Tensor | None = None
+    mirror_dirty: list[tuple[int, int, int, int]] = field(default_factory=list)
+    store_src_offs: np.ndarray = field(
+        default_factory=lambda: np.empty(0, dtype=np.uint64)
+    )
+    store_dst_offs: np.ndarray = field(
+        default_factory=lambda: np.empty(0, dtype=np.uint64)
+    )
+    store_sizes: np.ndarray = field(
+        default_factory=lambda: np.empty(0, dtype=np.uint64)
+    )
+
+    @property
+    def needs_load_wait(self) -> bool:
+        return (
+            self.load_src_host.size > 0
+            or self.d2d_src_hot.size > 0
+            or self.zero_ids is not None
         )
-        if err != 0:
-            raise RuntimeError(
-                f"LayerwiseKVStream batch memcpy failed: err={err}, "
-                f"failIdx={fail_idx.value}, count={count}, "
-                f"block_bytes={block_bytes}, is_h2d={is_h2d}, "
-                f"stream={hex(stream_handle)}"
-            )
+
+
+def _check_subblock_d2h_layout(
+    host_view: torch.Tensor,
+    stage_view: torch.Tensor,
+    compact_layout: KVCacheLayout,
+    host_num_blocks: int,
+    stage_num_blocks: int,
+    block_size: int,
+    page_size_bytes: int,
+) -> bool:
+    """True when tokens ``[0..block_size)`` in a block form a contiguous byte run."""
+    if block_size <= 0 or page_size_bytes % block_size != 0:
+        return False
+    if compact_layout != KVCacheLayout.LBNHC:
+        return False
+    token_bytes = page_size_bytes // block_size
+    return bool(
+        host_view.ndim == 4
+        and stage_view.ndim == 4
+        and host_view.shape[0] == host_num_blocks
+        and stage_view.shape[0] == stage_num_blocks
+        and host_view.shape[2] == block_size
+        and stage_view.shape[2] == block_size
+        and host_view.stride(0) * host_view.element_size() == page_size_bytes
+        and stage_view.stride(0) * stage_view.element_size() == page_size_bytes
+        and host_view.stride(2) * host_view.element_size() == token_bytes
+        and stage_view.stride(2) * stage_view.element_size() == token_bytes
+    )
 
 
 class LayerwiseKVStreamGroup:
-    """Host backing + GPU ping-pong staging buffers for one offloaded group."""
+    """Host backing, 2-slot GPU stage, and per-layer hot LRU for one group."""
 
     def __init__(
         self,
@@ -780,11 +960,15 @@ class LayerwiseKVStreamGroup:
         num_slots: int,
         stage_num_blocks: int,
         host_num_blocks: int,
+        hot_num_blocks: int,
         max_num_reqs: int,
         max_blocks_per_req: int,
         ordered_layer_names: list[str],
         host_views: list[torch.Tensor],
         stage_views: list[torch.Tensor],
+        hot_views: list[torch.Tensor] | None,
+        layer_objs: list[Any] | None,
+        compact_layout: KVCacheLayout,
         device: torch.device,
     ) -> None:
         self.group_id = group_id
@@ -793,6 +977,7 @@ class LayerwiseKVStreamGroup:
         self.num_slots = num_slots
         self.stage_num_blocks = stage_num_blocks
         self.host_num_blocks = host_num_blocks
+        self.hot_num_blocks = hot_num_blocks
         self.max_num_reqs = max_num_reqs
         self.max_blocks_per_req = max_blocks_per_req
         self.device = device
@@ -800,8 +985,19 @@ class LayerwiseKVStreamGroup:
         self.ordered_layer_names = ordered_layer_names
         self.num_layers = len(ordered_layer_names)
         self.layer_to_pos = {name: idx for idx, name in enumerate(ordered_layer_names)}
+        self.layer_objs = layer_objs or [None] * self.num_layers
+        self.is_qsa_sparse_group = self.num_layers > 0 and all(
+            obj is not None
+            and hasattr(obj, "indexer")
+            and hasattr(obj, "topk_indices_buffer")
+            and not getattr(obj, "use_fused_qsa_prepare", False)
+            for obj in self.layer_objs
+        )
 
-        # Byte views [num_blocks, page_size_bytes] for fast indexing & pointer math.
+        # Byte views [num_blocks, page_size_bytes] + 1D flat views for sub-block DMA.
+        self.host_views = host_views
+        self.stage_views = stage_views
+        self.hot_views = hot_views or []
         self.host_byte_views = [
             _as_block_bytes_view(v, host_num_blocks, page_size_bytes)
             for v in host_views
@@ -810,8 +1006,36 @@ class LayerwiseKVStreamGroup:
             _as_block_bytes_view(v, stage_num_blocks, page_size_bytes)
             for v in stage_views
         ]
+        self.hot_byte_views = [
+            _as_block_bytes_view(v, hot_num_blocks, page_size_bytes)
+            for v in self.hot_views
+        ]
+        self.host_flat_views = [v.reshape(-1) for v in self.host_byte_views]
+        self.stage_flat_views = [v.reshape(-1) for v in self.stage_byte_views]
+        self.hot_flat_views = [v.reshape(-1) for v in self.hot_byte_views]
         self.host_ptrs = [v.data_ptr() for v in self.host_byte_views]
         self.stage_ptrs = [v.data_ptr() for v in self.stage_byte_views]
+        self.hot_ptrs = [v.data_ptr() for v in self.hot_byte_views]
+
+        self.token_bytes = page_size_bytes // block_size if block_size > 0 else 0
+        self.can_subblock_d2h = _check_subblock_d2h_layout(
+            host_views[0],
+            stage_views[0],
+            compact_layout,
+            host_num_blocks,
+            stage_num_blocks,
+            block_size,
+            page_size_bytes,
+        )
+
+        # Per-layer LRU state (slot 0 reserved as null block).
+        self.hot_cap = max(0, hot_num_blocks - 1) if self.hot_byte_views else 0
+        self.hot_maps: list[OrderedDict[int, int]] = [
+            OrderedDict() for _ in range(self.num_layers)
+        ]
+        self.hot_free: list[list[int]] = [
+            list(range(self.hot_cap, 0, -1)) for _ in range(self.num_layers)
+        ]
 
         # CPU mirror of host block IDs owned by each request slot.
         self.host_block_tables = np.zeros(
@@ -819,18 +1043,44 @@ class LayerwiseKVStreamGroup:
         )
         self.host_num_blocks_per_req = np.zeros(max_num_reqs, dtype=np.int32)
 
-        # Current step's transfer plan (populated in plan_step).
-        self.load_src_host = np.empty(0, dtype=np.int64)
-        self.load_dst_stage = np.empty(0, dtype=np.int64)
-        self.store_src_stage = np.empty(0, dtype=np.int64)
-        self.store_dst_host = np.empty(0, dtype=np.int64)
-        self.zero_stage_ids: torch.Tensor | None = None
-        self.zero_stage_ids_np = np.empty(0, dtype=np.int64)
-
-        # Reusable scratch buffers for CPU remapping without per-step allocs.
-        self._stage_bt_scratch = np.zeros(
-            (max_num_reqs, max_blocks_per_req), dtype=np.int32
+        # Pinned per-layer remapped block tables for non-blocking H2D copies.
+        pin_bt = device.type == "cuda"
+        self.layer_bt_cpu = torch.zeros(
+            (max(1, self.num_layers), max_num_reqs, max_blocks_per_req),
+            dtype=torch.int32,
+            pin_memory=pin_bt,
         )
+        self.layer_bt_cpu_np = self.layer_bt_cpu.numpy()
+
+        self.step_mode = "stage"
+        self.uniform_bt = True
+        self.layer_plans: list[_LayerPlan] = [
+            _LayerPlan() for _ in range(self.num_layers)
+        ]
+
+        # Step metadata cached for dynamic sparse QSA layer planning.
+        self._sparse_num_reqs = 0
+        self._sparse_max_req_blocks = 0
+        self._sparse_idx_mapping_np = np.empty(0, dtype=np.int64)
+        self._sparse_n_comp_blocks: list[int] = []
+        self._sparse_n_req_blocks: list[int] = []
+        self._sparse_first_write_block: list[int] = []
+        self._sparse_dirty_ranges: dict[int, tuple[int, int]] = {}
+
+    def restore_stage_bindings(self) -> None:
+        """Reset all layer modules back to static stage views (for dummy/capture)."""
+        for pos, obj in enumerate(self.layer_objs):
+            if obj is not None:
+                obj.kv_cache = self.stage_views[pos % self.num_slots]
+
+    def bind_layer_cache(self, layer_pos: int, use_hot: bool) -> None:
+        obj = self.layer_objs[layer_pos]
+        if obj is not None:
+            obj.kv_cache = (
+                self.hot_views[layer_pos]
+                if use_hot
+                else self.stage_views[layer_pos % self.num_slots]
+            )
 
     def on_append_block_ids(
         self,
@@ -852,13 +1102,449 @@ class LayerwiseKVStreamGroup:
         self.host_num_blocks_per_req[req_index] = end
 
     def copy_host_blocks(self, copies: Sequence[KVCacheBlockCopy]) -> None:
-        """Apply partial-hit CoW block copies across all layers on CPU."""
+        """Apply partial-hit CoW copies on CPU and invalidate overwritten hot slots."""
         if not copies:
             return
         src_ids = torch.tensor([c.src_block_id for c in copies], dtype=torch.int64)
         dst_ids = torch.tensor([c.dst_block_id for c in copies], dtype=torch.int64)
-        for host_bytes in self.host_byte_views:
+        dst_list = [c.dst_block_id for c in copies]
+        for l_idx, host_bytes in enumerate(self.host_byte_views):
             host_bytes[dst_ids] = host_bytes[src_ids]
+            if self.hot_cap > 0:
+                hot_map = self.hot_maps[l_idx]
+                hot_free = self.hot_free[l_idx]
+                for hid in dst_list:
+                    hsid = hot_map.pop(hid, None)
+                    if hsid is not None:
+                        hot_free.append(hsid)
+
+    def _to_d2h_arrays(
+        self,
+        id_map: dict[int, int],
+        dirty_ranges: dict[int, tuple[int, int]],
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        if not dirty_ranges:
+            empty = np.empty(0, dtype=np.uint64)
+            return empty, empty, empty
+        src_offs: list[int] = []
+        dst_offs: list[int] = []
+        sizes: list[int] = []
+        ps = self.page_size_bytes
+        for hid, (off_lo, off_hi) in dirty_ranges.items():
+            sid = id_map.get(hid)
+            if sid is None or sid <= 0 or off_hi <= off_lo:
+                continue
+            src_offs.append(sid * ps + off_lo)
+            dst_offs.append(hid * ps + off_lo)
+            sizes.append(off_hi - off_lo)
+        return (
+            np.asarray(src_offs, dtype=np.uint64),
+            np.asarray(dst_offs, dtype=np.uint64),
+            np.asarray(sizes, dtype=np.uint64),
+        )
+
+    def _build_dirty_ranges(
+        self,
+        idx_mapping_np: np.ndarray,
+        num_computed_tokens_np: np.ndarray,
+        seq_lens_np: np.ndarray,
+        max_spec_rollback: int,
+    ) -> tuple[dict[int, tuple[int, int]], int]:
+        """Collect per-host-block byte ranges written during this step."""
+        dirty_ranges: dict[int, tuple[int, int]] = {}
+        max_req_blocks = 0
+        bs = self.block_size
+        ps = self.page_size_bytes
+        tok_bytes = self.token_bytes
+        num_reqs = len(idx_mapping_np)
+        for b_idx in range(num_reqs):
+            r_slot = int(idx_mapping_np[b_idx])
+            seq_len = int(seq_lens_np[b_idx])
+            if seq_len <= 0:
+                continue
+            n_comp = int(num_computed_tokens_np[b_idx])
+            n_req_blocks = cdiv(seq_len, bs)
+            if n_req_blocks > max_req_blocks:
+                max_req_blocks = n_req_blocks
+            write_lo_pos = max(0, n_comp - max_spec_rollback)
+            first_write_block = write_lo_pos // bs
+            row = self.host_block_tables[r_slot, :n_req_blocks]
+            for j in range(first_write_block, n_req_blocks):
+                hid = int(row[j])
+                if hid <= 0:
+                    continue
+                if self.can_subblock_d2h:
+                    t_lo = max(0, write_lo_pos - j * bs)
+                    t_hi = min(bs, seq_len - j * bs)
+                    off_lo = t_lo * tok_bytes
+                    off_hi = t_hi * tok_bytes
+                else:
+                    off_lo = 0
+                    off_hi = ps
+                if off_hi <= off_lo:
+                    continue
+                prev = dirty_ranges.get(hid)
+                if prev is None:
+                    dirty_ranges[hid] = (off_lo, off_hi)
+                else:
+                    dirty_ranges[hid] = (min(prev[0], off_lo), max(prev[1], off_hi))
+        return dirty_ranges, max_req_blocks
+
+    def _resolve_hot_slots_for_layer(
+        self,
+        layer_pos: int,
+        needed_hids: list[int],
+        load_set: set[int],
+        fresh_set: set[int],
+        dirty_ranges: dict[int, tuple[int, int]],
+    ) -> tuple[dict[int, int], _LayerPlan]:
+        """Resolve all ``needed_hids`` into ``hot_views[layer_pos]`` via LRU."""
+        hot_map = self.hot_maps[layer_pos]
+        hot_free = self.hot_free[layer_pos]
+        protected = set(needed_hids)
+        hid_to_hsid: dict[int, int] = {}
+        load_host: list[int] = []
+        load_hot: list[int] = []
+        zero_hsids: list[int] = []
+
+        for hid in needed_hids:
+            hsid = hot_map.get(hid)
+            if hsid is not None:
+                hot_map.move_to_end(hid)
+                if hid in fresh_set:
+                    zero_hsids.append(hsid)
+            else:
+                if hot_free:
+                    hsid = hot_free.pop()
+                else:
+                    evict_hid = next((k for k in hot_map if k not in protected), None)
+                    assert evict_hid is not None, (
+                        f"Hot LRU overflow: needed={len(needed_hids)} > "
+                        f"cap={self.hot_cap}"
+                    )
+                    hsid = hot_map.pop(evict_hid)
+                hot_map[hid] = hsid
+                if hid in load_set:
+                    load_host.append(hid)
+                    load_hot.append(hsid)
+                elif hid in fresh_set:
+                    zero_hsids.append(hsid)
+            hid_to_hsid[hid] = hsid
+
+        src_offs, dst_offs, sizes = self._to_d2h_arrays(hid_to_hsid, dirty_ranges)
+        zero_t = (
+            async_tensor_h2d(
+                np.asarray(zero_hsids, dtype=np.int64),
+                device=self.device,
+                dtype=torch.int64,
+            )
+            if zero_hsids
+            else None
+        )
+        return hid_to_hsid, _LayerPlan(
+            use_hot=True,
+            load_src_host=np.asarray(load_host, dtype=np.int64),
+            load_dst_ids=np.asarray(load_hot, dtype=np.int64),
+            zero_ids=zero_t,
+            store_src_offs=src_offs,
+            store_dst_offs=dst_offs,
+            store_sizes=sizes,
+        )
+
+    def _plan_stage_for_layer(
+        self,
+        layer_pos: int,
+        hid_to_stage: dict[int, int],
+        load_hids: list[int],
+        fresh_stage_t: torch.Tensor | None,
+        dirty_ranges: dict[int, tuple[int, int]],
+        store_src_offs: np.ndarray,
+        store_dst_offs: np.ndarray,
+        store_sizes: np.ndarray,
+    ) -> _LayerPlan:
+        """Build 2-slot overflow stage plan using GPU hot hits via D2D + cold H2D."""
+        hot_map = self.hot_maps[layer_pos] if self.hot_cap > 0 else None
+        h2d_host: list[int] = []
+        h2d_stage: list[int] = []
+        d2d_hot: list[int] = []
+        d2d_stage: list[int] = []
+
+        for hid in load_hids:
+            sid = hid_to_stage[hid]
+            hsid = hot_map.get(hid) if hot_map is not None else None
+            if hsid is not None:
+                assert hot_map is not None
+                hot_map.move_to_end(hid)
+                d2d_hot.append(hsid)
+                d2d_stage.append(sid)
+            else:
+                h2d_host.append(hid)
+                h2d_stage.append(sid)
+
+        mirror_dirty: list[tuple[int, int, int, int]] = []
+        if hot_map is not None and dirty_ranges:
+            for hid, (off_lo, off_hi) in dirty_ranges.items():
+                hsid = hot_map.get(hid)
+                if hsid is not None and off_hi > off_lo:
+                    hot_map.move_to_end(hid)
+                    mirror_dirty.append((hsid, hid_to_stage[hid], off_lo, off_hi))
+
+        return _LayerPlan(
+            use_hot=False,
+            load_src_host=np.asarray(h2d_host, dtype=np.int64),
+            load_dst_ids=np.asarray(h2d_stage, dtype=np.int64),
+            d2d_src_hot=np.asarray(d2d_hot, dtype=np.int64),
+            d2d_dst_stage=np.asarray(d2d_stage, dtype=np.int64),
+            zero_ids=fresh_stage_t,
+            mirror_dirty=mirror_dirty,
+            store_src_offs=store_src_offs,
+            store_dst_offs=store_dst_offs,
+            store_sizes=store_sizes,
+        )
+
+    def plan_dense_step(
+        self,
+        idx_mapping_np: np.ndarray,
+        num_computed_tokens_np: np.ndarray,
+        seq_lens_np: np.ndarray,
+        max_spec_rollback: int = 0,
+    ) -> torch.Tensor:
+        """Plan hot or stage execution across all layers; return block table 0."""
+        num_reqs = len(idx_mapping_np)
+        bs = self.block_size
+
+        active_order: list[int] = []
+        active_seen: set[int] = set()
+        load_order: list[int] = []
+        load_set: set[int] = set()
+        fresh_set: set[int] = set()
+        req_slices: list[tuple[int, int, np.ndarray]] = []
+
+        for b_idx in range(num_reqs):
+            r_slot = int(idx_mapping_np[b_idx])
+            seq_len = int(seq_lens_np[b_idx])
+            if seq_len <= 0:
+                continue
+            n_comp = int(num_computed_tokens_np[b_idx])
+            n_req_blocks = cdiv(seq_len, bs)
+            n_comp_blocks = cdiv(n_comp, bs)
+            first_write_block = max(0, n_comp - max_spec_rollback) // bs
+            row = self.host_block_tables[r_slot, :n_req_blocks]
+            req_slices.append((b_idx, n_req_blocks, row))
+            for j in range(n_req_blocks):
+                hid = int(row[j])
+                if hid <= 0:
+                    continue
+                if hid not in active_seen:
+                    active_seen.add(hid)
+                    active_order.append(hid)
+                if j < n_comp_blocks and hid not in load_set:
+                    load_set.add(hid)
+                    load_order.append(hid)
+                if j >= first_write_block and hid not in load_set:
+                    fresh_set.add(hid)
+
+        dirty_ranges, max_req_blocks = self._build_dirty_ranges(
+            idx_mapping_np, num_computed_tokens_np, seq_lens_np, max_spec_rollback
+        )
+
+        if self.hot_cap > 0 and len(active_order) <= self.hot_cap:
+            self.step_mode = "hot"
+            for l_pos in range(self.num_layers):
+                hid_to_hsid, plan = self._resolve_hot_slots_for_layer(
+                    l_pos, active_order, load_set, fresh_set, dirty_ranges
+                )
+                self.layer_plans[l_pos] = plan
+                bt_out = self.layer_bt_cpu_np[l_pos, :num_reqs]
+                bt_out.fill(0)
+                for b_idx, _, row in req_slices:
+                    for j, hid_raw in enumerate(row.tolist()):
+                        if hid_raw > 0:
+                            bt_out[b_idx, j] = hid_to_hsid[hid_raw]
+            self.uniform_bt = self.num_layers <= 1 or all(
+                np.array_equal(
+                    self.layer_bt_cpu_np[0, :num_reqs, :max_req_blocks],
+                    self.layer_bt_cpu_np[l_pos, :num_reqs, :max_req_blocks],
+                )
+                for l_pos in range(1, self.num_layers)
+            )
+            return self.layer_bt_cpu[0, :num_reqs]
+
+        self.step_mode = "stage"
+        self.uniform_bt = True
+        hid_to_stage: dict[int, int] = {}
+        bt_out = self.layer_bt_cpu_np[0, :num_reqs]
+        bt_out.fill(0)
+        for hid in active_order:
+            sid = len(hid_to_stage) + 1
+            if sid >= self.stage_num_blocks:
+                raise RuntimeError(
+                    f"LayerwiseKVStream stage overflow: batch needs >={sid} "
+                    f"blocks, stage_num_blocks={self.stage_num_blocks}. "
+                    "Increase VLLM_KV_LAYERWISE_OFFLOAD_STAGE_BLOCKS or "
+                    "reduce concurrency / max_model_len."
+                )
+            hid_to_stage[hid] = sid
+        for b_idx, _, row in req_slices:
+            for j, hid_raw in enumerate(row.tolist()):
+                if hid_raw > 0:
+                    bt_out[b_idx, j] = hid_to_stage[hid_raw]
+
+        fresh_stage_ids = [hid_to_stage[hid] for hid in fresh_set]
+        fresh_stage_t = (
+            async_tensor_h2d(
+                np.asarray(fresh_stage_ids, dtype=np.int64),
+                device=self.device,
+                dtype=torch.int64,
+            )
+            if fresh_stage_ids
+            else None
+        )
+        store_src_offs, store_dst_offs, store_sizes = self._to_d2h_arrays(
+            hid_to_stage, dirty_ranges
+        )
+        for l_pos in range(self.num_layers):
+            self.layer_plans[l_pos] = self._plan_stage_for_layer(
+                l_pos,
+                hid_to_stage,
+                load_order,
+                fresh_stage_t,
+                dirty_ranges,
+                store_src_offs,
+                store_dst_offs,
+                store_sizes,
+            )
+        return self.layer_bt_cpu[0, :num_reqs]
+
+    def plan_sparse_qsa_step(
+        self,
+        idx_mapping_np: np.ndarray,
+        num_computed_tokens_np: np.ndarray,
+        seq_lens_np: np.ndarray,
+        max_spec_rollback: int = 0,
+    ) -> None:
+        """Cache step metadata for per-layer QSA top-k block demand resolution."""
+        self.step_mode = "sparse_qsa"
+        self.uniform_bt = False
+        num_reqs = len(idx_mapping_np)
+        bs = self.block_size
+        self._sparse_num_reqs = num_reqs
+        self._sparse_idx_mapping_np = np.asarray(idx_mapping_np, dtype=np.int64)
+        n_comp_list: list[int] = []
+        n_req_list: list[int] = []
+        first_w_list: list[int] = []
+        max_blks = 0
+        for b_idx in range(num_reqs):
+            seq_len = int(seq_lens_np[b_idx])
+            n_comp = int(num_computed_tokens_np[b_idx])
+            n_req_blks = cdiv(seq_len, bs) if seq_len > 0 else 0
+            n_comp_blks = cdiv(n_comp, bs) if n_comp > 0 else 0
+            first_w = max(0, n_comp - max_spec_rollback) // bs
+            n_req_list.append(n_req_blks)
+            n_comp_list.append(n_comp_blks)
+            first_w_list.append(first_w)
+            if n_req_blks > max_blks:
+                max_blks = n_req_blks
+        self._sparse_n_req_blocks = n_req_list
+        self._sparse_n_comp_blocks = n_comp_list
+        self._sparse_first_write_block = first_w_list
+        self._sparse_max_req_blocks = max_blks
+        self._sparse_dirty_ranges, _ = self._build_dirty_ranges(
+            idx_mapping_np, num_computed_tokens_np, seq_lens_np, max_spec_rollback
+        )
+
+    def resolve_sparse_qsa_layer(
+        self,
+        layer_pos: int,
+        mask_np: np.ndarray,
+    ) -> tuple[_LayerPlan, torch.Tensor]:
+        """Resolve only top-k selected + dirty blocks for QSA layer ``layer_pos``."""
+        num_reqs = self._sparse_num_reqs
+        max_blk = self._sparse_max_req_blocks
+        needed_order: list[int] = []
+        needed_seen: set[int] = set()
+        load_order: list[int] = []
+        load_set: set[int] = set()
+        fresh_set: set[int] = set()
+        selected_pairs: list[tuple[int, int, int]] = []
+
+        for b_idx in range(num_reqs):
+            n_req_b = self._sparse_n_req_blocks[b_idx]
+            if n_req_b <= 0:
+                continue
+            first_w = self._sparse_first_write_block[b_idx]
+            n_comp_b = self._sparse_n_comp_blocks[b_idx]
+            r_slot = int(self._sparse_idx_mapping_np[b_idx])
+            row = self.host_block_tables[r_slot, :n_req_b]
+            if first_w < n_req_b and max_blk > 0:
+                mask_np[b_idx, first_w:n_req_b] = True
+            col_idxs = np.flatnonzero(mask_np[b_idx, :n_req_b])
+            for j_raw in col_idxs.tolist():
+                hid = int(row[j_raw])
+                if hid <= 0:
+                    continue
+                selected_pairs.append((b_idx, j_raw, hid))
+                if hid not in needed_seen:
+                    needed_seen.add(hid)
+                    needed_order.append(hid)
+                if j_raw < n_comp_b and hid not in load_set:
+                    load_set.add(hid)
+                    load_order.append(hid)
+                if j_raw >= first_w and hid not in load_set:
+                    fresh_set.add(hid)
+
+        bt_out = self.layer_bt_cpu_np[layer_pos, :num_reqs]
+        bt_out.fill(0)
+
+        if self.hot_cap > 0 and len(needed_order) <= self.hot_cap:
+            hid_to_hsid, plan = self._resolve_hot_slots_for_layer(
+                layer_pos,
+                needed_order,
+                load_set,
+                fresh_set,
+                self._sparse_dirty_ranges,
+            )
+            for b_idx, j_col, hid in selected_pairs:
+                bt_out[b_idx, j_col] = hid_to_hsid[hid]
+            self.layer_plans[layer_pos] = plan
+            return plan, self.layer_bt_cpu[layer_pos, :num_reqs]
+
+        hid_to_stage: dict[int, int] = {}
+        for hid in needed_order:
+            sid = len(hid_to_stage) + 1
+            if sid >= self.stage_num_blocks:
+                raise RuntimeError(
+                    f"LayerwiseKVStream stage overflow: QSA layer needs >={sid} "
+                    f"blocks, stage_num_blocks={self.stage_num_blocks}."
+                )
+            hid_to_stage[hid] = sid
+        for b_idx, j_col, hid in selected_pairs:
+            bt_out[b_idx, j_col] = hid_to_stage[hid]
+        fresh_ids = [hid_to_stage[hid] for hid in fresh_set]
+        fresh_t = (
+            async_tensor_h2d(
+                np.asarray(fresh_ids, dtype=np.int64),
+                device=self.device,
+                dtype=torch.int64,
+            )
+            if fresh_ids
+            else None
+        )
+        store_src_offs, store_dst_offs, store_sizes = self._to_d2h_arrays(
+            hid_to_stage, self._sparse_dirty_ranges
+        )
+        plan = self._plan_stage_for_layer(
+            layer_pos,
+            hid_to_stage,
+            load_order,
+            fresh_t,
+            self._sparse_dirty_ranges,
+            store_src_offs,
+            store_dst_offs,
+            store_sizes,
+        )
+        self.layer_plans[layer_pos] = plan
+        return plan, self.layer_bt_cpu[layer_pos, :num_reqs]
 
     def plan_step(
         self,
@@ -867,83 +1553,17 @@ class LayerwiseKVStreamGroup:
         seq_lens_np: np.ndarray,
         max_spec_rollback: int = 0,
     ) -> torch.Tensor:
-        """Remap host block IDs to stage slots for the scheduled batch.
-
-        Returns ``stage_block_table_cpu`` of shape ``[num_reqs, max_blocks_per_req]``.
-        """
-        num_reqs = len(idx_mapping_np)
-        bs = self.block_size
-
-        host_to_stage: dict[int, int] = {}
-        load_host: list[int] = []
-        load_stage: list[int] = []
-        load_seen: set[int] = set()
-        store_stage: list[int] = []
-        store_host: list[int] = []
-        store_seen: set[int] = set()
-        fresh_stage: list[int] = []
-
-        bt_out = self._stage_bt_scratch[:num_reqs]
-        bt_out.fill(0)
-
-        for b_idx in range(num_reqs):
-            r_slot = int(idx_mapping_np[b_idx])
-            seq_len = int(seq_lens_np[b_idx])
-            n_comp = int(num_computed_tokens_np[b_idx])
-            if seq_len <= 0:
-                continue
-            n_req_blocks = cdiv(seq_len, bs)
-            n_comp_blocks = cdiv(n_comp, bs)
-            # Under async speculative scheduling, num_computed_tokens may lead
-            # the true confirmed position by up to max_spec_rollback tokens.
-            first_write_block = max(0, n_comp - max_spec_rollback) // bs
-            row = self.host_block_tables[r_slot, :n_req_blocks]
-            for j in range(n_req_blocks):
-                hid = int(row[j])
-                if hid <= 0:
-                    continue
-                sid = host_to_stage.get(hid)
-                if sid is None:
-                    sid = len(host_to_stage) + 1
-                    if sid >= self.stage_num_blocks:
-                        raise RuntimeError(
-                            f"LayerwiseKVStream stage overflow: batch needs >={sid} "
-                            f"blocks, stage_num_blocks={self.stage_num_blocks}. "
-                            "Increase VLLM_KV_LAYERWISE_OFFLOAD_STAGE_BLOCKS or "
-                            "reduce concurrency / max_model_len."
-                        )
-                    host_to_stage[hid] = sid
-                bt_out[b_idx, j] = sid
-
-                if j < n_comp_blocks and hid not in load_seen:
-                    load_seen.add(hid)
-                    load_host.append(hid)
-                    load_stage.append(sid)
-
-                if j >= first_write_block and hid not in store_seen:
-                    store_seen.add(hid)
-                    store_stage.append(sid)
-                    store_host.append(hid)
-                    if hid not in load_seen:
-                        fresh_stage.append(sid)
-
-        self.load_src_host = np.asarray(load_host, dtype=np.int64)
-        self.load_dst_stage = np.asarray(load_stage, dtype=np.int64)
-        self.store_src_stage = np.asarray(store_stage, dtype=np.int64)
-        self.store_dst_host = np.asarray(store_host, dtype=np.int64)
-        self.zero_stage_ids_np = np.asarray(fresh_stage, dtype=np.int64)
-        if fresh_stage:
-            self.zero_stage_ids = async_tensor_h2d(
-                self.zero_stage_ids_np, device=self.device, dtype=torch.int64
-            )
-        else:
-            self.zero_stage_ids = None
-
-        return torch.from_numpy(bt_out)
+        """Backward-compatible wrapper returning step block table 0."""
+        return self.plan_dense_step(
+            idx_mapping_np=idx_mapping_np,
+            num_computed_tokens_np=num_computed_tokens_np,
+            seq_lens_np=seq_lens_np,
+            max_spec_rollback=max_spec_rollback,
+        )
 
 
 class LayerwiseKVStreamer:
-    """Orchestrates host-backed ping-pong KV streaming across offloaded groups."""
+    """Orchestrates host-backed ping-pong + hot-LRU KV streaming across groups."""
 
     def __init__(
         self,
@@ -952,15 +1572,20 @@ class LayerwiseKVStreamer:
         host_backing: torch.Tensor,
         pinned_tensors: list[torch.Tensor],
         stage_backing: torch.Tensor,
+        hot_backing: torch.Tensor | None,
         device: torch.device,
         num_slots: int,
+        qsa_sparse_enabled: bool = True,
     ) -> None:
         self.groups = groups
         self.host_backing = host_backing
         self.pinned_tensors = pinned_tensors
         self.stage_backing = stage_backing
+        self.hot_backing = hot_backing
         self.device = device
         self.num_slots = num_slots
+        self._qsa_sparse_enabled = qsa_sparse_enabled
+        self._has_hot_cache = any(g.hot_cap > 0 for g in groups.values())
 
         self.layer_to_group: dict[str, LayerwiseKVStreamGroup] = {}
         for g in groups.values():
@@ -986,12 +1611,16 @@ class LayerwiseKVStreamer:
             self._store_done = [
                 torch.Event(enable_timing=False) for _ in range(num_slots)
             ]
+            self._layer_load_done = {
+                name: torch.Event(enable_timing=False) for name in self.layer_to_group
+            }
         else:
             self.load_stream = None
             self.store_stream = None
             self._load_done = []
             self._compute_done = []
             self._store_done = []
+            self._layer_load_done = {}
 
         self._step_active = False
         self._slot_computed_this_step = [False] * num_slots
@@ -999,8 +1628,24 @@ class LayerwiseKVStreamer:
         self._pending_store_wait = False
         self._layers_seen_this_step = 0
 
+        # Active step tensors for dynamic per-layer BT / slot updates.
+        self._step_num_reqs = 0
+        self._step_num_reqs_padded = 0
+        self._step_num_tokens_padded = 0
+        self._step_actual_tokens = 0
+        self._step_tok_to_batch: torch.Tensor | None = None
+        self._step_pos_1d: torch.Tensor | None = None
+        self._step_block_tables: BlockTables | None = None
+
     def handles_group(self, group_id: int) -> bool:
         return group_id in self.groups
+
+    def is_sparse_qsa_step(self, layer_name: str) -> bool:
+        """True when ``layer_name`` uses QSA sparse top-k on-demand fetching."""
+        if not self._step_active:
+            return False
+        group = self.layer_to_group.get(layer_name)
+        return group is not None and group.step_mode == "sparse_qsa"
 
     def on_append_block_ids(
         self,
@@ -1044,10 +1689,11 @@ class LayerwiseKVStreamer:
         max_spec_rollback: int = 0,
     ) -> None:
         """Build transfer plan, remap block tables & slots on device, prefetch L0."""
-        # Overlap previous step's D2H writebacks with host planning and fence on GPU.
         if self._is_cuda and self._pending_store_wait:
             if self.load_stream is not None and self.store_stream is not None:
                 self.load_stream.wait_stream(self.store_stream)
+            if self.store_stream is not None and self._has_hot_cache:
+                torch.cuda.current_stream(self.device).wait_stream(self.store_stream)
             self._pending_store_wait = False
         self._slot_computed_this_step = [False] * self.num_slots
         self._slot_stored_this_step = [False] * self.num_slots
@@ -1062,16 +1708,17 @@ class LayerwiseKVStreamer:
             or query_start_loc_np is None
             or positions is None
         ):
-            # Dummy runs (capture / profiling) keep block_table=0 and slot=-1.
             self._step_active = False
-            for gid in self.groups:
+            self._step_tok_to_batch = None
+            self._step_pos_1d = None
+            self._step_block_tables = None
+            for gid, group in self.groups.items():
+                group.step_mode = "stage"
+                group.restore_stage_bindings()
                 block_tables.input_block_tables[gid][:num_reqs_padded].zero_()
                 block_tables.slot_mappings[gid][:num_tokens_padded].fill_(PAD_SLOT_ID)
             return
 
-        # Compute per-token batch index on CPU once for all offloaded groups;
-        # token positions come directly from GPU `positions` (accurate under
-        # async scheduling, speculative rollback, and 2D MRoPE).
         qsl = query_start_loc_np[: num_reqs + 1]
         actual_tokens = int(qsl[num_reqs])
         tok_to_batch_np = np.full(num_tokens_padded, -1, dtype=np.int64)
@@ -1086,141 +1733,330 @@ class LayerwiseKVStreamer:
         pos_1d = positions[0] if positions.ndim == 2 else positions
         pos_1d = pos_1d[:num_tokens_padded].to(torch.int64)
 
+        self._step_num_reqs = num_reqs
+        self._step_num_reqs_padded = num_reqs_padded
+        self._step_num_tokens_padded = num_tokens_padded
+        self._step_actual_tokens = actual_tokens
+        self._step_tok_to_batch = tok_to_batch
+        self._step_pos_1d = pos_1d
+        self._step_block_tables = block_tables
+
         for gid, group in self.groups.items():
-            bt_cpu = group.plan_step(
+            if (
+                group.is_qsa_sparse_group
+                and actual_tokens <= 32
+                and self._qsa_sparse_enabled
+                and group.hot_cap > 0
+            ):
+                group.plan_sparse_qsa_step(
+                    idx_mapping_np=idx_mapping_np,
+                    num_computed_tokens_np=num_computed_tokens_np,
+                    seq_lens_np=seq_lens_np,
+                    max_spec_rollback=max_spec_rollback,
+                )
+                if num_reqs_padded > num_reqs:
+                    block_tables.input_block_tables[gid][
+                        num_reqs:num_reqs_padded
+                    ].zero_()
+                continue
+
+            bt_cpu = group.plan_dense_step(
                 idx_mapping_np=idx_mapping_np,
                 num_computed_tokens_np=num_computed_tokens_np,
                 seq_lens_np=seq_lens_np,
                 max_spec_rollback=max_spec_rollback,
             )
-            dst_bt = block_tables.input_block_tables[gid]
-            dst_bt[:num_reqs, : group.max_blocks_per_req].copy_(
-                bt_cpu, non_blocking=self._is_cuda
-            )
-            if num_reqs_padded > num_reqs:
-                dst_bt[num_reqs:num_reqs_padded].zero_()
-
-            # Recompute slot_mapping[gid] on device using the remapped stage
-            # block table so offsets match actual GPU positions.
-            bs = group.block_size
-            valid_tok = tok_to_batch >= 0
-            safe_req = tok_to_batch.clamp(min=0)
-            blk_idx = pos_1d // bs
-            blk_off = pos_1d % bs
-            in_bounds = (
-                valid_tok & (blk_idx >= 0) & (blk_idx < group.max_blocks_per_req)
-            )
-            safe_blk_idx = blk_idx.clamp(min=0, max=group.max_blocks_per_req - 1)
-            stage_blks = dst_bt[safe_req, safe_blk_idx].to(torch.int64)
-            valid_slot = in_bounds & (stage_blks > 0)
-            slot_vals = torch.where(valid_slot, stage_blks * bs + blk_off, PAD_SLOT_ID)
-            block_tables.slot_mappings[gid, :num_tokens_padded].copy_(slot_vals)
+            if group.uniform_bt:
+                dst_bt = block_tables.input_block_tables[gid]
+                dst_bt[:num_reqs, : group.max_blocks_per_req].copy_(
+                    bt_cpu, non_blocking=self._is_cuda
+                )
+                if num_reqs_padded > num_reqs:
+                    dst_bt[num_reqs:num_reqs_padded].zero_()
+                _recompute_slot_mapping_on_device(
+                    block_tables.slot_mappings[gid],
+                    dst_bt,
+                    group.block_size,
+                    group.max_blocks_per_req,
+                    tok_to_batch,
+                    pos_1d,
+                    num_tokens_padded,
+                )
 
         if self._is_cuda and self.load_stream is not None:
-            # Make async_tensor_h2d (e.g. zero_stage_ids) visible to load_stream.
             self.load_stream.wait_stream(torch.cuda.current_stream(self.device))
 
         self._step_active = True
         for group in self.groups.values():
-            if group.num_layers > 0:
+            if group.num_layers > 0 and group.step_mode != "sparse_qsa":
                 self._launch_layer_load(group, 0)
 
-    def _launch_layer_load(self, group: LayerwiseKVStreamGroup, layer_pos: int) -> None:
-        slot = layer_pos % self.num_slots
-        if self._is_cuda and self.load_stream is not None:
-            if self._slot_computed_this_step[slot]:
-                self.load_stream.wait_event(self._compute_done[slot])
-            if self._slot_stored_this_step[slot]:
-                self.load_stream.wait_event(self._store_done[slot])
-            with torch.cuda.stream(self.load_stream):
-                self._copy_and_zero_slot(group, layer_pos, slot)
-            self._load_done[slot].record(self.load_stream)
-        else:
-            self._copy_and_zero_slot(group, layer_pos, slot)
-
-    def _copy_and_zero_slot(
-        self, group: LayerwiseKVStreamGroup, layer_pos: int, slot: int
+    def _copy_d2d_to_stage(
+        self,
+        group: LayerwiseKVStreamGroup,
+        layer_pos: int,
+        slot: int,
+        plan: _LayerPlan,
     ) -> None:
-        if group.load_src_host.size > 0:
-            _batch_memcpy_blocks(
+        if plan.d2d_src_hot.size == 0:
+            return
+        src_t = torch.from_numpy(plan.d2d_src_hot).to(
+            device=self.device, non_blocking=self._is_cuda
+        )
+        dst_t = torch.from_numpy(plan.d2d_dst_stage).to(
+            device=self.device, non_blocking=self._is_cuda
+        )
+        picked = group.hot_byte_views[layer_pos].index_select(0, src_t)
+        group.stage_byte_views[slot].index_copy_(0, dst_t, picked)
+
+    def _execute_layer_load(
+        self, group: LayerwiseKVStreamGroup, layer_pos: int, plan: _LayerPlan
+    ) -> None:
+        slot = layer_pos % self.num_slots
+        if plan.use_hot:
+            dst_view = group.hot_byte_views[layer_pos]
+            dst_flat = group.hot_flat_views[layer_pos]
+            dst_ptr = group.hot_ptrs[layer_pos]
+        else:
+            dst_view = group.stage_byte_views[slot]
+            dst_flat = group.stage_flat_views[slot]
+            dst_ptr = group.stage_ptrs[slot]
+
+        if plan.load_src_host.size > 0:
+            stride = np.uint64(group.page_size_bytes)
+            _batch_memcpy_ranges(
                 src_base=group.host_ptrs[layer_pos],
-                dst_base=group.stage_ptrs[slot],
-                src_ids=group.load_src_host,
-                dst_ids=group.load_dst_stage,
-                src_blocks_view=group.host_byte_views[layer_pos],
-                dst_blocks_view=group.stage_byte_views[slot],
-                block_bytes=group.page_size_bytes,
+                dst_base=dst_ptr,
+                src_offs=plan.load_src_host.astype(np.uint64, copy=False) * stride,
+                dst_offs=plan.load_dst_ids.astype(np.uint64, copy=False) * stride,
+                sizes=np.full(
+                    plan.load_src_host.shape[0], group.page_size_bytes, dtype=np.uint64
+                ),
+                src_flat_bytes=group.host_flat_views[layer_pos],
+                dst_flat_bytes=dst_flat,
                 stream=self.load_stream,
                 memcpy_ctx=self._memcpy_ctx,
                 is_h2d=True,
             )
-        # Zero newly written (non-loaded) stage blocks so stale bytes from
-        # layer (l - num_slots) cannot corrupt masked attention tiles.
-        if group.zero_stage_ids is not None:
-            group.stage_byte_views[slot].index_fill_(0, group.zero_stage_ids, 0)
+        if not plan.use_hot and plan.d2d_src_hot.size > 0:
+            self._copy_d2d_to_stage(group, layer_pos, slot, plan)
+        if plan.zero_ids is not None:
+            dst_view.index_fill_(0, plan.zero_ids, 0)
+
+    def _launch_layer_load(self, group: LayerwiseKVStreamGroup, layer_pos: int) -> None:
+        plan = group.layer_plans[layer_pos]
+        if not plan.needs_load_wait:
+            return
+        slot = layer_pos % self.num_slots
+        if self._is_cuda and self.load_stream is not None:
+            if not plan.use_hot:
+                if self._slot_computed_this_step[slot]:
+                    self.load_stream.wait_event(self._compute_done[slot])
+                if self._slot_stored_this_step[slot]:
+                    self.load_stream.wait_event(self._store_done[slot])
+            with torch.cuda.stream(self.load_stream):
+                self._execute_layer_load(group, layer_pos, plan)
+            if plan.use_hot:
+                self._layer_load_done[group.ordered_layer_names[layer_pos]].record(
+                    self.load_stream
+                )
+            else:
+                self._load_done[slot].record(self.load_stream)
+        else:
+            self._execute_layer_load(group, layer_pos, plan)
+
+    def _apply_layer_block_table_and_slots(
+        self, group: LayerwiseKVStreamGroup, layer_pos: int, bt_cpu: torch.Tensor
+    ) -> None:
+        assert self._step_block_tables is not None
+        assert self._step_tok_to_batch is not None
+        assert self._step_pos_1d is not None
+        gid = group.group_id
+        dst_bt = self._step_block_tables.input_block_tables[gid]
+        dst_bt[: self._step_num_reqs, : group.max_blocks_per_req].copy_(
+            bt_cpu, non_blocking=self._is_cuda
+        )
+        if self._step_num_reqs_padded > self._step_num_reqs:
+            dst_bt[self._step_num_reqs : self._step_num_reqs_padded].zero_()
+        _recompute_slot_mapping_on_device(
+            self._step_block_tables.slot_mappings[gid],
+            dst_bt,
+            group.block_size,
+            group.max_blocks_per_req,
+            self._step_tok_to_batch,
+            self._step_pos_1d,
+            self._step_num_tokens_padded,
+        )
 
     def before_layer(self, layer_name: str) -> None:
-        """Wait for current layer's staging slot and prefetch the next layer."""
+        """Bind hot/stage KV view, wait for load if needed, and prefetch l + 1."""
         if not self._step_active:
             return
         group = self.layer_to_group.get(layer_name)
         if group is None:
             return
         layer_pos = group.layer_to_pos[layer_name]
+        plan = group.layer_plans[layer_pos]
         slot = layer_pos % self.num_slots
+
+        group.bind_layer_cache(layer_pos, plan.use_hot)
+        if not group.uniform_bt:
+            self._apply_layer_block_table_and_slots(
+                group, layer_pos, group.layer_bt_cpu[layer_pos, : self._step_num_reqs]
+            )
 
         if self._layers_seen_this_step != layer_pos:
             self._launch_layer_load(group, layer_pos)
 
-        if self._is_cuda and self.load_stream is not None:
+        if plan.needs_load_wait and self._is_cuda and self.load_stream is not None:
             cur_stream = torch.cuda.current_stream(self.device)
-            cur_stream.wait_event(self._load_done[slot])
+            ev = (
+                self._layer_load_done[layer_name]
+                if plan.use_hot
+                else self._load_done[slot]
+            )
+            cur_stream.wait_event(ev)
 
         if layer_pos + 1 < group.num_layers:
             self._launch_layer_load(group, layer_pos + 1)
 
+    def prepare_sparse_qsa_layer(
+        self,
+        layer_name: str,
+        selected: torch.Tensor,
+        token_to_req: torch.Tensor,
+        main_metadata: Any,
+    ) -> None:
+        """Fetch only top-k selected + active write blocks for one QSA layer."""
+        if not self._step_active:
+            return
+        group = self.layer_to_group.get(layer_name)
+        if group is None or group.step_mode != "sparse_qsa":
+            return
+        layer_pos = group.layer_to_pos[layer_name]
+        num_reqs = group._sparse_num_reqs
+        max_blk = group._sparse_max_req_blocks
+
+        if max_blk > 0 and num_reqs > 0:
+            sentinel = num_reqs * max_blk
+            mask_flat = torch.zeros(
+                sentinel + 1, dtype=torch.bool, device=selected.device
+            )
+            if selected.numel() > 0:
+                tr = token_to_req[: selected.shape[0]].to(torch.int64)[:, None]
+                valid = (selected >= 0) & (tr >= 0) & (tr < num_reqs)
+                blk = torch.where(
+                    valid, selected.to(torch.int64) // group.block_size, 0
+                ).clamp(0, max_blk - 1)
+                req_m = torch.where(valid, tr, 0).clamp(0, num_reqs - 1)
+                lin = torch.where(valid, req_m * max_blk + blk, sentinel).reshape(-1)
+                mask_flat.index_fill_(0, lin, True)
+            mask_np = mask_flat[:sentinel].view(num_reqs, max_blk).cpu().numpy()
+        else:
+            mask_np = np.zeros((max(1, num_reqs), 1), dtype=bool)
+
+        plan, bt_cpu = group.resolve_sparse_qsa_layer(layer_pos, mask_np)
+        group.bind_layer_cache(layer_pos, plan.use_hot)
+
+        if self._step_block_tables is not None:
+            self._apply_layer_block_table_and_slots(group, layer_pos, bt_cpu)
+        gid = group.group_id
+        bt_ptr = (
+            self._step_block_tables.input_block_tables[gid].data_ptr()
+            if self._step_block_tables is not None
+            else None
+        )
+        if main_metadata is not None and main_metadata.block_table.data_ptr() != bt_ptr:
+            dst_bt = main_metadata.block_table
+            n_cols = min(dst_bt.shape[1], group.max_blocks_per_req)
+            dst_bt[:num_reqs, :n_cols].copy_(
+                bt_cpu[:, :n_cols], non_blocking=self._is_cuda
+            )
+            if self._step_tok_to_batch is not None and self._step_pos_1d is not None:
+                n_sm = min(
+                    main_metadata.slot_mapping.shape[0], self._step_num_tokens_padded
+                )
+                _recompute_slot_mapping_on_device(
+                    main_metadata.slot_mapping,
+                    dst_bt,
+                    group.block_size,
+                    n_cols,
+                    self._step_tok_to_batch,
+                    self._step_pos_1d,
+                    n_sm,
+                )
+
+        if plan.needs_load_wait:
+            if self._is_cuda and self.load_stream is not None:
+                self.load_stream.wait_stream(torch.cuda.current_stream(self.device))
+            self._launch_layer_load(group, layer_pos)
+            if self._is_cuda and self.load_stream is not None:
+                cur_stream = torch.cuda.current_stream(self.device)
+                ev = (
+                    self._layer_load_done[layer_name]
+                    if plan.use_hot
+                    else self._load_done[layer_pos % self.num_slots]
+                )
+                cur_stream.wait_event(ev)
+
     def after_layer(self, layer_name: str) -> None:
-        """Record compute completion on the slot and queue async D2H writeback."""
+        """Mirror overflow dirty slices to hot cache and queue async sub-block D2H."""
         if not self._step_active:
             return
         group = self.layer_to_group.get(layer_name)
         if group is None:
             return
         layer_pos = group.layer_to_pos[layer_name]
+        plan = group.layer_plans[layer_pos]
         slot = layer_pos % self.num_slots
         self._layers_seen_this_step = layer_pos + 1
+
+        if plan.mirror_dirty and not plan.use_hot:
+            src_v = group.stage_byte_views[slot]
+            dst_v = group.hot_byte_views[layer_pos]
+            for hsid, sid, off_lo, off_hi in plan.mirror_dirty:
+                dst_v[hsid, off_lo:off_hi].copy_(src_v[sid, off_lo:off_hi])
+
+        if plan.use_hot:
+            src_flat = group.hot_flat_views[layer_pos]
+            src_base = group.hot_ptrs[layer_pos]
+        else:
+            src_flat = group.stage_flat_views[slot]
+            src_base = group.stage_ptrs[slot]
 
         if self._is_cuda and self.store_stream is not None:
             cur_stream = torch.cuda.current_stream(self.device)
             self._compute_done[slot].record(cur_stream)
-            self._slot_computed_this_step[slot] = True
-            if group.store_src_stage.size > 0:
+            if not plan.use_hot:
+                self._slot_computed_this_step[slot] = True
+            if plan.store_src_offs.size > 0:
                 self.store_stream.wait_event(self._compute_done[slot])
                 with torch.cuda.stream(self.store_stream):
-                    _batch_memcpy_blocks(
-                        src_base=group.stage_ptrs[slot],
+                    _batch_memcpy_ranges(
+                        src_base=src_base,
                         dst_base=group.host_ptrs[layer_pos],
-                        src_ids=group.store_src_stage,
-                        dst_ids=group.store_dst_host,
-                        src_blocks_view=group.stage_byte_views[slot],
-                        dst_blocks_view=group.host_byte_views[layer_pos],
-                        block_bytes=group.page_size_bytes,
+                        src_offs=plan.store_src_offs,
+                        dst_offs=plan.store_dst_offs,
+                        sizes=plan.store_sizes,
+                        src_flat_bytes=src_flat,
+                        dst_flat_bytes=group.host_flat_views[layer_pos],
                         stream=self.store_stream,
                         memcpy_ctx=self._memcpy_ctx,
                         is_h2d=False,
                     )
-                self._store_done[slot].record(self.store_stream)
-                self._slot_stored_this_step[slot] = True
+                if not plan.use_hot:
+                    self._store_done[slot].record(self.store_stream)
+                    self._slot_stored_this_step[slot] = True
                 self._pending_store_wait = True
-        elif group.store_src_stage.size > 0:
-            _batch_memcpy_blocks(
-                src_base=group.stage_ptrs[slot],
+        elif plan.store_src_offs.size > 0:
+            _batch_memcpy_ranges(
+                src_base=src_base,
                 dst_base=group.host_ptrs[layer_pos],
-                src_ids=group.store_src_stage,
-                dst_ids=group.store_dst_host,
-                src_blocks_view=group.stage_byte_views[slot],
-                dst_blocks_view=group.host_byte_views[layer_pos],
-                block_bytes=group.page_size_bytes,
+                src_offs=plan.store_src_offs,
+                dst_offs=plan.store_dst_offs,
+                sizes=plan.store_sizes,
+                src_flat_bytes=src_flat,
+                dst_flat_bytes=group.host_flat_views[layer_pos],
                 stream=None,
                 memcpy_ctx=None,
                 is_h2d=False,
@@ -1282,7 +2118,7 @@ def allocate_layerwise_kv_caches(
     block_tables: BlockTables,
     allocate: Callable[[int], torch.Tensor] | None = None,
 ) -> tuple[dict[str, torch.Tensor], LayerwiseKVStreamer]:
-    """Allocate resident device caches, pinned host KV, and 2-slot GPU stage."""
+    """Allocate resident device caches, pinned host KV, 2-slot stage, and hot LRU."""
     assert kv_cache_config.layerwise_host_num_blocks is not None
     assert kv_cache_config.layerwise_stage_num_blocks is not None
 
@@ -1291,6 +2127,7 @@ def allocate_layerwise_kv_caches(
     num_slots = kv_cache_config.layerwise_num_slots
     stage_num_blocks = kv_cache_config.layerwise_stage_num_blocks
     host_num_blocks = kv_cache_config.layerwise_host_num_blocks
+    hot_num_blocks = kv_cache_config.layerwise_hot_num_blocks
 
     # 1. Allocate normal resident device KV caches (GDN, SWA, Indexer, Conv, Draft).
     device_config = KVCacheConfig(
@@ -1328,14 +2165,27 @@ def allocate_layerwise_kv_caches(
         num_slots * stage_num_blocks * _group_page_size_bytes(g)
         for _, g in host_groups_by_id
     )
+    total_hot_bytes = (
+        sum(
+            len(g.layer_names) * hot_num_blocks * _group_page_size_bytes(g)
+            for _, g in host_groups_by_id
+        )
+        if hot_num_blocks > 0
+        else 0
+    )
 
     try:
-        # Staging slots are static fixed-size GPU buffers, separate from any
-        # ExtensibleKVCache backing buffer allocated for device_config above.
+        # Staging and hot caches sit outside ExtensibleKVCache device_config.
         stage_backing = torch.zeros(total_stage_bytes, dtype=torch.int8, device=device)
+        hot_backing = (
+            torch.zeros(total_hot_bytes, dtype=torch.int8, device=device)
+            if total_hot_bytes > 0
+            else None
+        )
 
         streamer_groups: dict[int, LayerwiseKVStreamGroup] = {}
         stage_offset = 0
+        hot_offset = 0
         tensor_by_first_layer = {t.layers[0]: t for t in host_tensors}
 
         for gid, group in host_groups_by_id:
@@ -1377,9 +2227,31 @@ def allocate_layerwise_kv_caches(
                 kernel_block_size=kbs,
             )
 
+            hot_views: list[torch.Tensor] | None = None
+            if hot_backing is not None and hot_num_blocks > 0:
+                hot_layer_stride = hot_num_blocks * page_size
+                hot_tensor_spec = KVCacheTensor(
+                    size=total_hot_bytes,
+                    layers=ordered_names,
+                    layer_stride=hot_layer_stride,
+                    block_stride=page_size,
+                    offset=hot_offset,
+                    host_resident=False,
+                )
+                hot_offset += len(ordered_names) * hot_layer_stride
+                hot_views = create_kv_cache_views(
+                    hot_backing,
+                    first_spec,
+                    hot_num_blocks,
+                    compact_layout,
+                    hot_tensor_spec,
+                    kernel_block_size=kbs,
+                )
+
             for pos, layer_name in enumerate(ordered_names):
                 kv_caches[layer_name] = stage_views[pos % num_slots]
 
+            layer_objs = [forward_context.get(name) for name in ordered_names]
             max_blocks_per_req = block_tables.block_tables[gid].gpu.shape[1]
             streamer_groups[gid] = LayerwiseKVStreamGroup(
                 group_id=gid,
@@ -1388,21 +2260,28 @@ def allocate_layerwise_kv_caches(
                 num_slots=num_slots,
                 stage_num_blocks=stage_num_blocks,
                 host_num_blocks=host_num_blocks,
+                hot_num_blocks=hot_num_blocks,
                 max_num_reqs=block_tables.max_num_reqs,
                 max_blocks_per_req=max_blocks_per_req,
                 ordered_layer_names=ordered_names,
                 host_views=host_views,
                 stage_views=stage_views,
+                hot_views=hot_views,
+                layer_objs=layer_objs,
+                compact_layout=compact_layout,
                 device=device,
             )
 
+        qsa_sparse_enabled = bool(envs.VLLM_KV_LAYERWISE_OFFLOAD_QSA_SPARSE)
         streamer = LayerwiseKVStreamer(
             groups=streamer_groups,
             host_backing=host_backing,
             pinned_tensors=pinned_tensors,
             stage_backing=stage_backing,
+            hot_backing=hot_backing,
             device=device,
             num_slots=num_slots,
+            qsa_sparse_enabled=qsa_sparse_enabled,
         )
 
         for gid, group in host_groups_by_id:
@@ -1420,14 +2299,23 @@ def allocate_layerwise_kv_caches(
             if host_groups_by_id
             else 0
         )
+        hot_log = (
+            f", hot={hot_num_blocks} blocks/layer "
+            f"({hot_num_blocks * block_size_first} tok, "
+            f"{total_hot_bytes / (1 << 20):.1f} MiB VRAM)"
+            if hot_num_blocks > 0
+            else ""
+        )
         logger.info_once(
             "LayerwiseKVStream initialized: %d layers, slots=%d, stage=%d blocks "
-            "(%d tok, %.1f MiB VRAM), host=%d blocks (%d tok, %.2f GiB pinned RAM)",
+            "(%d tok, %.1f MiB VRAM)%s, host=%d blocks "
+            "(%d tok, %.2f GiB pinned RAM)",
             num_offloaded_layers,
             num_slots,
             stage_num_blocks,
             stage_num_blocks * block_size_first,
             total_stage_bytes / (1 << 20),
+            hot_log,
             host_num_blocks,
             host_num_blocks * block_size_first,
             host_total_size / (1 << 30),
