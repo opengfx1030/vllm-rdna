@@ -67,6 +67,39 @@ __device__ __forceinline__ int sdot4(int a, int b, int c) {
 #endif
 }
 
+// 16-lane row-group DPP xor (no ds_bpermute round trip).
+template <int M>
+__device__ __forceinline__ float int8_row_xor(float v) {
+  static_assert(M > 0 && M < 16, "row_xmask stays inside a row of 16 lanes");
+  return __int_as_float(__builtin_amdgcn_update_dpp(
+      0, __float_as_int(v), 0x160 + M, 0xF, 0xF, false));
+}
+
+// Broadcast lane N of a 16-lane row group to all 16 lanes via DPP row_share.
+template <int N>
+__device__ __forceinline__ int int8_row_share_i32(int v) {
+  static_assert(N >= 0 && N < 16, "row_share picks a lane of a row of 16");
+  return __builtin_amdgcn_update_dpp(0, v, 0x150 + N, 0xF, 0xF, false);
+}
+
+// Pack 4 values in [0, 127] from 4 consecutive lanes into a 4x int8 word
+// using single-cycle RDNA2 DPP quad_perm (zero ds_bpermute round trips).
+__device__ __forceinline__ int pack_u8x4_from_lanes(int q_byte) {
+  const uint32_t b0 = static_cast<uint32_t>(__builtin_amdgcn_update_dpp(
+                          0, q_byte, 0x00, 0xF, 0xF, false)) &
+                      0xffu;
+  const uint32_t b1 = static_cast<uint32_t>(__builtin_amdgcn_update_dpp(
+                          0, q_byte, 0x55, 0xF, 0xF, false)) &
+                      0xffu;
+  const uint32_t b2 = static_cast<uint32_t>(__builtin_amdgcn_update_dpp(
+                          0, q_byte, 0xAA, 0xF, 0xF, false)) &
+                      0xffu;
+  const uint32_t b3 = static_cast<uint32_t>(__builtin_amdgcn_update_dpp(
+                          0, q_byte, 0xFF, 0xF, 0xF, false)) &
+                      0xffu;
+  return static_cast<int>(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+}
+
 // Pack (h_scale, h_zero) into a 32-bit half2 word (scale in low 16 bits).
 __device__ __forceinline__ uint32_t pack_scale_zero(half h_scale, half h_zero) {
   const half2 sm = __halves2half2(h_scale, h_zero);

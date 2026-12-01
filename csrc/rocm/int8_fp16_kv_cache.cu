@@ -28,12 +28,16 @@
 #include <limits>
 
 #include "int8_kv_layout_common.cuh"
+#include "rdna2_scratch.cuh"
 
 namespace {
 
+using vllm::int8_kv::int8_row_share_i32;
+using vllm::int8_kv::int8_row_xor;
 using vllm::int8_kv::Int8KvLayout;
 using vllm::int8_kv::make_layout;
 using vllm::int8_kv::pack_scale_zero;
+using vllm::int8_kv::pack_u8x4_from_lanes;
 using vllm::int8_kv::sdot4;
 using vllm::int8_kv::unpack_scale_zero;
 
@@ -339,6 +343,7 @@ __global__ __launch_bounds__(128)
   const int pv_grp = t / PV_LANES;
   const int pv_meta_grp = pv_lane >> 2;
 
+  const float scale_log2 = scale * 1.4426950408889634f;
   float m_i = -INFINITY;
   float l_i = 0.0f;
   float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
@@ -450,7 +455,7 @@ __global__ __launch_bounds__(128)
         partial += __shfl_xor(partial, off, QK_LANES);
       }
       if (sub == 0) {
-        sScore[n_local] = k_act[step] ? (partial * scale) : -INFINITY;
+        sScore[n_local] = k_act[step] ? (partial * scale_log2) : -INFINITY;
       }
     }
     __syncthreads();
@@ -465,7 +470,7 @@ __global__ __launch_bounds__(128)
       }
       const float m_new = fmaxf(m_i, mx);
       const float p_k = (m_new > -INFINITY && t < blk_size && s_k > -INFINITY)
-                            ? expf(s_k - m_new)
+                            ? exp2f(s_k - m_new)
                             : 0.0f;
       float sm = p_k;
 #pragma unroll
@@ -483,7 +488,7 @@ __global__ __launch_bounds__(128)
     // Coalesced 4-token pipelined P.V phase: 8 contiguous INT8 values per lane.
     const float m_new = sM_new;
     if (m_new > -INFINITY) {
-      const float alpha = expf(m_i - m_new);
+      const float alpha = exp2f(m_i - m_new);
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
         acc[j] *= alpha;
@@ -606,7 +611,7 @@ __global__ __launch_bounds__(256) void int8_decode_combine_kernel(
     }
     float den = 0.0f;
     for (int s = 0; s < kv_splits; ++s) {
-      const float w = (sM[s] == -INFINITY) ? 0.0f : expf(sM[s] - m_global);
+      const float w = (sM[s] == -INFINITY) ? 0.0f : exp2f(sM[s] - m_global);
       sWg[s] = w;
       den += w * sL[s];
     }
@@ -627,49 +632,98 @@ __global__ __launch_bounds__(256) void int8_decode_combine_kernel(
 
 // ---------------------------------------------------------------------------
 // Prefill (paged, varlen, GQA): sdot4 INT8 KV attention (D=128 | D=256)
+// BC=32, 256 threads, 2D register-tiled (RPT=4/2 rows x RDS=8/16 dims per
+// lane), sdot4 for BOTH QK and PV (uint4-transposed 4-key-packed V in LDS),
+// exp2f softmax in registers (no sP LDS), DPP quad_perm P*sV packing, deferred
+// l_run, and reverse-causal L3-swizzled CTA scheduling.
 // ---------------------------------------------------------------------------
 
+__device__ __forceinline__ uint4 transpose_4x4_i8(uint32_t r0, uint32_t r1,
+                                                  uint32_t r2, uint32_t r3) {
+  const uint32_t d0 = (r0 & 0xffu) | ((r1 & 0xffu) << 8) |
+                      ((r2 & 0xffu) << 16) | ((r3 & 0xffu) << 24);
+  const uint32_t d1 = ((r0 >> 8) & 0xffu) | (((r1 >> 8) & 0xffu) << 8) |
+                      (((r2 >> 8) & 0xffu) << 16) | (((r3 >> 8) & 0xffu) << 24);
+  const uint32_t d2 = ((r0 >> 16) & 0xffu) | (((r1 >> 16) & 0xffu) << 8) |
+                      (((r2 >> 16) & 0xffu) << 16) |
+                      (((r3 >> 16) & 0xffu) << 24);
+  const uint32_t d3 = ((r0 >> 24) & 0xffu) | (((r1 >> 24) & 0xffu) << 8) |
+                      (((r2 >> 24) & 0xffu) << 16) |
+                      (((r3 >> 24) & 0xffu) << 24);
+  return make_uint4(d0, d1, d2, d3);
+}
+
 template <int HEAD_DIM, int HEADS_PER_CTA, int BR_STEP>
-__global__ __launch_bounds__(256, 1) void int8_prefill_paged_varlen_gqa_kernel(
-    const half* __restrict__ Q, const uint8_t* __restrict__ key_cache,
-    const uint8_t* __restrict__ value_cache,
-    const int* __restrict__ block_table, const int* __restrict__ cu_query_lens,
-    const int* __restrict__ seq_lens, const int max_blocks,
-    const int block_size, const int num_seqs, half* __restrict__ O,
-    const int H_q, const int H_kv, const int kv_group_num, const float scale,
-    const int causal, const int sliding_window, const Int8KvLayout layout) {
+__global__ __launch_bounds__(256)
+#if defined(__HIPCC__)
+    __attribute__((amdgpu_waves_per_eu(1, 6)))
+#endif
+    void int8_prefill_paged_varlen_gqa_kernel(
+        const half* __restrict__ Q, const uint8_t* __restrict__ key_cache,
+        const uint8_t* __restrict__ value_cache,
+        const int* __restrict__ block_table,
+        const int* __restrict__ cu_query_lens, const int* __restrict__ seq_lens,
+        const int max_blocks, const int block_size, const int num_seqs,
+        half* __restrict__ O, const int H_q, const int H_kv,
+        const int kv_group_num, const float scale, const int causal,
+        const int sliding_window, const Int8KvLayout layout) {
+  static_assert(HEAD_DIM == 128 || HEAD_DIM == 256,
+                "int8_prefill_paged_varlen_gqa_kernel requires D=128 or D=256");
   constexpr int BR = BR_STEP;
-  constexpr int BC = 16;
+  constexpr int BC = 32;
   constexpr int HEADS = HEADS_PER_CTA;
-  constexpr int THREADS = 256;
   constexpr int ROWS = HEADS * BR;
+  constexpr int THREADS = 256;
+  constexpr int RGS = THREADS / 16;  // 16 row-groups (both D=128 and D=256)
+  constexpr int RPT = ROWS / RGS;    // 4 (D=128) or 2 (D=256)
   constexpr int GROUPS = HEAD_DIM / 32;
-  constexpr int RP = THREADS / ROWS;
-  constexpr int RDS = HEAD_DIM / RP;
+  constexpr int RDS = HEAD_DIM / 16;  // 8 (D=128) or 16 (D=256)
   constexpr int DSK_I8 = HEAD_DIM + 16;
-  constexpr int DSV_I8 = HEAD_DIM + 16;
-  static_assert(ROWS * BC == THREADS && RP == BC && (BC & (BC - 1)) == 0,
-                "softmax mapping requires 16 rows x 16 keys = 256 threads");
+  constexpr int KV4 = BC / 4;  // 8 groups of 4 keys
+  static_assert(ROWS * 16 == THREADS * RPT && (RPT == 2 || RPT == 4),
+                "2D register tile expects RPT=2 or 4 rows per row-group");
   static_assert(RDS == 8 || RDS == 16,
                 "P.V register strip must stay within one 32-channel group");
 
-  const int q_block = blockIdx.x;
-  const int head_group = blockIdx.y;
+  const int num_groups = kv_group_num / HEADS;
+  const int raw_xy = blockIdx.x;
+  const int h_kv = blockIdx.y;
   const int seq_idx = blockIdx.z;
   const int t = threadIdx.x;
 
-  const int num_groups = kv_group_num / HEADS;
-  const int h_kv = head_group / num_groups;
-  const int group_idx = head_group % num_groups;
-  const int q_head_start = h_kv * kv_group_num + group_idx * HEADS;
+  if (h_kv >= H_kv || seq_idx >= num_seqs) return;
 
   const int seq_query_start = cu_query_lens[seq_idx];
   const int seq_query_len = cu_query_lens[seq_idx + 1] - seq_query_start;
+  const int seq_q_blocks = (seq_query_len + BR - 1) / BR;
+  if (seq_q_blocks <= 0) return;
+
+  // L3/Infinity-Cache swizzle + reverse-causal q_block order.
+  constexpr int RAST_Q = 4;
+  int q_block_raw;
+  int group_idx;
+  if (num_groups > 1) {
+    const int tile_span = RAST_Q * num_groups;
+    const int chunk = raw_xy / tile_span;
+    const int rem = raw_xy % tile_span;
+    const int q_base_c = chunk * RAST_Q;
+    const int q_rem = min(RAST_Q, max(0, seq_q_blocks - q_base_c));
+    if (q_rem <= 0) return;
+    group_idx = rem / q_rem;
+    q_block_raw = q_base_c + (rem % q_rem);
+    if (group_idx >= num_groups) return;
+  } else {
+    group_idx = 0;
+    q_block_raw = raw_xy;
+    if (q_block_raw >= seq_q_blocks) return;
+  }
+
+  const int q_block = causal ? (seq_q_blocks - 1 - q_block_raw) : q_block_raw;
+  const int q_head_start = h_kv * kv_group_num + group_idx * HEADS;
   const int q_start_in_seq = q_block * BR;
   const int seq_len = seq_lens[seq_idx];
-  if (q_start_in_seq >= seq_query_len) return;
-
   const int br_size = min(BR, seq_query_len - q_start_in_seq);
+
   if (seq_len <= 0) {
     for (int i = t; i < HEADS * br_size * HEAD_DIM; i += THREADS) {
       const int qh_i = i / (br_size * HEAD_DIM);
@@ -681,18 +735,21 @@ __global__ __launch_bounds__(256, 1) void int8_prefill_paged_varlen_gqa_kernel(
     return;
   }
 
+  // LDS allocation:
+  //   D=128: ~31.2 KB (2 CTAs/WGP = 16 waves/WGP)
+  //   D=256: ~41.5 KB (1 CTA/WGP = 8 waves/WGP)
   __shared__ alignas(16) int8_t sQ_i8[ROWS * HEAD_DIM];
   __shared__ float sQ_scale[ROWS * GROUPS];
   __shared__ float sQ_fsum[ROWS * GROUPS];
   __shared__ alignas(16) int8_t sK_i8[BC * DSK_I8];
-  __shared__ alignas(16) int8_t sV_i8[BC * DSV_I8];
+  __shared__ alignas(16) uint32_t sV_pack[KV4][HEAD_DIM];
   __shared__ float sK_scale[BC * GROUPS];
   __shared__ float sK_zero[BC * GROUPS];
   __shared__ float sV_scale[BC * GROUPS];
   __shared__ float sV_zero[BC * GROUPS];
-  __shared__ float sP[ROWS * BC];
-  __shared__ uint64_t s_data[2][BC];
-  __shared__ uint64_t s_scales[2][BC];
+  __shared__ int sW_pack[RGS][RPT][GROUPS][KV4];
+  __shared__ float sW_scale[RGS][RPT][GROUPS];
+  __shared__ float sW_bias[RGS][RPT][GROUPS];
 
   const int wid = t >> 5;
   const int lane = t & 31;
@@ -726,67 +783,109 @@ __global__ __launch_bounds__(256, 1) void int8_prefill_paged_varlen_gqa_kernel(
   }
   __syncthreads();
 
-  const int o_row = t / RP;
-  const int o_d0 = (t % RP) * RDS;
-  const int s_k = t % BC;
-  const int s_qr = o_row % BR;
+  const int rg = t >> 4;
+  const int kg = t & 15;
+  const int row0 = rg * RPT;
+  const int o_d0 = kg * RDS;
   const int v_g = o_d0 >> 5;
 
-  float m_run = -INFINITY;
-  float l_run = 0.0f;
-  float o_acc[RDS];
+  float m_run[RPT];
+  float l_run[RPT];
+  float o_acc[RPT][RDS];
 #pragma unroll
-  for (int j = 0; j < RDS; ++j) {
-    o_acc[j] = 0.0f;
+  for (int ri = 0; ri < RPT; ++ri) {
+    m_run[ri] = -INFINITY;
+    l_run[ri] = 0.0f;
+#pragma unroll
+    for (int j = 0; j < RDS; ++j) {
+      o_acc[ri][j] = 0.0f;
+    }
   }
 
+  const float scale_log2 = scale * 1.4426950408889634f;
   const int q_base_local = (seq_len - seq_query_len) + q_start_in_seq;
   const int* seq_block_table =
       block_table + static_cast<int64_t>(seq_idx) * max_blocks;
+  const bool bs_pow2 = (block_size & (block_size - 1)) == 0;
+  const int bs_shift = bs_pow2 ? __builtin_ctz(block_size) : 0;
+  const int bs_mask = block_size - 1;
+  auto resolve_blk_slot = [&](int n_global, int64_t& blk, int64_t& slot) {
+    if (bs_pow2) {
+      blk = seq_block_table[n_global >> bs_shift];
+      slot = n_global & bs_mask;
+    } else {
+      blk = seq_block_table[n_global / block_size];
+      slot = n_global % block_size;
+    }
+  };
+
   int kv_lo = 0, kv_hi = seq_len;
   int8_fa_clip_kv_walk(kv_lo, kv_hi, q_base_local, br_size, causal,
                        sliding_window, BC);
 
+  const int64_t k_ds0 = layout.data_stride[0][0];
+  const int64_t k_h_off = static_cast<int64_t>(h_kv) * layout.data_stride[0][1];
+  const int64_t k_ds2 = layout.data_stride[0][2];
+  const int64_t v_ds0 = layout.data_stride[1][0];
+  const int64_t v_h_off = static_cast<int64_t>(h_kv) * layout.data_stride[1][1];
+  const int64_t v_ds2 = layout.data_stride[1][2];
+
+  const int64_t ks_s0 = layout.scale_stride[0][0];
+  const int64_t ks_h_off =
+      static_cast<int64_t>(h_kv) * layout.scale_stride[0][1];
+  const int64_t ks_s2 = layout.scale_stride[0][2];
+  const int64_t vs_s0 = layout.scale_stride[1][0];
+  const int64_t vs_h_off =
+      static_cast<int64_t>(h_kv) * layout.scale_stride[1][1];
+  const int64_t vs_s2 = layout.scale_stride[1][2];
+
   for (int n = kv_lo; n < kv_hi; n += BC) {
     const int blk_size = min(BC, kv_hi - n);
 
-    if (t < BC) {
-      const int n_global = n + t;
-      const bool ok = (t < blk_size);
-      const int64_t physical_block =
-          ok ? seq_block_table[n_global / block_size] : 0;
-      const int64_t slot = ok ? (n_global % block_size) : 0;
-#pragma unroll
-      for (int side = 0; side < 2; ++side) {
-        const auto& ds = layout.data_stride[side];
-        const auto& ss = layout.scale_stride[side];
-        const uint8_t* data = (side == 0) ? key_cache : value_cache;
-        s_data[side][t] = reinterpret_cast<uint64_t>(
-            data + physical_block * ds[0] + static_cast<int64_t>(h_kv) * ds[1] +
-            slot * ds[2]);
-        s_scales[side][t] = reinterpret_cast<uint64_t>(
-            layout.scales[side] + physical_block * ss[0] +
-            static_cast<int64_t>(h_kv) * ss[1] + slot * ss[2]);
-      }
-    }
-    __syncthreads();
-
-    // Load K and V INT8 payloads into LDS (100% coalesced uint4 when aligned).
+    // Cooperative K & V payload load + 16B transposed V pack (single barrier).
     if (layout.vector16) {
-      constexpr int chunks = HEAD_DIM / 16;
-      for (int i = t; i < BC * chunks; i += THREADS) {
-        const int n_local = i / chunks;
-        const int d16 = (i % chunks) * 16;
+      constexpr int chunks16 = HEAD_DIM / 16;  // 8 (D=128) or 16 (D=256)
+      // Load K: BC * chunks16 = 256 (D=128) or 512 (D=256) items -> 1 or 2
+      // iters.
+      for (int i = t; i < BC * chunks16; i += THREADS) {
+        const int n_local = i / chunks16;
+        const int d16 = (i % chunks16) * 16;
         if (n_local < blk_size) {
-          const uint8_t* kp =
-              reinterpret_cast<const uint8_t*>(s_data[0][n_local]);
-          const uint8_t* vp =
-              reinterpret_cast<const uint8_t*>(s_data[1][n_local]);
+          int64_t blk, slot;
+          resolve_blk_slot(n + n_local, blk, slot);
+          const uint8_t* kp = key_cache + blk * k_ds0 + k_h_off + slot * k_ds2;
           *reinterpret_cast<uint4*>(&sK_i8[n_local * DSK_I8 + d16]) =
               *reinterpret_cast<const uint4*>(kp + d16);
-          *reinterpret_cast<uint4*>(&sV_i8[n_local * DSV_I8 + d16]) =
-              *reinterpret_cast<const uint4*>(vp + d16);
         }
+      }
+      // Load & transpose 4 consecutive V keys using 16B uint4 loads/stores.
+      constexpr int total_v_items =
+          KV4 * chunks16;  // 64 (D=128) or 128 (D=256)
+      if (t < total_v_items) {
+        const int k4 = t / chunks16;
+        const int d16 = (t % chunks16) * 16;
+        uint4 row_u4[4];
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+          const int k = k4 * 4 + b;
+          if (k < blk_size) {
+            int64_t blk, slot;
+            resolve_blk_slot(n + k, blk, slot);
+            const uint8_t* vp =
+                value_cache + blk * v_ds0 + v_h_off + slot * v_ds2;
+            row_u4[b] = *reinterpret_cast<const uint4*>(vp + d16);
+          } else {
+            row_u4[b] = make_uint4(0u, 0u, 0u, 0u);
+          }
+        }
+        *reinterpret_cast<uint4*>(&sV_pack[k4][d16 + 0]) = transpose_4x4_i8(
+            row_u4[0].x, row_u4[1].x, row_u4[2].x, row_u4[3].x);
+        *reinterpret_cast<uint4*>(&sV_pack[k4][d16 + 4]) = transpose_4x4_i8(
+            row_u4[0].y, row_u4[1].y, row_u4[2].y, row_u4[3].y);
+        *reinterpret_cast<uint4*>(&sV_pack[k4][d16 + 8]) = transpose_4x4_i8(
+            row_u4[0].z, row_u4[1].z, row_u4[2].z, row_u4[3].z);
+        *reinterpret_cast<uint4*>(&sV_pack[k4][d16 + 12]) = transpose_4x4_i8(
+            row_u4[0].w, row_u4[1].w, row_u4[2].w, row_u4[3].w);
       }
     } else {
       const int64_t k_ds3 = layout.data_stride[0][3];
@@ -795,15 +894,32 @@ __global__ __launch_bounds__(256, 1) void int8_prefill_paged_varlen_gqa_kernel(
         const int n_local = i / HEAD_DIM;
         const int d = i % HEAD_DIM;
         if (n_local < blk_size) {
-          const uint8_t* kp =
-              reinterpret_cast<const uint8_t*>(s_data[0][n_local]);
-          const uint8_t* vp =
-              reinterpret_cast<const uint8_t*>(s_data[1][n_local]);
+          int64_t blk, slot;
+          resolve_blk_slot(n + n_local, blk, slot);
+          const uint8_t* kp = key_cache + blk * k_ds0 + k_h_off + slot * k_ds2;
           sK_i8[n_local * DSK_I8 + d] =
               static_cast<int8_t>(kp[static_cast<int64_t>(d) * k_ds3]);
-          sV_i8[n_local * DSV_I8 + d] =
-              static_cast<int8_t>(vp[static_cast<int64_t>(d) * v_ds3]);
         }
+      }
+      for (int i = t; i < KV4 * HEAD_DIM; i += THREADS) {
+        const int k4 = i / HEAD_DIM;
+        const int d = i % HEAD_DIM;
+        uint32_t packed = 0u;
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+          const int k = k4 * 4 + b;
+          if (k < blk_size) {
+            int64_t blk, slot;
+            resolve_blk_slot(n + k, blk, slot);
+            const uint8_t* vp =
+                value_cache + blk * v_ds0 + v_h_off + slot * v_ds2;
+            const uint32_t byte_v =
+                static_cast<uint32_t>(vp[static_cast<int64_t>(d) * v_ds3]) &
+                0xffu;
+            packed |= byte_v << (b * 8);
+          }
+        }
+        sV_pack[k4][d] = packed;
       }
     }
 
@@ -812,135 +928,260 @@ __global__ __launch_bounds__(256, 1) void int8_prefill_paged_varlen_gqa_kernel(
       const int n_local = i / GROUPS;
       const int g = i % GROUPS;
       if (n_local < blk_size) {
+        int64_t blk, slot;
+        resolve_blk_slot(n + n_local, blk, slot);
         const uint8_t* km =
-            reinterpret_cast<const uint8_t*>(s_scales[0][n_local]);
+            layout.scales[0] + blk * ks_s0 + ks_h_off + slot * ks_s2;
         const uint8_t* vm =
-            reinterpret_cast<const uint8_t*>(s_scales[1][n_local]);
+            layout.scales[1] + blk * vs_s0 + vs_h_off + slot * vs_s2;
         const uint32_t k_word = *reinterpret_cast<const uint32_t*>(
             km + static_cast<int64_t>(g) * layout.scale_stride[0][3]);
         const uint32_t v_word = *reinterpret_cast<const uint32_t*>(
             vm + static_cast<int64_t>(g) * layout.scale_stride[1][3]);
         unpack_scale_zero(k_word, sK_scale[i], sK_zero[i]);
         unpack_scale_zero(v_word, sV_scale[i], sV_zero[i]);
+      } else {
+        sK_scale[i] = 0.0f;
+        sK_zero[i] = 0.0f;
+        sV_scale[i] = 0.0f;
+        sV_zero[i] = 0.0f;
       }
     }
     __syncthreads();
 
-    // Q.K scoring using hardware sdot4 + asymmetric zero correction.
-    float score = -INFINITY;
-    if (s_qr < br_size && s_k < blk_size &&
-        !int8_fa_masked(q_base_local + s_qr, n + s_k, causal, sliding_window)) {
-      const int8_t* q_row = sQ_i8 + o_row * HEAD_DIM;
-      const int8_t* k_row = sK_i8 + s_k * DSK_I8;
-      float acc = 0.0f;
+    // Q.K scoring using hardware sdot4 + 2D register reuse across RPT rows
+    // and 2 keys per lane (kg and kg + 16).
+    float sacc[RPT][2];
 #pragma unroll
-      for (int g = 0; g < GROUPS; ++g) {
-        const uint4 q0 = *reinterpret_cast<const uint4*>(q_row + g * 32);
-        const uint4 q1 = *reinterpret_cast<const uint4*>(q_row + g * 32 + 16);
-        const uint4 k0 = *reinterpret_cast<const uint4*>(k_row + g * 32);
-        const uint4 k1 = *reinterpret_cast<const uint4*>(k_row + g * 32 + 16);
-        int idot = 0;
-        idot = sdot4(static_cast<int>(q0.x), static_cast<int>(k0.x), idot);
-        idot = sdot4(static_cast<int>(q0.y), static_cast<int>(k0.y), idot);
-        idot = sdot4(static_cast<int>(q0.z), static_cast<int>(k0.z), idot);
-        idot = sdot4(static_cast<int>(q0.w), static_cast<int>(k0.w), idot);
-        idot = sdot4(static_cast<int>(q1.x), static_cast<int>(k1.x), idot);
-        idot = sdot4(static_cast<int>(q1.y), static_cast<int>(k1.y), idot);
-        idot = sdot4(static_cast<int>(q1.z), static_cast<int>(k1.z), idot);
-        idot = sdot4(static_cast<int>(q1.w), static_cast<int>(k1.w), idot);
-        const float q_sc = sQ_scale[o_row * GROUPS + g];
-        const float q_fs = sQ_fsum[o_row * GROUPS + g];
-        const float k_sc = sK_scale[s_k * GROUPS + g];
-        const float k_zp = sK_zero[s_k * GROUPS + g];
-        acc =
-            fmaf(q_sc * k_sc, static_cast<float>(idot), fmaf(k_zp, q_fs, acc));
+    for (int ri = 0; ri < RPT; ++ri) {
+      sacc[ri][0] = 0.0f;
+      sacc[ri][1] = 0.0f;
+    }
+    const int8_t* k_row0 = sK_i8 + kg * DSK_I8;
+    const int8_t* k_row1 = sK_i8 + (kg + 16) * DSK_I8;
+    const bool k0_in = (kg < blk_size);
+    const bool k1_in = (kg + 16 < blk_size);
+#pragma nounroll
+    for (int g = 0; g < GROUPS; ++g) {
+      const uint4 k0a = k0_in ? *reinterpret_cast<const uint4*>(k_row0 + g * 32)
+                              : make_uint4(0u, 0u, 0u, 0u);
+      const uint4 k0b =
+          k0_in ? *reinterpret_cast<const uint4*>(k_row0 + g * 32 + 16)
+                : make_uint4(0u, 0u, 0u, 0u);
+      const uint4 k1a = k1_in ? *reinterpret_cast<const uint4*>(k_row1 + g * 32)
+                              : make_uint4(0u, 0u, 0u, 0u);
+      const uint4 k1b =
+          k1_in ? *reinterpret_cast<const uint4*>(k_row1 + g * 32 + 16)
+                : make_uint4(0u, 0u, 0u, 0u);
+      const float k_sc0 = sK_scale[kg * GROUPS + g];
+      const float k_zp0 = sK_zero[kg * GROUPS + g];
+      const float k_sc1 = sK_scale[(kg + 16) * GROUPS + g];
+      const float k_zp1 = sK_zero[(kg + 16) * GROUPS + g];
+#pragma unroll
+      for (int ri = 0; ri < RPT; ++ri) {
+        const int8_t* q_row = sQ_i8 + (row0 + ri) * HEAD_DIM;
+        const uint4 qa = *reinterpret_cast<const uint4*>(q_row + g * 32);
+        const uint4 qb = *reinterpret_cast<const uint4*>(q_row + g * 32 + 16);
+        int idot0 = 0;
+        idot0 = sdot4(static_cast<int>(qa.x), static_cast<int>(k0a.x), idot0);
+        idot0 = sdot4(static_cast<int>(qa.y), static_cast<int>(k0a.y), idot0);
+        idot0 = sdot4(static_cast<int>(qa.z), static_cast<int>(k0a.z), idot0);
+        idot0 = sdot4(static_cast<int>(qa.w), static_cast<int>(k0a.w), idot0);
+        idot0 = sdot4(static_cast<int>(qb.x), static_cast<int>(k0b.x), idot0);
+        idot0 = sdot4(static_cast<int>(qb.y), static_cast<int>(k0b.y), idot0);
+        idot0 = sdot4(static_cast<int>(qb.z), static_cast<int>(k0b.z), idot0);
+        idot0 = sdot4(static_cast<int>(qb.w), static_cast<int>(k0b.w), idot0);
+
+        int idot1 = 0;
+        idot1 = sdot4(static_cast<int>(qa.x), static_cast<int>(k1a.x), idot1);
+        idot1 = sdot4(static_cast<int>(qa.y), static_cast<int>(k1a.y), idot1);
+        idot1 = sdot4(static_cast<int>(qa.z), static_cast<int>(k1a.z), idot1);
+        idot1 = sdot4(static_cast<int>(qa.w), static_cast<int>(k1a.w), idot1);
+        idot1 = sdot4(static_cast<int>(qb.x), static_cast<int>(k1b.x), idot1);
+        idot1 = sdot4(static_cast<int>(qb.y), static_cast<int>(k1b.y), idot1);
+        idot1 = sdot4(static_cast<int>(qb.z), static_cast<int>(k1b.z), idot1);
+        idot1 = sdot4(static_cast<int>(qb.w), static_cast<int>(k1b.w), idot1);
+
+        const float q_sc = sQ_scale[(row0 + ri) * GROUPS + g];
+        const float q_fs = sQ_fsum[(row0 + ri) * GROUPS + g];
+        sacc[ri][0] = fmaf(q_sc * k_sc0, static_cast<float>(idot0),
+                           fmaf(k_zp0, q_fs, sacc[ri][0]));
+        sacc[ri][1] = fmaf(q_sc * k_sc1, static_cast<float>(idot1),
+                           fmaf(k_zp1, q_fs, sacc[ri][1]));
       }
-      score = acc * scale;
     }
 
-    float tile_max = score;
+    // Online softmax (exp2f) in registers -> directly quantize (p * sV_scale)
+    // for all V groups of this row-group without touching sP LDS.
+    const int k_idx0 = n + kg;
+    const int k_idx1 = n + kg + 16;
+    const bool interior =
+        (blk_size == BC) && (!causal || (n + BC - 1 <= q_base_local)) &&
+        (sliding_window <= 0 ||
+         ((n >= q_base_local + BR - 1 - sliding_window + 1) &&
+          (causal || n + BC - 1 < q_base_local + sliding_window)));
+
 #pragma unroll
-    for (int off = BC / 2; off > 0; off >>= 1) {
-      tile_max = fmaxf(tile_max, __shfl_xor(tile_max, off, BC));
-    }
-    float p = 0.0f;
-    float o_scale = 1.0f;
-    if (tile_max > -INFINITY) {
-      const float m_new = fmaxf(m_run, tile_max);
-      o_scale = (m_run == -INFINITY) ? 0.0f : expf(m_run - m_new);
-      p = __expf(score - m_new);
-      m_run = m_new;
-    }
-    float p_sum = p;
+    for (int ri = 0; ri < RPT; ++ri) {
+      const int row = row0 + ri;
+      const int qr = row % BR;
+      float p0 = 0.0f;
+      float p1 = 0.0f;
+      if (interior) {
+        const float s0 = sacc[ri][0] * scale_log2;
+        const float s1 = sacc[ri][1] * scale_log2;
+        float tmax = fmaxf(s0, s1);
+        tmax = fmaxf(tmax, int8_row_xor<1>(tmax));
+        tmax = fmaxf(tmax, int8_row_xor<2>(tmax));
+        tmax = fmaxf(tmax, int8_row_xor<4>(tmax));
+        tmax = fmaxf(tmax, int8_row_xor<8>(tmax));
+        const float m_new = fmaxf(m_run[ri], tmax);
+        const float o_scale =
+            (m_run[ri] == -INFINITY) ? 0.0f : exp2f(m_run[ri] - m_new);
+        m_run[ri] = m_new;
+        p0 = exp2f(s0 - m_new);
+        p1 = exp2f(s1 - m_new);
+        l_run[ri] = fmaf(l_run[ri], o_scale, p0 + p1);
 #pragma unroll
-    for (int off = BC / 2; off > 0; off >>= 1) {
-      p_sum += __shfl_xor(p_sum, off, BC);
-    }
-    l_run = o_scale * l_run + p_sum;
-    sP[o_row * BC + s_k] = p;
+        for (int j = 0; j < RDS; ++j) {
+          o_acc[ri][j] *= o_scale;
+        }
+      } else {
+        const bool rv = (qr < br_size);
+        const int q_pos = q_base_local + qr;
+        const bool vis0 =
+            rv && k0_in &&
+            !int8_fa_masked(q_pos, k_idx0, causal, sliding_window);
+        const bool vis1 =
+            rv && k1_in &&
+            !int8_fa_masked(q_pos, k_idx1, causal, sliding_window);
+        const float s0 = vis0 ? (sacc[ri][0] * scale_log2) : -INFINITY;
+        const float s1 = vis1 ? (sacc[ri][1] * scale_log2) : -INFINITY;
+        float tmax = fmaxf(s0, s1);
+        tmax = fmaxf(tmax, int8_row_xor<1>(tmax));
+        tmax = fmaxf(tmax, int8_row_xor<2>(tmax));
+        tmax = fmaxf(tmax, int8_row_xor<4>(tmax));
+        tmax = fmaxf(tmax, int8_row_xor<8>(tmax));
+        float o_scale = 1.0f;
+        if (tmax > -INFINITY) {
+          const float m_new = fmaxf(m_run[ri], tmax);
+          o_scale = (m_run[ri] == -INFINITY) ? 0.0f : exp2f(m_run[ri] - m_new);
+          m_run[ri] = m_new;
+          p0 = (s0 == -INFINITY) ? 0.0f : exp2f(s0 - m_new);
+          p1 = (s1 == -INFINITY) ? 0.0f : exp2f(s1 - m_new);
+        }
+        l_run[ri] = fmaf(l_run[ri], o_scale, p0 + p1);
 #pragma unroll
-    for (int j = 0; j < RDS; ++j) {
-      o_acc[j] *= o_scale;
+        for (int j = 0; j < RDS; ++j) {
+          o_acc[ri][j] *= o_scale;
+        }
+      }
+
+#pragma nounroll
+      for (int vg = 0; vg < GROUPS; ++vg) {
+        const float v_sc0 = k0_in ? sV_scale[kg * GROUPS + vg] : 0.0f;
+        const float v_zp0 = k0_in ? sV_zero[kg * GROUPS + vg] : 0.0f;
+        const float v_sc1 = k1_in ? sV_scale[(kg + 16) * GROUPS + vg] : 0.0f;
+        const float v_zp1 = k1_in ? sV_zero[(kg + 16) * GROUPS + vg] : 0.0f;
+        const float w0 = p0 * v_sc0;
+        const float w1 = p1 * v_sc1;
+        float w_max = fmaxf(w0, w1);
+        float b_sum = fmaf(p0, v_zp0, p1 * v_zp1);
+        w_max = fmaxf(w_max, int8_row_xor<1>(w_max));
+        w_max = fmaxf(w_max, int8_row_xor<2>(w_max));
+        w_max = fmaxf(w_max, int8_row_xor<4>(w_max));
+        w_max = fmaxf(w_max, int8_row_xor<8>(w_max));
+        b_sum += int8_row_xor<1>(b_sum);
+        b_sum += int8_row_xor<2>(b_sum);
+        b_sum += int8_row_xor<4>(b_sum);
+        b_sum += int8_row_xor<8>(b_sum);
+        const float w_sc = w_max * (1.0f / 127.0f);
+        const float inv_w = (w_max > 0.0f) ? (127.0f / w_max) : 0.0f;
+        const int wq0 = min(127, max(0, static_cast<int>(rintf(w0 * inv_w))));
+        const int wq1 = min(127, max(0, static_cast<int>(rintf(w1 * inv_w))));
+        const int wp0 = pack_u8x4_from_lanes(wq0);
+        const int wp1 = pack_u8x4_from_lanes(wq1);
+        if ((kg & 3) == 0) {
+          sW_pack[rg][ri][vg][kg >> 2] = wp0;
+          sW_pack[rg][ri][vg][(kg >> 2) + 4] = wp1;
+        }
+        if (kg == 0) {
+          sW_scale[rg][ri][vg] = w_sc;
+          sW_bias[rg][ri][vg] = b_sum;
+        }
+      }
     }
     __syncthreads();
 
-    // P.V accumulation: all RDS channels of thread t share group v_g.
-    if (o_row % BR < br_size) {
+    // P.V via hardware sdot4 in 4-channel strips so VGPR pressure stays
+    // spill-free across D=128 and D=256 while reusing 16B V loads across RPT
+    // rows.
+#pragma nounroll
+    for (int j4 = 0; j4 < RDS; j4 += 4) {
+      int idot[RPT][4];
 #pragma unroll
-      for (int k = 0; k < BC; ++k) {
-        if (k < blk_size) {
-          const float pk = sP[o_row * BC + k];
-          const float pv_sc = pk * sV_scale[k * GROUPS + v_g];
-          const float pv_zp = pk * sV_zero[k * GROUPS + v_g];
-          if constexpr (RDS == 8) {
-            const uint2 v_u2 =
-                *reinterpret_cast<const uint2*>(&sV_i8[k * DSV_I8 + o_d0]);
-            const uint32_t words[2] = {v_u2.x, v_u2.y};
+      for (int ri = 0; ri < RPT; ++ri) {
+        idot[ri][0] = 0;
+        idot[ri][1] = 0;
+        idot[ri][2] = 0;
+        idot[ri][3] = 0;
+      }
 #pragma unroll
-            for (int w = 0; w < 2; ++w) {
+      for (int k4 = 0; k4 < KV4; ++k4) {
+        const uint4 v0 =
+            *reinterpret_cast<const uint4*>(&sV_pack[k4][o_d0 + j4]);
 #pragma unroll
-              for (int b = 0; b < 4; ++b) {
-                const int8_t vq =
-                    static_cast<int8_t>((words[w] >> (b * 8)) & 0xffu);
-                const int j = w * 4 + b;
-                o_acc[j] =
-                    fmaf(pv_sc, static_cast<float>(vq), o_acc[j] + pv_zp);
-              }
-            }
-          } else {
-            const uint4 v_u4 =
-                *reinterpret_cast<const uint4*>(&sV_i8[k * DSV_I8 + o_d0]);
-            const uint32_t words[4] = {v_u4.x, v_u4.y, v_u4.z, v_u4.w};
+        for (int ri = 0; ri < RPT; ++ri) {
+          const int wp = sW_pack[rg][ri][v_g][k4];
+          idot[ri][0] = sdot4(wp, static_cast<int>(v0.x), idot[ri][0]);
+          idot[ri][1] = sdot4(wp, static_cast<int>(v0.y), idot[ri][1]);
+          idot[ri][2] = sdot4(wp, static_cast<int>(v0.z), idot[ri][2]);
+          idot[ri][3] = sdot4(wp, static_cast<int>(v0.w), idot[ri][3]);
+        }
+      }
 #pragma unroll
-            for (int w = 0; w < 4; ++w) {
-#pragma unroll
-              for (int b = 0; b < 4; ++b) {
-                const int8_t vq =
-                    static_cast<int8_t>((words[w] >> (b * 8)) & 0xffu);
-                const int j = w * 4 + b;
-                o_acc[j] =
-                    fmaf(pv_sc, static_cast<float>(vq), o_acc[j] + pv_zp);
-              }
-            }
-          }
+      for (int ri = 0; ri < RPT; ++ri) {
+        if (((row0 + ri) % BR) < br_size) {
+          const float w_sc = sW_scale[rg][ri][v_g];
+          const float b_sum = sW_bias[rg][ri][v_g];
+          o_acc[ri][j4 + 0] = fmaf(w_sc, static_cast<float>(idot[ri][0]),
+                                   o_acc[ri][j4 + 0] + b_sum);
+          o_acc[ri][j4 + 1] = fmaf(w_sc, static_cast<float>(idot[ri][1]),
+                                   o_acc[ri][j4 + 1] + b_sum);
+          o_acc[ri][j4 + 2] = fmaf(w_sc, static_cast<float>(idot[ri][2]),
+                                   o_acc[ri][j4 + 2] + b_sum);
+          o_acc[ri][j4 + 3] = fmaf(w_sc, static_cast<float>(idot[ri][3]),
+                                   o_acc[ri][j4 + 3] + b_sum);
         }
       }
     }
     __syncthreads();
   }
 
-  if (o_row % BR < br_size) {
-    const int o_qh = o_row / BR;
-    const int o_qr = o_row % BR;
-    const float inv_l = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
-    const int gt = seq_query_start + q_start_in_seq + o_qr;
-    half* o_dst =
-        O + (static_cast<int64_t>(gt) * H_q + q_head_start + o_qh) * HEAD_DIM +
-        o_d0;
+  // Epilogue: deferred l_run reduction once across the 16 row lanes, then write
+  // O.
 #pragma unroll
-    for (int j = 0; j < RDS; j += 2) {
-      *reinterpret_cast<half2*>(o_dst + j) =
-          __floats2half2_rn(o_acc[j] * inv_l, o_acc[j + 1] * inv_l);
+  for (int ri = 0; ri < RPT; ++ri) {
+    float l = l_run[ri];
+    l += int8_row_xor<1>(l);
+    l += int8_row_xor<2>(l);
+    l += int8_row_xor<4>(l);
+    l += int8_row_xor<8>(l);
+    const int row = row0 + ri;
+    const int o_qh = row / BR;
+    const int o_qr = row % BR;
+    if (o_qr < br_size) {
+      const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+      const int gt = seq_query_start + q_start_in_seq + o_qr;
+      half* o_dst =
+          O +
+          (static_cast<int64_t>(gt) * H_q + q_head_start + o_qh) * HEAD_DIM +
+          o_d0;
+#pragma unroll
+      for (int j = 0; j < RDS; j += 2) {
+        *reinterpret_cast<half2*>(o_dst + j) =
+            __floats2half2_rn(o_acc[ri][j] * inv_l, o_acc[ri][j + 1] * inv_l);
+      }
     }
   }
 }
@@ -952,10 +1193,13 @@ void int8_prefill_launch(const half* q, const uint8_t* kc, const uint8_t* vc,
                          int block_size, int window, float scale,
                          const Int8KvLayout& layout, hipStream_t stream) {
   const int groups = hq / hk;
-  const dim3 grid((nt + BR - 1) / BR, hk * (groups / HEADS), ns);
-  int8_prefill_paged_varlen_gqa_kernel<D, HEADS, BR><<<grid, 256, 0, stream>>>(
-      q, kc, vc, bt, cu, lens, table_stride, block_size, ns, o, hq, hk, groups,
-      scale, 1, window, layout);
+  const int num_groups = groups / HEADS;
+  constexpr int THREADS = 256;
+  const dim3 grid(((nt + BR - 1) / BR) * num_groups, hk, ns);
+  int8_prefill_paged_varlen_gqa_kernel<D, HEADS, BR>
+      <<<grid, THREADS, 0, stream>>>(q, kc, vc, bt, cu, lens, table_stride,
+                                     block_size, ns, o, hq, hk, groups, scale,
+                                     1, window, layout);
 }
 
 }  // namespace
@@ -1177,10 +1421,11 @@ void fa_rdna2_paged_int8_fp16_block(
   half* o = reinterpret_cast<half*>(out.data_ptr());
 
   if (decode) {
+    static Rdna2PersistBuf int8_Op, int8_Mp, int8_Lp;
     const auto opts = Q.options().dtype(torch::kFloat32);
-    auto op = torch::empty({nt, hq, splits, d}, opts);
-    auto mp = torch::empty({nt, hq, splits}, opts);
-    auto lp = torch::empty({nt, hq, splits}, opts);
+    auto op = rdna2_persist_empty(int8_Op, {nt, hq, splits, d}, opts);
+    auto mp = rdna2_persist_empty(int8_Mp, {nt, hq, splits}, opts);
+    auto lp = rdna2_persist_empty(int8_Lp, {nt, hq, splits}, opts);
     const dim3 grid(nt, hq, splits);
     if (d == 128) {
       int8_decode_paged_splitk_kernel<128><<<grid, 128, 0, stream.stream()>>>(
@@ -1201,23 +1446,32 @@ void fa_rdna2_paged_int8_fp16_block(
     return;
   }
 
+  const bool group_of_four = (groups % 4 == 0);
   const bool even_group = (groups % 2 == 0);
   if (d == 128) {
-    if (even_group) {
-      int8_prefill_launch<128, 2, 8>(q, kc, vc, bt, cu, lens, o, nt, hq, hk, ns,
-                                     table_stride, bs, win, fscale, layout,
-                                     stream.stream());
+    if (group_of_four) {
+      int8_prefill_launch<128, 4, 16>(q, kc, vc, bt, cu, lens, o, nt, hq, hk,
+                                      ns, table_stride, bs, win, fscale, layout,
+                                      stream.stream());
+    } else if (even_group) {
+      int8_prefill_launch<128, 2, 32>(q, kc, vc, bt, cu, lens, o, nt, hq, hk,
+                                      ns, table_stride, bs, win, fscale, layout,
+                                      stream.stream());
     } else {
-      int8_prefill_launch<128, 1, 16>(q, kc, vc, bt, cu, lens, o, nt, hq, hk,
+      int8_prefill_launch<128, 1, 64>(q, kc, vc, bt, cu, lens, o, nt, hq, hk,
                                       ns, table_stride, bs, win, fscale, layout,
                                       stream.stream());
     }
-  } else if (even_group) {
-    int8_prefill_launch<256, 2, 8>(q, kc, vc, bt, cu, lens, o, nt, hq, hk, ns,
+  } else if (group_of_four) {
+    int8_prefill_launch<256, 4, 8>(q, kc, vc, bt, cu, lens, o, nt, hq, hk, ns,
                                    table_stride, bs, win, fscale, layout,
                                    stream.stream());
+  } else if (even_group) {
+    int8_prefill_launch<256, 2, 16>(q, kc, vc, bt, cu, lens, o, nt, hq, hk, ns,
+                                    table_stride, bs, win, fscale, layout,
+                                    stream.stream());
   } else {
-    int8_prefill_launch<256, 1, 16>(q, kc, vc, bt, cu, lens, o, nt, hq, hk, ns,
+    int8_prefill_launch<256, 1, 32>(q, kc, vc, bt, cu, lens, o, nt, hq, hk, ns,
                                     table_stride, bs, win, fscale, layout,
                                     stream.stream());
   }
