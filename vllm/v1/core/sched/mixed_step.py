@@ -38,6 +38,11 @@ class MixedStepController:
     _MAX_OBSERVED_STEP_S = 10.0
     _MAX_DECODE_STEP_S = 1.0
     _SINGLE_BUCKET_PROBE_HEADROOM = 0.92
+    # Cap mixed-step stall relative to live pure-decode step duration once
+    # pure-decode latency has been measured, so low-concurrency interactive
+    # streams (fast ~23 ms decode) automatically choose tighter chunks while
+    # high-concurrency batches (~70-95 ms decode) use the full budget_s.
+    _MAX_DECODE_STALL_MULT = 6.0
 
     def __init__(
         self,
@@ -48,6 +53,7 @@ class MixedStepController:
         initial_cap: int = 256,
         max_overhead: float | None = None,
         fit_all_steps: bool = False,
+        max_decode_stall_mult: float | None = None,
     ) -> None:
         self.budget_s = budget_s
         self.share_ratio = (
@@ -60,15 +66,27 @@ class MixedStepController:
             raw = os.environ.get("VLLM_DECODE_STALL_MAX_OVERHEAD", "").strip()
             max_overhead = float(raw) if raw else 0.0
         self.max_overhead = max_overhead
+        self.max_decode_stall_mult = (
+            self._MAX_DECODE_STALL_MULT
+            if max_decode_stall_mult is None
+            else max_decode_stall_mult
+        )
         # Bound history across buckets as well as within each bucket. Otherwise
         # a cold bucket that the policy stops selecting can bias the fit forever.
         # Per-bucket medians still limit the influence of isolated slow steps.
         self._history: deque[tuple[int, float]] = deque(maxlen=64)
         self._decode_s = 0.035
+        self._decode_observed = False
         self._debt_s = 0.0
         self._inflight_debt_s = 0.0
         # Which steps feed the fit; see fit_all_steps_default().
         self._fit_all_steps = fit_all_steps
+
+    def _effective_budget_s(self) -> float:
+        """Live stall budget adapted to the current concurrency's decode step."""
+        if self._decode_observed and self.max_decode_stall_mult > 0.0:
+            return min(self.budget_s, self.max_decode_stall_mult * self._decode_s)
+        return self.budget_s
 
     # ------------------------------------------------------------ observation
     def predict_step_s(self, num_prefill_tokens: int) -> float:
@@ -81,7 +99,7 @@ class MixedStepController:
         if pts:
             x, y, _ = max(pts, key=lambda p: p[0])
             return max(y * (num_prefill_tokens / max(x, 1.0)), self._decode_s)
-        return self.budget_s
+        return self._effective_budget_s()
 
     def on_schedule(self, num_prefill_tokens: int, num_decode_reqs: int) -> float:
         """Record provisional debt/credit for a scheduled in-flight step.
@@ -130,7 +148,11 @@ class MixedStepController:
         if num_prefill_tokens <= 0:
             if num_decode_reqs > 0:
                 if elapsed_s <= self._MAX_DECODE_STEP_S:
-                    self._decode_s += 0.2 * (elapsed_s - self._decode_s)
+                    if not self._decode_observed:
+                        self._decode_s = elapsed_s
+                        self._decode_observed = True
+                    else:
+                        self._decode_s += 0.25 * (elapsed_s - self._decode_s)
                 if self._debt_s > 0.0:
                     # Carry up to half a decode step of overpayment so coarse
                     # step durations (e.g. MTP4 decode steps) average out to
@@ -214,10 +236,11 @@ class MixedStepController:
 
     def prefill_cap(self, block_size: int | None = None) -> int:
         """Max prefill tokens for a step that carries decodes."""
+        eff_budget_s = self._effective_budget_s()
+        pts = self._points()
         fit = self._fit()
         floor = 0
         if fit is None:
-            pts = self._points()
             if not pts:
                 cap = self._tile(self.initial_cap, block_size, up=False)
                 return min(cap, self.max_prefill_tokens)
@@ -227,17 +250,20 @@ class MixedStepController:
             # headroom remains below budget and tiling lands back on the only
             # observed bucket (e.g. 256 on block_size=1024).
             x, y, _ = max(pts, key=lambda p: p[0])
-            raw = int(self.budget_s / max(y, 1e-6) * x)
+            raw = int(eff_budget_s / max(y, 1e-6) * x)
             cap = self._tile(raw, block_size, up=False)
             if (
                 cap == int(x)
-                and y < self._SINGLE_BUCKET_PROBE_HEADROOM * self.budget_s
+                and y < self._SINGLE_BUCKET_PROBE_HEADROOM * eff_budget_s
                 and int(x) < self.max_prefill_tokens
             ):
                 cap = self._tile(int(x) + self.granularity, block_size, up=True)
+            elif cap > int(x):
+                next_rung = self._tile(int(x) + self.granularity, block_size, up=True)
+                cap = min(cap, next_rung)
             return min(cap, self.max_prefill_tokens)
         a, slope = fit
-        raw = int((self.budget_s - a) / slope) if self.budget_s > a else 0
+        raw = int((eff_budget_s - a) / slope) if eff_budget_s > a else 0
         # Optional efficiency floor: keep per-step fixed cost `a` within
         # `max_overhead` of per-token work (`b * cap`) when explicitly enabled.
         if self.max_overhead > 0.0:
@@ -245,6 +271,13 @@ class MixedStepController:
         cap = self._tile(raw, block_size, up=False)
         if floor > cap:
             cap = self._tile(floor, block_size, up=True)
+        # Never extrapolate past the largest observed bucket by more than one
+        # tile rung at a time, so noisy fits cannot leap straight into an
+        # unmeasured eager/regime cliff (e.g. 512 -> 1024).
+        max_obs_x = int(max(x for x, _, _ in pts))
+        if cap > max_obs_x:
+            next_rung = self._tile(max_obs_x + self.granularity, block_size, up=True)
+            cap = min(cap, next_rung)
         return min(cap, self.max_prefill_tokens)
 
     def _tile(self, tokens: int, block_size: int | None, up: bool) -> int:
@@ -275,4 +308,8 @@ class MixedStepController:
         fit = self._fit()
         f = f"a={fit[0] * 1e3:.0f}ms b={fit[1] * 1e3:.3f}ms/tok" if fit else "nofit"
         eff = max(0.0, self._debt_s + self._inflight_debt_s)
-        return f"{f} dec={self._decode_s * 1e3:.1f}ms debt={eff * 1e3:.0f}ms"
+        eb = self._effective_budget_s()
+        return (
+            f"{f} dec={self._decode_s * 1e3:.1f}ms "
+            f"eff={eb * 1e3:.0f}ms debt={eff * 1e3:.0f}ms"
+        )

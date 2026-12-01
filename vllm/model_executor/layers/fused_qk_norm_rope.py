@@ -10,7 +10,7 @@ single Triton launch. See :func:`fused_qk_rmsnorm_rope_gate`.
 
 import torch
 
-from vllm.platforms.rdna import on_rdna_family
+from vllm.platforms.rdna import on_rdna2_hip, on_rdna_family
 from vllm.triton_utils import tl, triton
 
 
@@ -302,6 +302,35 @@ def fused_qk_rmsnorm_rope_gate(
     )
     gate_out = torch.empty_like(q_out)
     if n_tokens == 0:
+        return q_out, k_out, gate_out
+
+    if (
+        on_rdna2_hip()
+        and q_gate.is_cuda
+        and positions.dtype in (torch.int32, torch.int64)
+        and hasattr(torch.ops, "_rocm_C")
+        and hasattr(torch.ops._rocm_C, "fused_qk_rmsnorm_rope_gate_rdna2")
+    ):
+        torch.ops._rocm_C.fused_qk_rmsnorm_rope_gate_rdna2(
+            q_gate,
+            k,
+            q_out,
+            k_out,
+            gate_out,
+            q_weight,
+            k_weight,
+            cos_sin_cache,
+            positions,
+            float(eps),
+            float(norm_beta),
+            int(num_q_heads),
+            int(num_kv_heads),
+            int(head_dim),
+            int(rotary_dim),
+            bool(has_mrope),
+            int(mrope_section_h),
+            int(mrope_section_w),
+        )
         return q_out, k_out, gate_out
 
     half_rotary = rotary_dim // 2

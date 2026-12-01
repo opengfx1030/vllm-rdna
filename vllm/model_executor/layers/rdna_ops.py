@@ -604,14 +604,19 @@ _HC_QUANT_SCRATCH: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = 
 def _get_hc_quant_scratch(
     device: torch.device, m: int, dim: int
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if torch.cuda.is_current_stream_capturing():
+        return (
+            torch.empty((m, dim), dtype=torch.int8, device=device),
+            torch.empty((m,), dtype=torch.float32, device=device),
+            torch.empty((m,), dtype=torch.float32, device=device),
+        )
     idx = device.index or 0
     buf = _HC_QUANT_SCRATCH.get(idx)
     if buf is None or buf[0].shape[0] < m or buf[0].shape[1] != dim:
         y_i8 = torch.empty((m, dim), dtype=torch.int8, device=device)
         y_sc = torch.empty((m,), dtype=torch.float32, device=device)
         y_base = torch.empty((m,), dtype=torch.float32, device=device)
-        if not torch.cuda.is_current_stream_capturing():
-            _HC_QUANT_SCRATCH[idx] = (y_i8, y_sc, y_base)
+        _HC_QUANT_SCRATCH[idx] = (y_i8, y_sc, y_base)
         return y_i8, y_sc, y_base
     return buf[0][:m], buf[1][:m], buf[2][:m]
 

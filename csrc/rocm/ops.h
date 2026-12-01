@@ -1217,7 +1217,7 @@ void causal_conv1d_fwd_rdna2(
     torch::Tensor cache_indices,      // [batch] int32
     torch::Tensor has_initial_state,  // [batch] bool or undefined
     torch::Tensor out,                // [dim, cu_seqlen] fp16
-    bool silu_activation, int64_t null_block_id = 0);
+    bool silu_activation, int64_t null_block_id = 0, int64_t pad_slot_id = -1);
 
 void mrope_forward_rdna2(torch::Tensor q,    // [num_tokens, n_qh * hd] fp16
                          torch::Tensor k,    // [num_tokens, n_kh * hd] fp16
@@ -1227,6 +1227,14 @@ void mrope_forward_rdna2(torch::Tensor q,    // [num_tokens, n_qh * hd] fp16
                          int64_t hd, int64_t rd, int64_t sec_t, int64_t sec_h,
                          int64_t sec_w, bool is_interleaved,
                          bool is_neox_style);
+
+void fused_qk_rmsnorm_rope_gate_rdna2(
+    torch::Tensor q_gate, torch::Tensor k, torch::Tensor q_out,
+    torch::Tensor k_out, torch::Tensor gate_out, torch::Tensor q_weight,
+    torch::Tensor k_weight, torch::Tensor cos_sin_cache,
+    torch::Tensor positions, double eps, double norm_beta, int64_t num_q_heads,
+    int64_t num_kv_heads, int64_t head_dim, int64_t rotary_dim, bool has_mrope,
+    int64_t mrope_section_h, int64_t mrope_section_w);
 
 // ---------------------------------------------------------------------------
 // HC prefill HIP kernels for Qwen4Exp / Qwen3.8-Flash-Next on gfx1030.
@@ -1604,6 +1612,30 @@ void ple_short_conv_prefill_rdna2(
     std::optional<torch::Tensor> valid_state,  // [B] uint8 or undefined
     int64_t dilation, int64_t state_len, bool silu);
 
+void ple_ngram_ids_rdna2(torch::Tensor input_ids, torch::Tensor query_start_loc,
+                         torch::Tensor ngram_context,
+                         torch::Tensor layer_multipliers,
+                         torch::Tensor ngram_heads_vocab_sizes,
+                         torch::Tensor ngram_heads_offsets,
+                         torch::Tensor output, int64_t eos_token_id,
+                         int64_t heads_per_ngram);
+
+void ple_gate_rdna2(torch::Tensor key, torch::Tensor value,
+                    torch::Tensor hidden, torch::Tensor norm_key_w,
+                    torch::Tensor norm_query_w, torch::Tensor norm_conv_w,
+                    torch::Tensor gated, torch::Tensor normed, double eps);
+
+void ple_conv_rdna2(torch::Tensor inputs, torch::Tensor residual,
+                    torch::Tensor conv_state, torch::Tensor conv_weights,
+                    torch::Tensor state_indices,
+                    const std::optional<torch::Tensor>& outer_residual,
+                    const std::optional<torch::Tensor>& query_start_loc,
+                    const std::optional<torch::Tensor>& num_accepted_tokens,
+                    const std::optional<torch::Tensor>& has_initial_states,
+                    const std::optional<torch::Tensor>& token_indices,
+                    int64_t mode_id, int64_t dilation, int64_t spec_query_len,
+                    int64_t null_state_id);
+
 // ---------------------------------------------------------------------------
 // v1 worker per-step index/arithmetic kernels (gfx1030).
 // HIP ports of _gather_block_tables_kernel, _compute_slot_mappings_kernel,
@@ -1805,6 +1837,16 @@ void postprocess_mamba_fused_rdna2(
 
 void batch_memcpy_rdna2(torch::Tensor src_ptrs, torch::Tensor dst_ptrs,
                         torch::Tensor sizes);
+
+void gather_initial_states_rdna2(torch::Tensor state, torch::Tensor indices,
+                                 torch::Tensor has_initial_state,
+                                 torch::Tensor output);
+
+void scatter_states_rdna2(torch::Tensor state, torch::Tensor src,
+                          torch::Tensor indices);
+
+void mamba_align_block_table_rdna2(torch::Tensor out, torch::Tensor block_table,
+                                   torch::Tensor seq_lens, int64_t block_size);
 
 void prepare_rope_positions_rdna2(
     torch::Tensor positions, int64_t positions_stride,

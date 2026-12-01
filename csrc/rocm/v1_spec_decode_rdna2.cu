@@ -1078,6 +1078,9 @@ __global__ void resample_kernel(
         mask ? (float)target_logits[resample_token_idx * target_logits_stride +
                                     block]
              : -INFINITY;
+    if (target_logit == -INFINITY) {
+      continue;
+    }
 
     float residual_logits;
     if (is_bonus || !is_valid_rejected_draft) {

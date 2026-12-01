@@ -199,7 +199,7 @@ def mqa_config(rows: int, columns: int) -> tuple | None:
         return small
     if width == 1:
         return (1, 8, 0, 16, 2)
-    return None
+    return (min(width, 4), 4, 0, 16, 2)
 
 
 def mqa_paged(

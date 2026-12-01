@@ -19,13 +19,18 @@ from vllm import envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import (
+    CUDAGraphMode,
     VllmConfig,
     get_current_vllm_config,
 )
 from vllm.distributed import (
     divide,
 )
-from vllm.forward_context import ForwardContext, get_forward_context
+from vllm.forward_context import (
+    ForwardContext,
+    get_forward_context,
+    is_forward_context_available,
+)
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp, PluggableLayer
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
@@ -2026,9 +2031,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # In-place decode: gdn_decode_rdna2 writes every row, zeros for NULL
         # slots, so the fill is dead. Every other step keeps it.
         in_place_step = self._decode_step_in_place(num_tokens, hidden_states.dtype)
-        skip_zero = in_place_step or (
-            num_tokens > 64 and not torch.cuda.is_current_stream_capturing()
+        is_eager = not torch.cuda.is_current_stream_capturing() and (
+            not is_forward_context_available()
+            or get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.NONE
         )
+        skip_zero = in_place_step or (num_tokens > 64 and is_eager)
         # Note: we should not use torch.empty here like other attention backends,
         # see discussions in https://github.com/vllm-project/vllm/pull/28182
         core_attn_out = (torch.empty if skip_zero else torch.zeros)(
@@ -3778,9 +3785,16 @@ def qwen_gdn_full_forward(
     layer_name = _resolve_layer_name(layer_name)
     forward_context: ForwardContext = get_forward_context()
     self = forward_context.no_compile_layers[layer_name]
-    # Prefill (>64 tokens, eager — outside decode piecewise CUDA graphs):
+    # Prefill (>64 tokens, eager — outside piecewise/full CUDA graphs):
     # return result directly instead of copying 10.5 MB x 36 layers into `output`.
-    if not torch.cuda.is_current_stream_capturing() and hidden_states.shape[0] > 64:
+    # In PIECEWISE mode, splitting ops execute outside torch.cuda.graph so
+    # is_current_stream_capturing() is False, yet the downstream graph segment
+    # still captures `output.data_ptr()` and requires in-place writes into it.
+    if (
+        forward_context.cudagraph_runtime_mode == CUDAGraphMode.NONE
+        and not torch.cuda.is_current_stream_capturing()
+        and hidden_states.shape[0] > 64
+    ):
         return self._forward_method(hidden_states)
     self._full_forward(hidden_states=hidden_states, output=output)
     return output

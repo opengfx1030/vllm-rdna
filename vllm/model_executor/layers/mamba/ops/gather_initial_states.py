@@ -4,6 +4,7 @@
 import torch
 
 from vllm.platforms import current_platform
+from vllm.platforms.rdna import on_rdna2_hip
 from vllm.triton_utils import tl, triton
 
 
@@ -65,6 +66,17 @@ def gather_initial_states(
         dtype=state.dtype,
         device=state.device,
     )
+    if (
+        on_rdna2_hip()
+        and state.is_cuda
+        and hasattr(torch.ops, "_rocm_C")
+        and hasattr(torch.ops._rocm_C, "gather_initial_states_rdna2")
+    ):
+        torch.ops._rocm_C.gather_initial_states_rdna2(
+            state, indices, has_initial_state, output
+        )
+        return output
+
     block_size = min(triton.next_power_of_2(row_size), 1024)
     grid = (triton.cdiv(row_size, block_size), indices.numel())
     _gather_initial_states_kernel[grid](
