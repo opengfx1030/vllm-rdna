@@ -8649,6 +8649,118 @@ def sparse_mla_fp16_rdna2(
     )
 
 
+def dfly_prepare_inputs_rdna2(
+    input_ids: torch.Tensor,
+    positions: torch.Tensor,
+    is_padding: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    seq_lens: torch.Tensor,
+    active: torch.Tensor,
+    source_rows: torch.Tensor,
+    anchors: torch.Tensor,
+    target_hidden_out: torch.Tensor,
+    mrope_positions: torch.Tensor | None,
+    draft_idx_mapping: torch.Tensor,
+    out_temperature: torch.Tensor,
+    out_seeds: torch.Tensor,
+    target_query_start_loc: torch.Tensor,
+    target_positions: torch.Tensor,
+    idx_mapping: torch.Tensor,
+    num_sampled: torch.Tensor,
+    num_rejected: torch.Tensor,
+    last_sampled: torch.Tensor,
+    target_hidden: torch.Tensor,
+    mrope_delta: torch.Tensor | None,
+    temperature: torch.Tensor,
+    seeds: torch.Tensor,
+    max_model_len: torch.Tensor,
+    mask_token_id: int,
+    query_width: int,
+    num_reqs: int,
+    padded_batch: int,
+) -> None:
+    torch.ops._rocm_C.dfly_prepare_inputs_rdna2(
+        input_ids,
+        positions,
+        is_padding,
+        query_start_loc,
+        seq_lens,
+        active,
+        source_rows,
+        anchors,
+        target_hidden_out,
+        mrope_positions,
+        draft_idx_mapping,
+        out_temperature,
+        out_seeds,
+        target_query_start_loc,
+        target_positions,
+        idx_mapping,
+        num_sampled,
+        num_rejected,
+        last_sampled,
+        target_hidden,
+        mrope_delta,
+        temperature,
+        seeds,
+        max_model_len,
+        mask_token_id,
+        query_width,
+        num_reqs,
+        padded_batch,
+    )
+
+
+def dfly_write_query_slots_rdna2(
+    slot_mapping: torch.Tensor,
+    positions: torch.Tensor,
+    active: torch.Tensor,
+    block_table: torch.Tensor,
+    block_size: int,
+    max_model_len: torch.Tensor,
+    query_width: int,
+    padded_batch: int,
+    pad_slot_id: int,
+) -> None:
+    torch.ops._rocm_C.dfly_write_query_slots_rdna2(
+        slot_mapping,
+        positions,
+        active,
+        block_table,
+        block_size,
+        max_model_len,
+        query_width,
+        padded_batch,
+        pad_slot_id,
+    )
+
+
+def dfly_build_reuse_indices_rdna2(
+    out: torch.Tensor,
+    snapshots: torch.Tensor,
+    layer_snapshot_slots: torch.Tensor,
+    active: torch.Tensor,
+    source_rows: torch.Tensor,
+    anchors: torch.Tensor,
+    target_topk: int,
+    local_window: int,
+    query_width: int,
+    padded_batch: int,
+) -> None:
+    torch.ops._rocm_C.dfly_build_reuse_indices_rdna2(
+        out,
+        snapshots,
+        layer_snapshot_slots,
+        active,
+        source_rows,
+        anchors,
+        target_topk,
+        local_window,
+        query_width,
+        padded_batch,
+    )
+
+
 if current_platform.is_rocm() and hasattr(torch.ops, "_rocm_C"):
     if hasattr(torch.ops._rocm_C, "sigmoid_gate_mul_rdna2"):
 
@@ -8896,3 +9008,71 @@ if current_platform.is_rocm() and hasattr(torch.ops, "_rocm_C"):
             num_actual_tokens: int,
         ) -> torch.Tensor:
             return torch.empty_like(q_nope)
+
+    if hasattr(torch.ops._rocm_C, "dfly_prepare_inputs_rdna2"):
+
+        @register_fake("_rocm_C::dfly_prepare_inputs_rdna2")
+        def _dfly_prepare_inputs_rdna2_fake(
+            input_ids: torch.Tensor,
+            positions: torch.Tensor,
+            is_padding: torch.Tensor,
+            query_start_loc: torch.Tensor,
+            seq_lens: torch.Tensor,
+            active: torch.Tensor,
+            source_rows: torch.Tensor,
+            anchors: torch.Tensor,
+            target_hidden_out: torch.Tensor,
+            mrope_positions: torch.Tensor | None,
+            draft_idx_mapping: torch.Tensor,
+            out_temperature: torch.Tensor,
+            out_seeds: torch.Tensor,
+            target_query_start_loc: torch.Tensor,
+            target_positions: torch.Tensor,
+            idx_mapping: torch.Tensor,
+            num_sampled: torch.Tensor,
+            num_rejected: torch.Tensor,
+            last_sampled: torch.Tensor,
+            target_hidden: torch.Tensor,
+            mrope_delta: torch.Tensor | None,
+            temperature: torch.Tensor,
+            seeds: torch.Tensor,
+            max_model_len: torch.Tensor,
+            mask_token_id: int,
+            query_width: int,
+            num_reqs: int,
+            padded_batch: int,
+        ) -> None:
+            return
+
+    if hasattr(torch.ops._rocm_C, "dfly_write_query_slots_rdna2"):
+
+        @register_fake("_rocm_C::dfly_write_query_slots_rdna2")
+        def _dfly_write_query_slots_rdna2_fake(
+            slot_mapping: torch.Tensor,
+            positions: torch.Tensor,
+            active: torch.Tensor,
+            block_table: torch.Tensor,
+            block_size: int,
+            max_model_len: torch.Tensor,
+            query_width: int,
+            padded_batch: int,
+            pad_slot_id: int,
+        ) -> None:
+            return
+
+    if hasattr(torch.ops._rocm_C, "dfly_build_reuse_indices_rdna2"):
+
+        @register_fake("_rocm_C::dfly_build_reuse_indices_rdna2")
+        def _dfly_build_reuse_indices_rdna2_fake(
+            out: torch.Tensor,
+            snapshots: torch.Tensor,
+            layer_snapshot_slots: torch.Tensor,
+            active: torch.Tensor,
+            source_rows: torch.Tensor,
+            anchors: torch.Tensor,
+            target_topk: int,
+            local_window: int,
+            query_width: int,
+            padded_batch: int,
+        ) -> None:
+            return

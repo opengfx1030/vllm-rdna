@@ -2076,3 +2076,30 @@ torch::Tensor sparse_mla_fp16_rdna2(
     torch::Tensor seq_lens, c10::optional<torch::Tensor> topk_indices,
     torch::Tensor attn_sink, double sm_scale, int64_t sliding_window,
     int64_t num_actual_tokens);
+void dfly_prepare_inputs_rdna2(
+    torch::Tensor input_ids, torch::Tensor positions, torch::Tensor is_padding,
+    torch::Tensor query_start_loc, torch::Tensor seq_lens, torch::Tensor active,
+    torch::Tensor source_rows, torch::Tensor anchors,
+    torch::Tensor target_hidden_out,
+    c10::optional<torch::Tensor> mrope_positions,
+    torch::Tensor draft_idx_mapping, torch::Tensor out_temperature,
+    torch::Tensor out_seeds, torch::Tensor target_query_start_loc,
+    torch::Tensor target_positions, torch::Tensor idx_mapping,
+    torch::Tensor num_sampled, torch::Tensor num_rejected,
+    torch::Tensor last_sampled, torch::Tensor target_hidden,
+    c10::optional<torch::Tensor> mrope_delta, torch::Tensor temperature,
+    torch::Tensor seeds, torch::Tensor max_model_len, int64_t mask_token_id,
+    int64_t query_width, int64_t num_reqs, int64_t padded_batch);
+void dfly_write_query_slots_rdna2(torch::Tensor slot_mapping,
+                                  torch::Tensor positions, torch::Tensor active,
+                                  torch::Tensor block_table, int64_t block_size,
+                                  torch::Tensor max_model_len,
+                                  int64_t query_width, int64_t padded_batch,
+                                  int64_t pad_slot_id);
+void dfly_build_reuse_indices_rdna2(torch::Tensor out, torch::Tensor snapshots,
+                                    torch::Tensor layer_snapshot_slots,
+                                    torch::Tensor active,
+                                    torch::Tensor source_rows,
+                                    torch::Tensor anchors, int64_t target_topk,
+                                    int64_t local_window, int64_t query_width,
+                                    int64_t padded_batch);

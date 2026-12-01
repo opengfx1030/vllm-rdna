@@ -2026,6 +2026,37 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "Tensor? topk_indices, Tensor attn_sink, float sm_scale, "
       "int sliding_window, int num_actual_tokens) -> Tensor");
   rocm_ops.impl("sparse_mla_fp16_rdna2", torch::kCUDA, &sparse_mla_fp16_rdna2);
+
+  rocm_ops.def(
+      "dfly_prepare_inputs_rdna2(Tensor! input_ids, Tensor! positions, "
+      "Tensor! is_padding, Tensor! query_start_loc, Tensor! seq_lens, "
+      "Tensor! active, Tensor! source_rows, Tensor! anchors, "
+      "Tensor! target_hidden_out, Tensor? mrope_positions, "
+      "Tensor! draft_idx_mapping, Tensor! out_temperature, Tensor! out_seeds, "
+      "Tensor target_query_start_loc, Tensor target_positions, "
+      "Tensor idx_mapping, Tensor num_sampled, Tensor num_rejected, "
+      "Tensor last_sampled, Tensor target_hidden, Tensor? mrope_delta, "
+      "Tensor temperature, Tensor seeds, Tensor max_model_len, "
+      "int mask_token_id, int query_width, int num_reqs, int padded_batch) "
+      "-> ()");
+  rocm_ops.impl("dfly_prepare_inputs_rdna2", torch::kCUDA,
+                &dfly_prepare_inputs_rdna2);
+
+  rocm_ops.def(
+      "dfly_write_query_slots_rdna2(Tensor! slot_mapping, Tensor positions, "
+      "Tensor active, Tensor block_table, int block_size, "
+      "Tensor max_model_len, int query_width, int padded_batch, "
+      "int pad_slot_id) -> ()");
+  rocm_ops.impl("dfly_write_query_slots_rdna2", torch::kCUDA,
+                &dfly_write_query_slots_rdna2);
+
+  rocm_ops.def(
+      "dfly_build_reuse_indices_rdna2(Tensor! out, Tensor snapshots, "
+      "Tensor layer_snapshot_slots, Tensor active, Tensor source_rows, "
+      "Tensor anchors, int target_topk, int local_window, int query_width, "
+      "int padded_batch) -> ()");
+  rocm_ops.impl("dfly_build_reuse_indices_rdna2", torch::kCUDA,
+                &dfly_build_reuse_indices_rdna2);
 #endif
 
   // EXL3 (QTIP-style bitshift trellis) kernels are RDNA-generic

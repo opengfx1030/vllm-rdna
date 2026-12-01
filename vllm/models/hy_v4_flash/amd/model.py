@@ -11,7 +11,9 @@ import regex as re
 import torch
 from torch import nn
 
+from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
 from vllm.config import VllmConfig
+from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.fused_moe import fused_moe_make_expert_params_mapping
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -33,7 +35,7 @@ from vllm.models.hy_v4_flash.configs import HYV4FlashConfig
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
-from .attention import HYV4FlashAttention
+from .attention import HYV4FlashAttention, HYV4FlashCaptureScratch
 from .hc import HYV4FlashHCHeadLayer, HYV4FlashHCLayer, ihc_boundary, ihc_head, ihc_post
 from .model_state import HYV4FlashModelState
 from .moe import HYV4FlashFeedForward, HYV4FlashMoE
@@ -91,6 +93,7 @@ class HYV4FlashDecoderLayer(nn.Module):
         vllm_config: VllmConfig,
         prefix: str = "",
         topk_indices_buffer: torch.Tensor | None = None,
+        capture_scratch: HYV4FlashCaptureScratch | None = None,
     ) -> None:
         super().__init__()
         self.config = config
@@ -103,6 +106,7 @@ class HYV4FlashDecoderLayer(nn.Module):
             self.layer_idx,
             topk_indices_buffer,
             f"{prefix}.self_attn",
+            capture_scratch=capture_scratch,
         )
         self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
@@ -184,6 +188,40 @@ class HYV4FlashModel(nn.Module):
             dtype=torch.int32,
             device=self.device,
         )
+        max_cg_tokens = max(
+            vllm_config.compilation_config.max_cudagraph_capture_size or 0,
+            max(
+                vllm_config.compilation_config.prefill_cudagraph_capture_token_sizes
+                or [0]
+            ),
+            64,
+        )
+        tp_size = get_tensor_model_parallel_world_size()
+        sparse_local_heads = config.num_attention_heads // tp_size
+        swa_heads = config.swa_num_attention_heads or config.num_attention_heads
+        swa_local_heads = swa_heads // tp_size
+        swa_nope = config.swa_qk_nope_head_dim or config.qk_nope_head_dim
+        swa_rope = config.swa_qk_rope_head_dim or config.qk_rope_head_dim
+        swa_v = config.swa_v_head_dim or config.v_head_dim
+        max_q_elems = max(
+            sparse_local_heads * (config.qk_nope_head_dim + config.qk_rope_head_dim),
+            swa_local_heads * (swa_nope + swa_rope),
+        )
+        max_out_elems = max(
+            sparse_local_heads * config.v_head_dim,
+            swa_local_heads * swa_v,
+        )
+        self._capture_scratch = HYV4FlashCaptureScratch(
+            max_tokens=max_cg_tokens,
+            hidden_size=config.hidden_size,
+            q_lora_rank=config.q_lora_rank,
+            kv_lora_rank=config.kv_lora_rank,
+            qk_rope_head_dim=config.qk_rope_head_dim,
+            max_q_elems=max_q_elems,
+            max_out_elems=max_out_elems,
+            dtype=vllm_config.model_config.dtype,
+            device=self.device,
+        )
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size, config.hidden_size
         )
@@ -194,6 +232,7 @@ class HYV4FlashModel(nn.Module):
                 vllm_config=vllm_config,
                 prefix=prefix,
                 topk_indices_buffer=self.topk_indices_buffer,
+                capture_scratch=self._capture_scratch,
             ),
             prefix=f"{prefix}.layers",
         )
@@ -215,11 +254,21 @@ class HYV4FlashModel(nn.Module):
         self.loaded_parts: dict[str, set[Any]] = {}
         self._hi2_loaded_experts: set[str] = set()
         self.engram_hash = None
+        self._engram_hash_scratch: torch.Tensor | None = None
         if self.config.engram_layer_ids:
             from .engram import FlashEngram, FlashNgramHashState
 
             self.engram_hash = FlashNgramHashState(
                 self.config, dummy=vllm_config.load_config.load_format == "dummy"
+            )
+            self._engram_hash_scratch = torch.empty(
+                (
+                    len(self.config.engram_layer_ids),
+                    max_cg_tokens,
+                    self.engram_hash.offsets.shape[1],
+                ),
+                dtype=torch.int32,
+                device=self.device,
             )
             for layer_id in self.config.engram_layer_ids:
                 self.layers[layer_id - 1].engram_layer = FlashEngram(
@@ -272,14 +321,21 @@ class HYV4FlashModel(nn.Module):
         if self.engram_hash is not None:
             if input_ids is None:
                 raise ValueError("Flash Engram requires original input token IDs")
-            hashes = input_ids.new_empty(
-                (
-                    len(engram_ids),
-                    input_ids.numel(),
-                    self.engram_hash.offsets.shape[1],
-                ),
-                dtype=torch.int32,
-            )
+            if (
+                self._engram_hash_scratch is not None
+                and BreakableCUDAGraphCapture.is_active()
+                and input_ids.numel() <= self._engram_hash_scratch.shape[1]
+            ):
+                hashes = self._engram_hash_scratch[:, : input_ids.numel(), :]
+            else:
+                hashes = input_ids.new_empty(
+                    (
+                        len(engram_ids),
+                        input_ids.numel(),
+                        self.engram_hash.offsets.shape[1],
+                    ),
+                    dtype=torch.int32,
+                )
             self.engram_hash.prepare_hashes_with_output(
                 input_ids,
                 lookback_token_ids,

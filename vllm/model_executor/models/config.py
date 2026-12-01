@@ -1376,6 +1376,9 @@ class HYV4FlashConfig(VerifyAndUpdateConfig):
         mm_cfg = vllm_config.model_config.multimodal_config
         if mm_cfg is None or mm_cfg.language_model_only:
             _strip_hy_v4_flash_mrope(vllm_config.model_config)
+            spec = vllm_config.speculative_config
+            if spec is not None and spec.draft_model_config is not None:
+                _strip_hy_v4_flash_mrope(spec.draft_model_config)
 
 
 class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConfig):

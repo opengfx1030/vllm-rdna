@@ -463,8 +463,11 @@ torch::Tensor sparse_mla_fp16_rdna2(
   float* pacc = nullptr;
   if (num_splits > 1) {
     auto& ws = vllm::rdna::hy4::get_sparse_mla_workspace();
-    ws.ensure(static_cast<int64_t>(total_tokens) * num_heads * num_splits,
-              q_nope.device());
+    const int64_t reserve_heads = std::max<int64_t>(num_heads, 32);
+    const int64_t needed_slots = std::max<int64_t>(
+        static_cast<int64_t>(total_tokens) * num_heads * num_splits,
+        32LL * reserve_heads * vllm::rdna::hy4::kMaxDecodeSplits);
+    ws.ensure(needed_slots, q_nope.device());
     pml = ws.partial_ml.data_ptr<float>();
     pacc = ws.partial_acc.data_ptr<float>();
   }

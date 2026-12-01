@@ -26,6 +26,9 @@ from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
 from vllm.model_executor.layers.fused_moe.router.fused_topk_router import fused_topk
 from vllm.model_executor.utils import maybe_disable_graph_partition
 from vllm.platforms import current_platform
+from vllm.platforms.rdna import on_rdna_family
+
+_ON_RDNA = on_rdna_family()
 
 
 def fused_grouped_topk(
@@ -145,7 +148,9 @@ def grouped_topk(
         )  # [n, n_group]
 
     # For batch invariance, use sorted=True to ensure deterministic expert selection
-    use_sorted = envs.VLLM_BATCH_INVARIANT
+    use_sorted = (
+        envs.VLLM_BATCH_INVARIANT or envs.VLLM_RDNA2_MOE_DETERMINISTIC or _ON_RDNA
+    )
     group_idx = torch.topk(group_scores, k=topk_group, dim=-1, sorted=use_sorted)[
         1
     ]  # [n, top_k_group]

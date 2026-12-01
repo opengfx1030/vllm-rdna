@@ -7,7 +7,12 @@ from typing import Any
 
 from vllm.platforms import current_platform
 
-__all__ = ["HYV4FlashForCausalLM", "HYV4FlashVLForConditionalGeneration"]
+__all__ = [
+    "HYV4DFlyForCausalLM",
+    "HYV4DFlySpeculator",
+    "HYV4FlashForCausalLM",
+    "HYV4FlashVLForConditionalGeneration",
+]
 
 
 def __getattr__(name: str) -> Any:
@@ -15,6 +20,8 @@ def __getattr__(name: str) -> Any:
     modules = {
         "HYV4FlashForCausalLM": f".{backend}.model",
         "HYV4FlashVLForConditionalGeneration": f".{backend}.vl_model",
+        "HYV4DFlyForCausalLM": f".{backend}.dfly",
+        "HYV4DFlySpeculator": f".{backend}.dfly_speculator",
     }
     if name not in modules:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

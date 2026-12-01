@@ -19,6 +19,7 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_bf16.h>
 
+#include <algorithm>
 #include <vector>
 
 #include "../common/convert.cuh"
@@ -73,8 +74,8 @@ __global__ __launch_bounds__(kThreads) void ihc_pre_partial_kernel(
     const float* __restrict__ fn,           // [N_MIX, 4*H]
     float* __restrict__ partials,           // [T, splits, 1 + N_MIX]
     int hidden, int chunk) {
-  const int s = blockIdx.x;
-  const int t = blockIdx.y;
+  const int t = blockIdx.x;
+  const int s = blockIdx.y;
   const int tid = threadIdx.x;
   const int n = kHc * hidden;
   const int begin = s * chunk;
@@ -125,7 +126,7 @@ __global__ __launch_bounds__(kThreads) void ihc_pre_partial_kernel(
     float acc = 0.0f;
     constexpr int kWarps = kThreads / 32;
     for (int w = 0; w < kWarps; ++w) acc += s_w[w][tid];
-    partials[(static_cast<int64_t>(t) * gridDim.x + s) * (1 + N_MIX) + tid] =
+    partials[(static_cast<int64_t>(t) * gridDim.y + s) * (1 + N_MIX) + tid] =
         acc;
   }
 }
@@ -399,48 +400,31 @@ std::vector<torch::Tensor> hy4_ihc_boundary_rdna2(
       has_rms ? reinterpret_cast<const uint16_t*>(rms_w.data_ptr()) : nullptr;
 
   auto run = [&]<typename Tag>() {
-    if (T <= 16) {
-      const int n = hy::kHc * static_cast<int>(H);
-      const int chunk = ((n + hy::kPreSplits - 1) / hy::kPreSplits + 7) & ~7;
-      const int splits = std::max(1, (n + chunk - 1) / chunk);
-      auto partials = torch::empty({T, splits, 1 + hy::kMix},
-                                   residual.options().dtype(at::kFloat));
-      dim3 pgrid(static_cast<unsigned>(splits), static_cast<unsigned>(T));
-      hy::ihc_pre_partial_kernel<Tag, hy::kMix>
-          <<<pgrid, hy::kThreads, 0, stream>>>(
-              reinterpret_cast<const uint16_t*>(residual.data_ptr()), px_ptr,
-              pp_ptr, ro_ptr, fn.data_ptr<float>(), partials.data_ptr<float>(),
-              static_cast<int>(H), chunk);
-      C10_CUDA_KERNEL_LAUNCH_CHECK();
-      hy::ihc_boundary_reduce_kernel<Tag>
-          <<<static_cast<unsigned>(T), hy::kThreads, 0, stream>>>(
-              reinterpret_cast<const uint16_t*>(res_active.data_ptr()), nullptr,
-              partials.data_ptr<float>(), splits, hc_scale.data_ptr<float>(),
-              hc_base.data_ptr<float>(), rw_ptr, next_post.data_ptr<float>(),
-              reinterpret_cast<uint16_t*>(norm_out.data_ptr()),
-              static_cast<int>(H), static_cast<float>(rms_eps),
-              static_cast<float>(hc_eps), static_cast<float>(hc_magnitude));
-      C10_CUDA_KERNEL_LAUNCH_CHECK();
-    } else {
-      if (has_prev) {
-        dim3 pgrid(static_cast<unsigned>((H + hy::kThreads - 1) / hy::kThreads),
-                   static_cast<unsigned>(T));
-        hy::ihc_post_kernel<Tag><<<pgrid, hy::kThreads, 0, stream>>>(
-            px_ptr, reinterpret_cast<const uint16_t*>(residual.data_ptr()),
-            pp_ptr, ro_ptr, static_cast<int>(H));
-        C10_CUDA_KERNEL_LAUNCH_CHECK();
-      }
-      auto mixes = at::mm(res_active.flatten(1).to(at::kFloat), fn.t());
-      hy::ihc_boundary_reduce_kernel<Tag>
-          <<<static_cast<unsigned>(T), hy::kThreads, 0, stream>>>(
-              reinterpret_cast<const uint16_t*>(res_active.data_ptr()),
-              mixes.data_ptr<float>(), nullptr, 0, hc_scale.data_ptr<float>(),
-              hc_base.data_ptr<float>(), rw_ptr, next_post.data_ptr<float>(),
-              reinterpret_cast<uint16_t*>(norm_out.data_ptr()),
-              static_cast<int>(H), static_cast<float>(rms_eps),
-              static_cast<float>(hc_eps), static_cast<float>(hc_magnitude));
-      C10_CUDA_KERNEL_LAUNCH_CHECK();
-    }
+    const int n = hy::kHc * static_cast<int>(H);
+    const int target_splits =
+        (T <= 16)
+            ? hy::kPreSplits
+            : std::max(1, std::min(hy::kPreSplits, 288 / static_cast<int>(T)));
+    const int chunk = ((n + target_splits - 1) / target_splits + 7) & ~7;
+    const int splits = std::max(1, (n + chunk - 1) / chunk);
+    auto partials = torch::empty({T, splits, 1 + hy::kMix},
+                                 residual.options().dtype(at::kFloat));
+    dim3 pgrid(static_cast<unsigned>(T), static_cast<unsigned>(splits));
+    hy::ihc_pre_partial_kernel<Tag, hy::kMix>
+        <<<pgrid, hy::kThreads, 0, stream>>>(
+            reinterpret_cast<const uint16_t*>(residual.data_ptr()), px_ptr,
+            pp_ptr, ro_ptr, fn.data_ptr<float>(), partials.data_ptr<float>(),
+            static_cast<int>(H), chunk);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    hy::ihc_boundary_reduce_kernel<Tag>
+        <<<static_cast<unsigned>(T), hy::kThreads, 0, stream>>>(
+            reinterpret_cast<const uint16_t*>(res_active.data_ptr()), nullptr,
+            partials.data_ptr<float>(), splits, hc_scale.data_ptr<float>(),
+            hc_base.data_ptr<float>(), rw_ptr, next_post.data_ptr<float>(),
+            reinterpret_cast<uint16_t*>(norm_out.data_ptr()),
+            static_cast<int>(H), static_cast<float>(rms_eps),
+            static_cast<float>(hc_eps), static_cast<float>(hc_magnitude));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
   };
   if (residual.scalar_type() == at::kHalf) {
     run.template operator()<vllm::rdna::Fp16>();
@@ -470,38 +454,30 @@ torch::Tensor hy4_ihc_head_rdna2(torch::Tensor const& x,   // [T, 4, H]
   const c10::cuda::OptionalCUDAGuard device_guard(device_of(x));
   hipStream_t stream = at::cuda::getCurrentCUDAStream();
   auto run = [&]<typename Tag>() {
-    if (T <= 16) {
-      const int n = hy::kHc * static_cast<int>(H);
-      const int chunk = ((n + hy::kPreSplits - 1) / hy::kPreSplits + 7) & ~7;
-      const int splits = std::max(1, (n + chunk - 1) / chunk);
-      auto partials =
-          torch::empty({T, splits, 1 + hy::kHc}, x.options().dtype(at::kFloat));
-      dim3 pgrid(static_cast<unsigned>(splits), static_cast<unsigned>(T));
-      hy::ihc_pre_partial_kernel<Tag, hy::kHc>
-          <<<pgrid, hy::kThreads, 0, stream>>>(
-              reinterpret_cast<const uint16_t*>(x.data_ptr()), nullptr, nullptr,
-              nullptr, fn.data_ptr<float>(), partials.data_ptr<float>(),
-              static_cast<int>(H), chunk);
-      C10_CUDA_KERNEL_LAUNCH_CHECK();
-      hy::ihc_head_reduce_kernel<Tag>
-          <<<static_cast<unsigned>(T), hy::kThreads, 0, stream>>>(
-              reinterpret_cast<const uint16_t*>(x.data_ptr()), nullptr,
-              partials.data_ptr<float>(), splits, hc_scale.data_ptr<float>(),
-              static_cast<int>(hc_scale.numel()), hc_base.data_ptr<float>(),
-              reinterpret_cast<uint16_t*>(out.data_ptr()), static_cast<int>(H),
-              static_cast<float>(rms_eps), static_cast<float>(hc_eps));
-      C10_CUDA_KERNEL_LAUNCH_CHECK();
-    } else {
-      auto mixes = at::mm(x.flatten(1).to(at::kFloat), fn.t());
-      hy::ihc_head_reduce_kernel<Tag>
-          <<<static_cast<unsigned>(T), hy::kThreads, 0, stream>>>(
-              reinterpret_cast<const uint16_t*>(x.data_ptr()),
-              mixes.data_ptr<float>(), nullptr, 0, hc_scale.data_ptr<float>(),
-              static_cast<int>(hc_scale.numel()), hc_base.data_ptr<float>(),
-              reinterpret_cast<uint16_t*>(out.data_ptr()), static_cast<int>(H),
-              static_cast<float>(rms_eps), static_cast<float>(hc_eps));
-      C10_CUDA_KERNEL_LAUNCH_CHECK();
-    }
+    const int n = hy::kHc * static_cast<int>(H);
+    const int target_splits =
+        (T <= 16)
+            ? hy::kPreSplits
+            : std::max(1, std::min(hy::kPreSplits, 288 / static_cast<int>(T)));
+    const int chunk = ((n + target_splits - 1) / target_splits + 7) & ~7;
+    const int splits = std::max(1, (n + chunk - 1) / chunk);
+    auto partials =
+        torch::empty({T, splits, 1 + hy::kHc}, x.options().dtype(at::kFloat));
+    dim3 pgrid(static_cast<unsigned>(T), static_cast<unsigned>(splits));
+    hy::ihc_pre_partial_kernel<Tag, hy::kHc>
+        <<<pgrid, hy::kThreads, 0, stream>>>(
+            reinterpret_cast<const uint16_t*>(x.data_ptr()), nullptr, nullptr,
+            nullptr, fn.data_ptr<float>(), partials.data_ptr<float>(),
+            static_cast<int>(H), chunk);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    hy::ihc_head_reduce_kernel<Tag>
+        <<<static_cast<unsigned>(T), hy::kThreads, 0, stream>>>(
+            reinterpret_cast<const uint16_t*>(x.data_ptr()), nullptr,
+            partials.data_ptr<float>(), splits, hc_scale.data_ptr<float>(),
+            static_cast<int>(hc_scale.numel()), hc_base.data_ptr<float>(),
+            reinterpret_cast<uint16_t*>(out.data_ptr()), static_cast<int>(H),
+            static_cast<float>(rms_eps), static_cast<float>(hc_eps));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
   };
   if (x.scalar_type() == at::kHalf) {
     run.template operator()<vllm::rdna::Fp16>();

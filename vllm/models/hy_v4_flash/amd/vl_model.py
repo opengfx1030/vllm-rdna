@@ -65,6 +65,9 @@ class HYV4FlashVLForConditionalGeneration(nn.Module):
     def get_model_state_cls():
         return HYV4FlashForCausalLM.get_model_state_cls()
 
+    def get_language_model(self) -> HYV4FlashForCausalLM:
+        return self.language_model
+
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.language_model.embed_input_ids(input_ids)
 

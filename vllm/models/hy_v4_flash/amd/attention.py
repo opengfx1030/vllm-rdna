@@ -8,7 +8,10 @@ import torch
 from torch import nn
 
 from vllm import _custom_ops as ops
-from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+from vllm.compilation.breakable_cudagraph import (
+    BreakableCUDAGraphCapture,
+    eager_break_during_capture,
+)
 from vllm.config import get_current_vllm_config
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.attention import MLAAttention
@@ -31,8 +34,66 @@ from .mla_backend import (
 )
 
 
+class HYV4FlashCaptureScratch:
+    """Shared persistent scratch buffers for breakable CUDA graph captures.
+
+    Allocated once outside graph pools so eager breaks in RDNA2 attention do not
+    hold strong references to fresh graph-pool allocations across all 48 layers.
+    """
+
+    def __init__(
+        self,
+        max_tokens: int,
+        hidden_size: int,
+        q_lora_rank: int,
+        kv_lora_rank: int,
+        qk_rope_head_dim: int,
+        max_q_elems: int,
+        max_out_elems: int,
+        dtype: torch.dtype,
+        device: torch.device | str,
+    ) -> None:
+        self.max_tokens = max_tokens
+        self.dtype = dtype
+        self._h = torch.empty((max_tokens, hidden_size), dtype=dtype, device=device)
+        self._qc = torch.empty((max_tokens, q_lora_rank), dtype=dtype, device=device)
+        self._q = torch.empty(max_tokens * max_q_elems, dtype=dtype, device=device)
+        self._kvc = torch.empty((max_tokens, kv_lora_rank), dtype=dtype, device=device)
+        self._kpe = torch.empty(
+            (max_tokens, 1, qk_rope_head_dim), dtype=dtype, device=device
+        )
+        self._out = torch.empty(max_tokens * max_out_elems, dtype=dtype, device=device)
+
+    def views(
+        self,
+        num_tokens: int,
+        num_local_heads: int,
+        qk_head_dim: int,
+        v_head_dim: int,
+    ) -> tuple[torch.Tensor, ...]:
+        s_h = self._h[:num_tokens]
+        s_qc = self._qc[:num_tokens]
+        s_q = self._q[: num_tokens * num_local_heads * qk_head_dim].view(
+            num_tokens, num_local_heads, qk_head_dim
+        )
+        s_kvc = self._kvc[:num_tokens]
+        s_kpe = self._kpe[:num_tokens]
+        s_out = self._out[: num_tokens * num_local_heads * v_head_dim].view(
+            num_tokens, num_local_heads * v_head_dim
+        )
+        return s_h, s_qc, s_q, s_kvc, s_kpe, s_out
+
+
 class HYV4FlashAttention(nn.Module):
-    def __init__(self, vllm_config, config, layer_idx, topk_indices_buffer, prefix):
+    def __init__(
+        self,
+        vllm_config,
+        config,
+        layer_idx,
+        topk_indices_buffer,
+        prefix,
+        capture_scratch: HYV4FlashCaptureScratch | None = None,
+    ):
         super().__init__()
         self.is_window_layer = config.layer_types[layer_idx] == SLIDING_ATTENTION
         self.config = deepcopy(config)
@@ -67,6 +128,7 @@ class HYV4FlashAttention(nn.Module):
         self.is_sparse = self.create_indexer = True
         self.skip_topk = self.external_topk = False
         self.topk_snapshot = None
+        self._capture_scratch = capture_scratch
         self.gated_mla = config.gated_mla
         self.learnable_sink = config.learnable_sink
 
@@ -146,6 +208,7 @@ class HYV4FlashAttention(nn.Module):
                 vllm_config, self.config, topk_indices_buffer, f"{prefix}.indexer"
             )
         )
+        self.topk_indices_buffer = self.indexer.topk_indices_buffer
         self.learnable_sink_param = make_attention_sink(
             self.num_local_heads, torch.float32
         )
@@ -196,6 +259,9 @@ class HYV4FlashAttention(nn.Module):
     ) -> None:
         if not self.is_window_layer:
             self.indexer(hidden_states, q_c, positions, self.rotary_emb)
+            if self.topk_snapshot is not None:
+                num_rows = hidden_states.shape[0]
+                self.topk_snapshot[:num_rows].copy_(self.topk_indices_buffer[:num_rows])
         out.copy_(
             self.mla_attn(
                 q,
@@ -216,14 +282,35 @@ class HYV4FlashAttention(nn.Module):
         )
         if llama_4_scaling is not None:
             q *= llama_4_scaling
-        out = torch.empty(
-            (hidden_states.shape[0], self.num_local_heads * self.v_head_dim),
-            dtype=hidden_states.dtype,
-            device=hidden_states.device,
-        )
-        self._indexer_and_attn(hidden_states, q_c, positions, q, kv_c, k_pe, out)
-        gate = self.linear_gate(hidden_states)[0]
-        out = ops.sigmoid_gate_mul_rdna2(out, gate)
+        n_tokens = hidden_states.shape[0]
+        if (
+            self._capture_scratch is not None
+            and BreakableCUDAGraphCapture.is_active()
+            and n_tokens <= self._capture_scratch.max_tokens
+            and hidden_states.dtype == self._capture_scratch.dtype
+        ):
+            s_h, s_qc, s_q, s_kvc, s_kpe, s_out = self._capture_scratch.views(
+                n_tokens, self.num_local_heads, self.qk_head_dim, self.v_head_dim
+            )
+            s_h.copy_(hidden_states)
+            if not self.is_window_layer:
+                s_qc.copy_(q_c)
+            s_q.copy_(q)
+            s_kvc.copy_(kv_c)
+            s_kpe.copy_(k_pe)
+            del q_c, kv, q, kv_c, k_pe
+            self._indexer_and_attn(s_h, s_qc, positions, s_q, s_kvc, s_kpe, s_out)
+            gate = self.linear_gate(s_h)[0]
+            out = ops.sigmoid_gate_mul_rdna2(s_out, gate)
+        else:
+            out = torch.empty(
+                (n_tokens, self.num_local_heads * self.v_head_dim),
+                dtype=hidden_states.dtype,
+                device=hidden_states.device,
+            )
+            self._indexer_and_attn(hidden_states, q_c, positions, q, kv_c, k_pe, out)
+            gate = self.linear_gate(hidden_states)[0]
+            out = ops.sigmoid_gate_mul_rdna2(out, gate)
         out = self.o_proj(out)[0]
         if self.post_proj_norm is None:
             return out

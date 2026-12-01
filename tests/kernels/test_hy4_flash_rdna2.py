@@ -480,3 +480,274 @@ def test_sparse_mla_fp16_rdna2(num_heads, sliding_window, num_actual, total_toke
             ref[t] = (probs @ v).to(torch.float16)
 
     torch.testing.assert_close(out[:num_actual], ref[:num_actual], rtol=5e-3, atol=5e-3)
+
+
+def test_dfly_prepare_inputs_slots_and_reuse_indices_rdna2():
+    from vllm import _custom_ops as ops
+
+    torch.manual_seed(42)
+    padded_batch = 4
+    num_reqs = 2
+    query_width = 6
+    hidden_size = 320
+    mrope_dims = 3
+    mask_token_id = 120009
+    block_size = 64
+    num_layers = 3
+    target_topk = 8
+    local_window = 4
+    out_width = 16
+    pad_slot_id = -1
+
+    max_tokens = padded_batch * query_width
+    input_ids = torch.zeros(max_tokens, dtype=torch.int32, device="cuda")
+    positions = torch.zeros(max_tokens, dtype=torch.int64, device="cuda")
+    is_padding = torch.zeros(max_tokens, dtype=torch.bool, device="cuda")
+    qsl = torch.zeros(padded_batch + 1, dtype=torch.int32, device="cuda")
+    seq_lens = torch.zeros(padded_batch, dtype=torch.int32, device="cuda")
+    active = torch.zeros(padded_batch, dtype=torch.bool, device="cuda")
+    source_rows = torch.zeros(padded_batch, dtype=torch.int64, device="cuda")
+    anchors = torch.zeros(padded_batch, dtype=torch.int64, device="cuda")
+    hidden_out = torch.zeros(
+        (padded_batch, hidden_size), dtype=torch.float16, device="cuda"
+    )
+    mrope_positions = torch.full(
+        (mrope_dims, max_tokens), -9, dtype=torch.int64, device="cuda"
+    )
+    draft_idx_map = torch.zeros(padded_batch, dtype=torch.int64, device="cuda")
+    out_temp = torch.zeros(8, dtype=torch.float32, device="cuda")
+    out_seeds = torch.zeros(8, dtype=torch.int64, device="cuda")
+
+    t_qsl = torch.tensor([0, 4, 10], dtype=torch.int32, device="cuda")
+    t_pos = torch.tensor([10, 11, 12, 13, 60, 61, 62, 63, 64, 65], device="cuda")
+    idx_map = torch.tensor([3, 1], dtype=torch.int32, device="cuda")
+    num_sampled = torch.tensor([2, 0], dtype=torch.int32, device="cuda")
+    num_rejected = torch.tensor([1, 2], dtype=torch.int32, device="cuda")
+    last_sampled = torch.randint(0, 5000, (8, 4), dtype=torch.int32, device="cuda")
+    hidden_in = torch.randn((12, hidden_size), dtype=torch.float16, device="cuda")
+    mrope_delta = torch.tensor([0, 7, 0, -3, 0, 0, 0, 0], device="cuda")
+    in_temp = torch.linspace(0.1, 0.8, 8, dtype=torch.float32, device="cuda")
+    in_seeds = torch.arange(100, 108, dtype=torch.int64, device="cuda")
+    max_model_len = torch.tensor(256, dtype=torch.int32, device="cuda")
+
+    ops.dfly_prepare_inputs_rdna2(
+        input_ids,
+        positions,
+        is_padding,
+        qsl,
+        seq_lens,
+        active,
+        source_rows,
+        anchors,
+        hidden_out,
+        mrope_positions,
+        draft_idx_map,
+        out_temp,
+        out_seeds,
+        t_qsl,
+        t_pos,
+        idx_map,
+        num_sampled,
+        num_rejected,
+        last_sampled,
+        hidden_in,
+        mrope_delta,
+        in_temp,
+        in_seeds,
+        max_model_len,
+        mask_token_id,
+        query_width,
+        num_reqs,
+        padded_batch,
+    )
+
+    assert active.tolist() == [True, False, False, False]
+    assert source_rows.tolist() == [2, 7, 0, 0]
+    assert anchors.tolist() == [13, 64, 0, 0]
+    assert draft_idx_map.tolist() == [3, -1, -1, -1]
+    assert seq_lens.tolist() == [19, 6, 6, 6]
+    assert qsl.tolist() == [0, 6, 12, 18, 24]
+    assert (
+        input_ids[:6].tolist() == [int(last_sampled[3, 0].item())] + [mask_token_id] * 5
+    )
+    assert positions[:6].tolist() == [13, 14, 15, 16, 17, 18]
+    assert positions[6:12].tolist() == [0, 1, 2, 3, 4, 5]
+    assert not is_padding[:6].any()
+    assert is_padding[6:].all()
+    assert mrope_positions[0, :6].tolist() == [10, 11, 12, 13, 14, 15]
+    assert (mrope_positions[:, 6:] == 0).all()
+    assert torch.equal(hidden_out[0], hidden_in[2])
+    assert torch.equal(hidden_out[1], hidden_in[7])
+    assert (hidden_out[2:] == 0).all()
+    assert out_temp[3].item() == pytest.approx(in_temp[3].item())
+    assert out_seeds[1].item() == in_seeds[1].item()
+
+    # Check slot_mapping with null block (block_id == 0) on first request step.
+    slot_mapping = torch.full((max_tokens,), 999, dtype=torch.int64, device="cuda")
+    block_table = torch.tensor(
+        [
+            [0, 5, 8, 12],
+            [2, 3, 4, 5],
+            [1, 1, 1, 1],
+            [1, 1, 1, 1],
+        ],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    ops.dfly_write_query_slots_rdna2(
+        slot_mapping,
+        positions,
+        active,
+        block_table,
+        block_size,
+        max_model_len,
+        query_width,
+        padded_batch,
+        pad_slot_id,
+    )
+    assert slot_mapping[:6].tolist() == [-1] * 6
+    positions[0] = 64
+    positions[1] = 65
+    ops.dfly_write_query_slots_rdna2(
+        slot_mapping,
+        positions,
+        active,
+        block_table,
+        block_size,
+        max_model_len,
+        query_width,
+        padded_batch,
+        pad_slot_id,
+    )
+    assert slot_mapping[0].item() == 5 * block_size + 0
+    assert slot_mapping[1].item() == 5 * block_size + 1
+    assert (slot_mapping[2:] == -1).all()
+
+    # Check index reuse against Python reference.
+    snapshots = torch.tensor(
+        [
+            [[0, 2, 10, 15, -1, 1, 5, 9]] * 4,
+            [[1, 3, 7, 11, 20, -1, 2, 8]] * 4,
+        ],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    layer_slots = torch.tensor([0, 1, 0], dtype=torch.int32, device="cuda")
+    out_idx = torch.full(
+        (num_layers, max_tokens, out_width), -9, dtype=torch.int32, device="cuda"
+    )
+    ops.dfly_build_reuse_indices_rdna2(
+        out_idx,
+        snapshots,
+        layer_slots,
+        active,
+        source_rows,
+        anchors,
+        target_topk,
+        local_window,
+        query_width,
+        padded_batch,
+    )
+    # anchor=13, local_window=4 -> window_start=9 -> keeps <9: [0,2,-1,-1,-1,1,5,-1]
+    assert out_idx[0, 2, :target_topk].tolist() == [0, 2, -1, -1, -1, 1, 5, -1]
+    assert out_idx[0, 2, target_topk : target_topk + local_window].tolist() == [
+        9,
+        10,
+        11,
+        12,
+    ]
+    assert out_idx[0, 2, target_topk + local_window :].tolist() == [
+        13,
+        14,
+        15,
+        -1,
+    ]
+    assert (out_idx[:, 6:] == -1).all()
+
+
+def test_dfly_config_hy4_flash_hi2():
+    from vllm.models.hy_v4_flash.configs import SPARSE_ATTENTION, HYV4FlashVLConfig
+    from vllm.models.hy_v4_flash.dfly_config import HYV4FlashDFlySpeculatorConfig
+
+    target_cfg = HYV4FlashVLConfig(
+        text_config={
+            "vocab_size": 120832,
+            "hidden_size": 3072,
+            "intermediate_size": 13824,
+            "num_hidden_layers": 12,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 32,
+            "q_lora_rank": 1024,
+            "kv_lora_rank": 512,
+            "qk_nope_head_dim": 192,
+            "qk_rope_head_dim": 64,
+            "v_head_dim": 256,
+            "layer_types": ["sliding_attention"] * 7 + [SPARSE_ATTENTION] * 5,
+            "index_topk": 2048,
+        },
+        quantization_config={"quant_method": "hi2", "bit_widths": [3, 4]},
+        dfly_num_hidden_layers=5,
+        dfly_block_size=6,
+        dfly_mask_token_id=120009,
+        dfly_target_index_layer=[7, 8, 9, 10, 11],
+        dfly_target_kv_layers=[7, 8, 9, 10, 11],
+    )
+    derived = HYV4FlashDFlySpeculatorConfig.derive_draft_hf_config(
+        target_cfg, target_config=target_cfg
+    )
+    assert derived.model_type == "hy_v4_dfly"
+    assert derived.num_hidden_layers == 5
+    assert getattr(derived, "quantization_config", None) is None
+    assert derived.layer_types == [SPARSE_ATTENTION] * 5
+
+
+@pytest.mark.parametrize("tokens", [48, 263])
+def test_hy4_ihc_large_batch_deterministic(tokens: int):
+    torch.manual_seed(17)
+    H = 3072
+    hc = 4
+    rms_eps = 1e-5
+    hc_eps = 1e-6
+    hc_mag = 2.0
+
+    res = torch.randn(tokens, hc, H, device="cuda", dtype=torch.float16)
+    prev_x = torch.randn(tokens, H, device="cuda", dtype=torch.float16)
+    prev_post = torch.rand(tokens, hc, device="cuda", dtype=torch.float32) + 0.1
+    fn = torch.randn(2 * hc, hc * H, device="cuda", dtype=torch.float32) * 0.05
+    hc_scale = torch.tensor([0.01, 0.02], device="cuda", dtype=torch.float32)
+    hc_base = torch.randn(2 * hc, device="cuda", dtype=torch.float32)
+    rms_w = torch.randn(H, device="cuda", dtype=torch.float16)
+
+    b0 = ops.hy4_ihc_boundary_rdna2(
+        res, prev_x, prev_post, fn, hc_scale, hc_base, rms_w, rms_eps, hc_eps, hc_mag
+    )
+    for _ in range(5):
+        bi = ops.hy4_ihc_boundary_rdna2(
+            res,
+            prev_x,
+            prev_post,
+            fn,
+            hc_scale,
+            hc_base,
+            rms_w,
+            rms_eps,
+            hc_eps,
+            hc_mag,
+        )
+        for a, b in zip(b0, bi):
+            assert torch.equal(a, b)
+
+    head_fn = torch.randn(hc, hc * H, device="cuda", dtype=torch.float32) * 0.05
+    head_sc = torch.tensor([0.03], device="cuda", dtype=torch.float32)
+    head_base = torch.randn(hc, device="cuda", dtype=torch.float32)
+    h0 = ops.hy4_ihc_head_rdna2(res, head_fn, head_sc, head_base, rms_eps, hc_eps)
+    for _ in range(5):
+        hi = ops.hy4_ihc_head_rdna2(res, head_fn, head_sc, head_base, rms_eps, hc_eps)
+        assert torch.equal(h0, hi)
+
+    hf = res.float().flatten(1)
+    hr = torch.rsqrt(hf.square().mean(-1, keepdim=True) + rms_eps)
+    hm = F.linear(hf, head_fn) * hr
+    hg = torch.sigmoid(hm * head_sc + head_base) + hc_eps
+    href = (hg.unsqueeze(-1) * res.float()).sum(dim=1).half()
+    torch.testing.assert_close(h0, href, rtol=1e-2, atol=1e-2)
