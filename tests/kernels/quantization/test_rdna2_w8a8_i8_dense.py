@@ -307,3 +307,98 @@ def test_hc_up_multipass_channel_shift() -> None:
         dai, w_i8, ws, xn, r, hc, colsum, True, z, bias, 0
     )
     _check(out, ref)
+
+
+@pytest.mark.parametrize(
+    "m,inter",
+    [
+        (192, 160),  # TP=4 mixed, split-K w1 + D8_I8 w2
+        (512, 160),  # TP=4 split-K w1 + D9_I8 w2
+        (1024, 160),  # TP=4 single-K w1 + D9_I8 w2
+        (192, 640),  # TP=1 D7_I8 w1 + D6_I8 w2
+        (320, 640),  # TP=1 D1_I8 w1 + D1_I8 w2
+    ],
+)
+@pytest.mark.parametrize("asym", [False, True])
+def test_se_prefill_w8a8_rdna2(m: int, inter: int, asym: bool) -> None:
+    """Fused shared-expert W8A8 prefill matches the fp64 quantized oracle."""
+    h = 2560
+    seed = m * 3 + inter + int(asym)
+    w1_i8, s1, cs1 = _quant_weight(2 * inter, h, seed)
+    w2_i8, s2, cs2 = _quant_weight(h, inter, seed + 1)
+    s1 = (s1.float() * 0.05).half()
+    s2 = (s2.float() * 0.05).half()
+    g = torch.Generator().manual_seed(seed + 2)
+    x = torch.randn(m, h, generator=g, dtype=torch.float16).cuda() * 0.5
+    wg = torch.randn(h, generator=g, dtype=torch.float16).cuda() * 0.05
+
+    gu = _ref_gemm(x.float(), w1_i8, s1, cs1, asym).float()
+    if inter > 192 or m >= 1024:
+        # Single-K w1 materializes fp16 gate_up before fused silu*mul+quant.
+        gu = gu.half().float()
+    act = torch.nn.functional.silu(gu[:, :inter]) * gu[:, inter:]
+    down = _ref_gemm(act, w2_i8, s2, cs2, asym).float()
+    gate = torch.sigmoid(x.double() @ wg.double()).float()[:, None]
+    ref = down * gate
+
+    out = torch.ops._rocm_C.se_prefill_w8a8_rdna2(
+        x,
+        w1_i8,
+        s1,
+        None,
+        cs1 if asym else None,
+        None,
+        w2_i8,
+        s2,
+        None,
+        cs2 if asym else None,
+        None,
+        wg,
+        asym,
+    )
+    d = out.float() - ref
+    per_row = d.norm(dim=1) / ref.norm(dim=1).clamp_min(1e-9)
+    assert per_row.max().item() < 0.035, per_row.max().item()
+    assert d.norm().item() / ref.norm().item() < 0.008
+
+
+def test_se_prefill_w8a8_shift_and_cudagraph() -> None:
+    """Calibrated channel shifts and HIP graph capture/replay stay exact."""
+    m, h, inter = 256, 2560, 160
+    w1_i8, s1, cs1 = _quant_weight(2 * inter, h, 71)
+    w2_i8, s2, cs2 = _quant_weight(h, inter, 72)
+    s1 = (s1.float() * 0.05).half()
+    s2 = (s2.float() * 0.05).half()
+    g = torch.Generator().manual_seed(73)
+    x = torch.randn(m, h, generator=g, dtype=torch.float16).cuda() * 0.5
+    wg = torch.randn(h, generator=g, dtype=torch.float16).cuda() * 0.05
+    z1 = torch.randn(h, generator=g).cuda() * 0.1
+    z2 = torch.randn(inter, generator=g).cuda() * 0.1
+    b1 = (z1 @ (w1_i8.float() * s1.float()[:, None]).T).half()
+    b2 = (z2 @ (w2_i8.float() * s2.float()[:, None]).T).half()
+
+    gu = _ref_gemm(x.float() - z1, w1_i8, s1, cs1, True).float() + b1.float()
+    act = torch.nn.functional.silu(gu[:, :inter]) * gu[:, inter:] - z2
+    down = _ref_gemm(act, w2_i8, s2, cs2, True).float() + b2.float()
+    gate = torch.sigmoid(x.double() @ wg.double()).float()[:, None]
+    ref = down * gate
+
+    eager = torch.ops._rocm_C.se_prefill_w8a8_rdna2(
+        x, w1_i8, s1, b1, cs1, z1, w2_i8, s2, b2, cs2, z2, wg, True
+    )
+    d = eager.float() - ref
+    per_row = d.norm(dim=1) / ref.norm(dim=1).clamp_min(1e-9)
+    assert per_row.max().item() < 0.025, per_row.max().item()
+    assert d.norm().item() / ref.norm().item() < 0.006
+
+    # Capture and replay under HIP graph with distinct inputs
+    x_buf = x.clone()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out_buf = torch.ops._rocm_C.se_prefill_w8a8_rdna2(
+            x_buf, w1_i8, s1, b1, cs1, z1, w2_i8, s2, b2, cs2, z2, wg, True
+        )
+    x_buf.copy_(x)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out_buf, eager)

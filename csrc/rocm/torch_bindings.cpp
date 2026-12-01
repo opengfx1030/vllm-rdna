@@ -146,6 +146,12 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "se_gate_mul_f16_rdna2(Tensor x, Tensor w_gate, Tensor(a!) out) -> ()");
   rocm_ops.impl("se_gate_mul_f16_rdna2", torch::kCUDA, &se_gate_mul_f16_rdna2);
   rocm_ops.def(
+      "se_prefill_w8a8_rdna2(Tensor x, Tensor w1_i8, Tensor s1, Tensor? b1, "
+      "Tensor? w1_colsum, Tensor? shift1, Tensor w2_i8, Tensor s2, "
+      "Tensor? b2, Tensor? w2_colsum, Tensor? shift2, Tensor w_gate, "
+      "bool asym=False) -> Tensor");
+  rocm_ops.impl("se_prefill_w8a8_rdna2", torch::kCUDA, &se_prefill_w8a8_rdna2);
+  rocm_ops.def(
       "gemm_skinny_n_f16_rdna2(Tensor x, Tensor w, Tensor? bias=None) -> "
       "Tensor");
   rocm_ops.impl("gemm_skinny_n_f16_rdna2", torch::kCUDA,
