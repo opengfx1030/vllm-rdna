@@ -1800,14 +1800,18 @@ class LayerwiseKVStreamer:
     ) -> None:
         if plan.d2d_src_hot.size == 0:
             return
-        src_t = torch.from_numpy(plan.d2d_src_hot).to(
-            device=self.device, non_blocking=self._is_cuda
+        _batch_memcpy_blocks(
+            src_base=group.hot_ptrs[layer_pos],
+            dst_base=group.stage_ptrs[slot],
+            src_ids=plan.d2d_src_hot,
+            dst_ids=plan.d2d_dst_stage,
+            src_blocks_view=group.hot_byte_views[layer_pos],
+            dst_blocks_view=group.stage_byte_views[slot],
+            block_bytes=group.page_size_bytes,
+            stream=self.load_stream,
+            memcpy_ctx=self._memcpy_ctx,
+            is_h2d=False,
         )
-        dst_t = torch.from_numpy(plan.d2d_dst_stage).to(
-            device=self.device, non_blocking=self._is_cuda
-        )
-        picked = group.hot_byte_views[layer_pos].index_select(0, src_t)
-        group.stage_byte_views[slot].index_copy_(0, dst_t, picked)
 
     def _execute_layer_load(
         self, group: LayerwiseKVStreamGroup, layer_pos: int, plan: _LayerPlan

@@ -939,15 +939,13 @@ def test_lbnhc_subblock_dirty_d2h(
             max_spec_rollback=1,
         )
         assert group.layer_plans[0].store_sizes.tolist() == [2 * tok_bytes]
-        for lname in layer_names:
+        for l_idx, lname in enumerate(layer_names):
             streamer.before_layer(lname)
             # Dirty slots [4, 5] get poisoned to 0x77 in host after store,
             # while compute mutates stage slots [4, 5] only.
-            cache = forward_ctx[lname].kv_cache
             sid = int(block_tables.input_block_tables[0][0, 0].item())
-            cache.view(torch.int8).reshape(-1, group.page_size_bytes)[
-                sid, 4 * tok_bytes : 6 * tok_bytes
-            ] = 0x77
+            assert forward_ctx[lname].kv_cache.data_ptr() == group.stage_ptrs[l_idx % 2]
+            group.stage_byte_views[l_idx % 2][sid, 4 * tok_bytes : 6 * tok_bytes] = 0x77
             streamer.after_layer(lname)
         streamer.finish_step()
         streamer.wait_for_stores()
@@ -1008,9 +1006,9 @@ def test_hot_cache_hit_lru_cow_and_zeroing(
             assert torch.all(group.hot_byte_views[l_idx][1:4] == 0)
             # Stamp distinct value for token 17 in block 4 so host stays synced.
             hsid = int(block_tables.input_block_tables[0][0, 2].item())
-            forward_ctx[lname].kv_cache.view(torch.int8).reshape(
-                -1, group.page_size_bytes
-            )[hsid, group.token_bytes : 2 * group.token_bytes] = 0x21 + l_idx
+            group.hot_byte_views[l_idx][
+                hsid, group.token_bytes : 2 * group.token_bytes
+            ] = 0x21 + l_idx
             streamer.after_layer(lname)
         streamer.finish_step()
 
