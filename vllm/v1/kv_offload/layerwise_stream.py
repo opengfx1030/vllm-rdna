@@ -1328,12 +1328,9 @@ def allocate_layerwise_kv_caches(
     )
 
     try:
-        if allocate is not None:
-            stage_backing = allocate(total_stage_bytes)
-        else:
-            stage_backing = torch.zeros(
-                total_stage_bytes, dtype=torch.int8, device=device
-            )
+        # Staging slots are static fixed-size GPU buffers, separate from any
+        # ExtensibleKVCache backing buffer allocated for device_config above.
+        stage_backing = torch.zeros(total_stage_bytes, dtype=torch.int8, device=device)
 
         streamer_groups: dict[int, LayerwiseKVStreamGroup] = {}
         stage_offset = 0

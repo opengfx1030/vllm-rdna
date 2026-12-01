@@ -580,3 +580,106 @@ def test_layerwise_streamer_roundtrip_bit_exact(
             )
     finally:
         streamer.shutdown()
+
+
+def test_allocate_layerwise_calls_extensible_allocate_once_for_device_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ExtensibleKVCache.allocate must only allocate device_config, not stage."""
+    monkeypatch.setenv("VLLM_KV_LAYERWISE_OFFLOAD", "1")
+    monkeypatch.setenv("VLLM_KV_LAYERWISE_OFFLOAD_SLOTS", "2")
+    monkeypatch.setenv("VLLM_KV_LAYERWISE_OFFLOAD_STAGE_BLOCKS", "8")
+
+    vllm_config = _make_config(max_model_len=64, max_num_seqs=2, layout="BLHNC")
+    block_size = 8
+    full_spec = FullAttentionSpec(
+        block_size=block_size, num_kv_heads=2, head_size=16, dtype=torch.float16
+    )
+    swa_spec = SlidingWindowSpec(
+        block_size=block_size,
+        num_kv_heads=2,
+        head_size=16,
+        dtype=torch.float16,
+        sliding_window=16,
+    )
+    dev_layers = ["model.layers.0.swa", "model.layers.1.swa"]
+    host_layers = [f"model.layers.{i}.full" for i in range(4)]
+    dev_num_blocks = 12
+    host_num_blocks = 16
+    stage_num_blocks = 8
+    page_bytes = full_spec.page_size_bytes
+    dev_size = len(dev_layers) * dev_num_blocks * page_bytes
+    host_size = len(host_layers) * host_num_blocks * page_bytes
+
+    kv_cache_config = KVCacheConfig(
+        num_blocks=dev_num_blocks,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=dev_size,
+                layers=dev_layers,
+                layer_stride=dev_num_blocks * page_bytes,
+                block_stride=page_bytes,
+                offset=0,
+                host_resident=False,
+            ),
+            KVCacheTensor(
+                size=host_size,
+                layers=host_layers,
+                layer_stride=host_num_blocks * page_bytes,
+                block_stride=page_bytes,
+                offset=0,
+                host_resident=True,
+            ),
+        ],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                layer_names=dev_layers,
+                kv_cache_spec=swa_spec,
+            ),
+            KVCacheGroupSpec(
+                layer_names=host_layers,
+                kv_cache_spec=full_spec,
+                host_resident=True,
+                enable_kv_transfer=False,
+                role=KVCacheGroupRole.LAYERWISE_HOST,
+            ),
+        ],
+        layerwise_host_num_blocks=host_num_blocks,
+        layerwise_stage_num_blocks=stage_num_blocks,
+        layerwise_num_slots=2,
+    )
+
+    class _DummyLayer:
+        def __init__(self, name: str) -> None:
+            self.name = name
+            self.kv_cache = torch.tensor([])
+
+    alloc_sizes: list[int] = []
+
+    def _extensible_allocate(size: int) -> torch.Tensor:
+        alloc_sizes.append(size)
+        assert size == dev_size, f"Expected {dev_size}, got {size}"
+        return torch.zeros(size, dtype=torch.int8, device="cpu")
+
+    forward_ctx = {n: _DummyLayer(n) for n in dev_layers + host_layers}
+    block_tables = BlockTables(
+        block_sizes=[block_size, block_size],
+        max_num_reqs=2,
+        max_num_batched_tokens=64,
+        max_num_blocks_per_group=[16, 16],
+        device=torch.device("cpu"),
+    )
+    kv_caches, streamer = allocate_layerwise_kv_caches(
+        kv_cache_config=kv_cache_config,
+        vllm_config=vllm_config,
+        device=torch.device("cpu"),
+        kernel_block_sizes=[block_size, block_size],
+        forward_context=forward_ctx,
+        block_tables=block_tables,
+        allocate=_extensible_allocate,
+    )
+    try:
+        assert alloc_sizes == [dev_size]
+        assert len({kv_caches[n].data_ptr() for n in host_layers}) == 2
+    finally:
+        streamer.shutdown()
