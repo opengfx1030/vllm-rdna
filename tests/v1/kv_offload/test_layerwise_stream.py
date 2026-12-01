@@ -683,3 +683,22 @@ def test_allocate_layerwise_calls_extensible_allocate_once_for_device_only(
         assert len({kv_caches[n].data_ptr() for n in host_layers}) == 2
     finally:
         streamer.shutdown()
+
+
+def test_load_hip_runtime_prefers_versioned_soname(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Versioned sonames must be checked first so PyTorch's DSO is reused."""
+    from vllm.v1.simple_kv_offload import cuda_mem_ops
+
+    tried: list[str] = []
+
+    def _fake_cdll(name: str, mode: int = 0) -> object:
+        tried.append(name)
+        if name == "libamdhip64.so.7":
+            return object()
+        raise OSError(f"unexpected lookup {name}")
+
+    monkeypatch.setattr(cuda_mem_ops.ctypes, "CDLL", _fake_cdll)
+    cuda_mem_ops._load_hip_runtime()
+    assert tried == ["libamdhip64.so.7"]

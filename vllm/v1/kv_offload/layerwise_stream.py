@@ -762,7 +762,9 @@ def _batch_memcpy_blocks(
         if err != 0:
             raise RuntimeError(
                 f"LayerwiseKVStream batch memcpy failed: err={err}, "
-                f"failIdx={fail_idx.value}"
+                f"failIdx={fail_idx.value}, count={count}, "
+                f"block_bytes={block_bytes}, is_h2d={is_h2d}, "
+                f"stream={hex(stream_handle)}"
             )
 
 
