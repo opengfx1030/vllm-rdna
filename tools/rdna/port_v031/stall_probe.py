@@ -955,7 +955,21 @@ def evaluate_gates(
         return sp["median"]
 
     for key, m in agg["windows"].items():
-        scen = key.split(":")[0]
+        parts = key.split(":")
+        scen = parts[0]
+        len_tok = parts[1].split("#", 1)[0] if len(parts) > 1 else ""
+        win_len = int(len_tok) if len_tok.isdigit() else None
+        if scen == "reverse" and args.max_reverse_stall_ms is not None:
+            v = pick(m["max_gap_ms"], True)
+            checks.append(
+                {
+                    "window": key,
+                    "gate": "max_reverse_stall_ms",
+                    "value": v,
+                    "limit": args.max_reverse_stall_ms,
+                    "ok": v <= args.max_reverse_stall_ms,
+                }
+            )
         gated = scen in ("inject", "periodic") or (
             scen == "reverse" and args.gate_reverse
         )
@@ -983,8 +997,14 @@ def evaluate_gates(
                     "ok": v <= args.max_stalled_s,
                 }
             )
-        if args.min_decode_tokens_during_prefill is not None and not key.endswith(
-            "busy"
+        if (
+            args.min_decode_tokens_during_prefill is not None
+            and not key.endswith("busy")
+            and (
+                args.min_decode_tokens_min_len <= 0
+                or win_len is None
+                or win_len >= args.min_decode_tokens_min_len
+            )
         ):
             v = pick(m["decode_tokens_min"], False)
             lim = args.min_decode_tokens_during_prefill
@@ -1318,12 +1338,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--timeline", action="store_true", help="write timeline.csv")
     # Gates.
     ap.add_argument("--max-stall-ms", type=float, default=None)
+    ap.add_argument(
+        "--max-reverse-stall-ms",
+        type=float,
+        default=None,
+        help="max decoder wait/gap gate applied specifically to reverse windows",
+    )
     ap.add_argument("--max-stalled-s", type=float, default=None)
     ap.add_argument(
         "--min-decode-tokens-during-prefill",
         type=float,
         default=None,
         help="per-decoder minimum tokens during each inject window",
+    )
+    ap.add_argument(
+        "--min-decode-tokens-min-len",
+        type=int,
+        default=0,
+        help="apply --min-decode-tokens-during-prefill only to prompts >= this length",
     )
     ap.add_argument("--max-ttft-slowdown", type=float, default=None)
     ap.add_argument("--max-starved", type=float, default=None)

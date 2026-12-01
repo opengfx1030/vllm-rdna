@@ -4,9 +4,9 @@
 
 A step that carries prefill tokens runs the prefill path for every request in
 the batch, so each request that is already decoding waits for the whole step.
-With a 2048-token budget that step is ~0.5 s on a 4x V620 Flash-Next and
-~2 s on a 27B dense model, against a ~34 ms decode step: decoders freeze for
-the whole prefill (docs/rdna2/mixed-batch-stall-probe.md).
+With a 2048-token budget that step is ~0.3–0.5 s on a 4x V620 Flash-Next and
+~2 s on a 27B dense model, against a ~23–97 ms decode step: decoders freeze
+for the whole prefill (docs/rdna2/mixed-batch-stall-probe.md).
 
 This controller does two things while at least one request is decoding:
 
@@ -14,12 +14,14 @@ This controller does two things while at least one request is decoding:
   step's predicted duration stays within ``budget_s``. The prediction is a
   line ``t = a + b * prefill_tokens`` fitted to the measured durations of
   earlier prefill-carrying steps, so the cap adapts to the model and the
-  hardware (the 27B gets ~200 tokens, Flash-Next ~512) instead of being a
+  hardware (the 27B gets ~192 tokens, Flash-Next ~256–512) instead of being a
   fixed token count.
 * **Decode share.** After each prefill-carrying step with decoders, it owes
   the decoders ``share / (1 - share)`` of that step's duration in pure decode
-  steps, and defers prefills until that debt is paid. Decoders then get a
-  guaranteed fraction of wall time, while prefill keeps the rest.
+  steps, and defers prefills until that debt is paid. Provisional in-flight
+  accounting (``on_schedule`` / ``observe``) keeps async pipelined scheduling
+  (``batch_queue_size >= 2``) from scheduling back-to-back mixed steps before
+  the first step completes.
 
 Without decoders nothing changes: a lone prefill keeps the full budget.
 """
@@ -33,16 +35,18 @@ from collections import deque
 
 
 class MixedStepController:
+    _MAX_OBSERVED_STEP_S = 10.0
+    _MAX_DECODE_STEP_S = 1.0
+    _SINGLE_BUCKET_PROBE_HEADROOM = 0.92
+
     def __init__(
         self,
         budget_s: float,
         decode_share: float,
         max_prefill_tokens: int,
         granularity: int = 64,
-        initial_cap: int = 512,
-        max_overhead: float = float(
-            os.environ.get("VLLM_DECODE_STALL_MAX_OVERHEAD", "0.25")
-        ),
+        initial_cap: int = 256,
+        max_overhead: float | None = None,
         fit_all_steps: bool = False,
     ) -> None:
         self.budget_s = budget_s
@@ -52,6 +56,9 @@ class MixedStepController:
         self.max_prefill_tokens = max_prefill_tokens
         self.granularity = max(1, granularity)
         self.initial_cap = initial_cap
+        if max_overhead is None:
+            raw = os.environ.get("VLLM_DECODE_STALL_MAX_OVERHEAD", "").strip()
+            max_overhead = float(raw) if raw else 0.0
         self.max_overhead = max_overhead
         # Bound history across buckets as well as within each bucket. Otherwise
         # a cold bucket that the policy stops selecting can bias the fit forever.
@@ -59,19 +66,82 @@ class MixedStepController:
         self._history: deque[tuple[int, float]] = deque(maxlen=64)
         self._decode_s = 0.035
         self._debt_s = 0.0
+        self._inflight_debt_s = 0.0
         # Which steps feed the fit; see fit_all_steps_default().
         self._fit_all_steps = fit_all_steps
 
     # ------------------------------------------------------------ observation
+    def predict_step_s(self, num_prefill_tokens: int) -> float:
+        """Predict duration of a prefill-carrying step for in-flight debt."""
+        fit = self._fit()
+        if fit is not None:
+            a, slope = fit
+            return max(a + slope * num_prefill_tokens, self._decode_s)
+        pts = self._points()
+        if pts:
+            x, y, _ = max(pts, key=lambda p: p[0])
+            return max(y * (num_prefill_tokens / max(x, 1.0)), self._decode_s)
+        return self.budget_s
+
+    def on_schedule(self, num_prefill_tokens: int, num_decode_reqs: int) -> float:
+        """Record provisional debt/credit for a scheduled in-flight step.
+
+        Returns the provisional delta to pass back to ``observe()`` (or
+        ``cancel_inflight()``) when the step completes.
+        """
+        if self.share_ratio <= 0.0 or num_decode_reqs <= 0:
+            return 0.0
+        if num_prefill_tokens <= 0:
+            eff = self._debt_s + self._inflight_debt_s
+            if eff <= 0.0:
+                return 0.0
+            floor = -0.5 * self._decode_s
+            delta = max(floor - eff, -self._decode_s)
+        elif num_prefill_tokens < self.granularity:
+            return 0.0
+        else:
+            pred_s = self.predict_step_s(num_prefill_tokens)
+            max_debt = 4.0 * self.budget_s
+            eff = max(0.0, self._debt_s + self._inflight_debt_s)
+            delta = min(self.share_ratio * pred_s, max(0.0, max_debt - eff))
+        self._inflight_debt_s += delta
+        return delta
+
+    def cancel_inflight(self, provisional_delta: float) -> None:
+        if provisional_delta:
+            self._inflight_debt_s -= provisional_delta
+            if abs(self._inflight_debt_s) < 1e-12:
+                self._inflight_debt_s = 0.0
+
+    def reset_inflight(self) -> None:
+        self._inflight_debt_s = 0.0
+
     def observe(
-        self, num_prefill_tokens: int, num_decode_reqs: int, elapsed_s: float
+        self,
+        num_prefill_tokens: int,
+        num_decode_reqs: int,
+        elapsed_s: float,
+        provisional_delta: float = 0.0,
     ) -> None:
-        if elapsed_s <= 0.0 or elapsed_s > 30.0:
+        if provisional_delta:
+            self.cancel_inflight(provisional_delta)
+        if elapsed_s <= 0.0 or elapsed_s > self._MAX_OBSERVED_STEP_S:
             return
         if num_prefill_tokens <= 0:
             if num_decode_reqs > 0:
-                self._decode_s += 0.2 * (elapsed_s - self._decode_s)
-                self._debt_s = max(0.0, self._debt_s - elapsed_s)
+                if elapsed_s <= self._MAX_DECODE_STEP_S:
+                    self._decode_s += 0.2 * (elapsed_s - self._decode_s)
+                if self._debt_s > 0.0:
+                    # Carry up to half a decode step of overpayment so coarse
+                    # step durations (e.g. MTP4 decode steps) average out to
+                    # the requested decode_time_share instead of snapping 1:1.
+                    self._debt_s = max(-0.5 * self._decode_s, self._debt_s - elapsed_s)
+                else:
+                    # Idle pure-decode steps clear carried overpayment so the
+                    # next arriving prefill starts fresh at zero debt.
+                    self._debt_s = 0.0
+            return
+        if num_prefill_tokens < self.granularity:
             return
         if num_decode_reqs > 0 and self.share_ratio > 0.0:
             self._debt_s = min(
@@ -82,8 +152,6 @@ class MixedStepController:
             # context chunks of a long prompt, prompt-logprob steps,
             # prefix-cache tails) dragged Flash-Next's fitted fixed cost to
             # 330-800 ms, above the budget, which pinned the cap at 2048.
-            return
-        if num_prefill_tokens < self.granularity:
             return
         # Include the smallest selectable chunk: ignoring it leaves no feedback
         # when a cold fit selects that chunk, so the controller cannot recover.
@@ -101,9 +169,11 @@ class MixedStepController:
         cost that otherwise pins the cap at whole blocks (505 -> 341 ms with
         mixed-only). ``VLLM_DECODE_STALL_FIT_ALL=1/0`` forces either mode.
         """
-        env = os.environ.get("VLLM_DECODE_STALL_FIT_ALL", "")
-        if env in ("0", "1"):
-            return env == "1"
+        env = os.environ.get("VLLM_DECODE_STALL_FIT_ALL", "").strip().lower()
+        if env in ("0", "false"):
+            return False
+        if env in ("1", "true"):
+            return True
         return not is_moe
 
     # ---------------------------------------------------------------- policy
@@ -147,28 +217,32 @@ class MixedStepController:
         fit = self._fit()
         floor = 0
         if fit is None:
-            cap = self.initial_cap
             pts = self._points()
-            if pts:
-                # One bucket: assume the time is all per-token cost. This may
-                # go below initial_cap; otherwise a model whose initial-cap
-                # steps overrun the budget never sees a second bucket.
-                x, y, _ = pts[0]
-                cap = int(self.budget_s / max(y, 1e-6) * x)
-        else:
-            a, slope = fit
-            cap = int((self.budget_s - a) / slope) if self.budget_s > a else 0
-            # Efficiency floor: never cut chunks so small that the per-step
-            # cost `a` exceeds `max_overhead` of the step's per-token work. On
-            # a model whose prefill steps carry a large fixed cost (Flash-Next:
-            # eager launch + MoE weight streaming per step) a tight budget
-            # would otherwise trade most of the prefill throughput for decode
-            # latency (measured: 16k/1k c=8 TTFT 16 s -> 180 s at a 256-token
-            # cap); a model with a small fixed cost (27B dense) still gets
-            # small chunks.
-            if self.max_overhead > 0.0:
-                floor = int(a / (self.max_overhead * slope))
-        cap = self._tile(cap, block_size, up=False)
+            if not pts:
+                cap = self._tile(self.initial_cap, block_size, up=False)
+                return min(cap, self.max_prefill_tokens)
+            # Single bucket (or non-positive slope): assume time scales
+            # proportionally with tokens. This may shrink below initial_cap so
+            # slow models observe a smaller bucket, or step up one rung when
+            # headroom remains below budget and tiling lands back on the only
+            # observed bucket (e.g. 256 on block_size=1024).
+            x, y, _ = max(pts, key=lambda p: p[0])
+            raw = int(self.budget_s / max(y, 1e-6) * x)
+            cap = self._tile(raw, block_size, up=False)
+            if (
+                cap == int(x)
+                and y < self._SINGLE_BUCKET_PROBE_HEADROOM * self.budget_s
+                and int(x) < self.max_prefill_tokens
+            ):
+                cap = self._tile(int(x) + self.granularity, block_size, up=True)
+            return min(cap, self.max_prefill_tokens)
+        a, slope = fit
+        raw = int((self.budget_s - a) / slope) if self.budget_s > a else 0
+        # Optional efficiency floor: keep per-step fixed cost `a` within
+        # `max_overhead` of per-token work (`b * cap`) when explicitly enabled.
+        if self.max_overhead > 0.0:
+            floor = int(a / (self.max_overhead * slope))
+        cap = self._tile(raw, block_size, up=False)
         if floor > cap:
             cap = self._tile(floor, block_size, up=True)
         return min(cap, self.max_prefill_tokens)
@@ -195,9 +269,10 @@ class MixedStepController:
 
     def defer_prefill(self) -> bool:
         """Whether this step should be decode-only (decode share owed)."""
-        return self._debt_s > 0.5 * self._decode_s
+        return (self._debt_s + self._inflight_debt_s) > 0.5 * self._decode_s
 
     def stats(self) -> str:
         fit = self._fit()
         f = f"a={fit[0] * 1e3:.0f}ms b={fit[1] * 1e3:.3f}ms/tok" if fit else "nofit"
-        return f"{f} dec={self._decode_s * 1e3:.1f}ms debt={self._debt_s * 1e3:.0f}ms"
+        eff = max(0.0, self._debt_s + self._inflight_debt_s)
+        return f"{f} dec={self._decode_s * 1e3:.1f}ms debt={eff * 1e3:.0f}ms"

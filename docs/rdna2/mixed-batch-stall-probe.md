@@ -18,14 +18,23 @@ reverse cases and repeats,
 uses token-exact prompts, adds gates and attributes each window to scheduler
 steps. Fork knobs that move it (all still on v0.31):
 
+- `--decode-stall-budget-ms` (`DECODE_STALL_MS=`): adaptive per-step prefill
+  chunk cap while decoders are active (`vllm/v1/core/sched/mixed_step.py`).
+- `--decode-time-share` (`DECODE_SHARE=`): minimum wall-time fraction reserved
+  for pure-decode steps while prefills run alongside decoders (with async
+  in-flight provisional debt and bounded Bresenham carry).
+- `--decode-stall-max-overhead` (`DECODE_STALL_MAX_OVERHEAD=`): optional
+  efficiency floor (default `0.0` = disabled so the latency budget is strictly
+  honored).
+- `--decode-stall-fit-all` / `--no-decode-stall-fit-all` (`DECODE_STALL_FIT_ALL=`):
+  whether prefill-only steps feed the linear step-time fit (default auto: all
+  steps on dense models, mixed steps only on MoE).
 - `--prefill-schedule-interval` (`PREFILL_INTERVAL=`): base `EngineCore`
-  cadence.
-- `--long-prefill-token-threshold` (`LPTH=`): per-step chunk cap. The
+  cadence (avoid combining with `--decode-time-share > 0`).
+- `--long-prefill-token-threshold` (`LPTH=`): static per-step chunk cap. The
   scheduler skips the cap when only one request is present. Upstream's
   adaptive LPT (`--long-prefill-token-threshold-adaptive`, off by default)
   floors it at `max_num_batched_tokens / num_requests`.
-- `VLLM_RDNA_DYNAMIC_PREFILL=1` + `VLLM_RDNA_DYN_*`
-  (`vllm/v1/core/sched/dynamic_prefill.py`): live tuner for both knobs.
 
 ## Why `vllm bench serve` misses this
 
@@ -156,8 +165,10 @@ or no gates, 1 a gate failed, 2 request errors or no steady state.
 | flag | checks | windows |
 | --- | --- | --- |
 | `--max-stall-ms` | max decoder gap | inject, periodic (+ reverse with `--gate-reverse`) |
-| `--max-stalled-s` | worst decoder's stalled time | same |
-| `--min-decode-tokens-during-prefill` | min tokens per decoder during a prefill | inject, periodic slots |
+| `--max-reverse-stall-ms` | max decoder first-token wait in reverse | reverse (independent of `--max-stall-ms` / `--gate-reverse`) |
+| `--max-stalled-s` | worst decoder's stalled time | inject, periodic (+ reverse with `--gate-reverse`) |
+| `--min-decode-tokens-during-prefill` | min tokens per decoder during a prefill | inject, periodic slots (filtered by `--min-decode-tokens-min-len`) |
+| `--min-decode-tokens-min-len` | minimum prompt length (tokens) for `--min-decode-tokens-during-prefill` (0 = all) | inject, periodic slots |
 | `--max-ttft-slowdown` | injected TTFT / solo TTFT | inject, periodic slots |
 | `--max-starved` | decoders with zero tokens during a prefill | same |
 
@@ -289,37 +300,67 @@ decode, rather than only trade decode ITL against TTFT.
 
 ## Decode-stall cap (scheduler, `vllm/v1/core/sched/mixed_step.py`)
 
-While at least one request is decoding, the cap bounds the prefill tokens of a
-step so that its predicted duration stays within a budget. The prediction is a
-line `t = a + b * prefill_tokens` fitted to measured mixed steps. Optionally,
-the cap also reserves a share of wall time for pure decode steps. A lone
-prefill (no decoders) is never capped.
+While at least one request is decoding (or finishing its final prompt token),
+the cap bounds the prefill tokens of a step so that its predicted duration stays
+within a budget. The prediction is a line `t = a + b * prefill_tokens` fitted to
+measured steps. Optionally, `--decode-time-share` also reserves a share of wall
+time for pure decode steps. A lone prefill (no decoders or finishing prompts)
+keeps the full budget.
 
-| Env | Default | Meaning |
-| --- | --- | --- |
-| `VLLM_RDNA_DECODE_STALL_MS` | `0` (off) | step-duration budget in ms; 250 in `27b-exl3` |
-| `VLLM_RDNA_DECODE_SHARE` | `0` | fraction of wall time owed to pure decode steps after a mixed step |
-| `VLLM_DECODE_STALL_MAX_OVERHEAD` | `0.25` | efficiency floor: largest fixed-cost / step ratio the cap accepts before it gives up shrinking the chunk |
-| `VLLM_DECODE_STALL_FIT_ALL` | auto | which steps feed the fit: unset = all prefill steps on dense models, mixed steps only on MoE; `1` / `0` force either |
+| CLI flag | Launcher key | Legacy RDNA env | Default | Meaning |
+| --- | --- | --- | --- | --- |
+| `--decode-stall-budget-ms` | `DECODE_STALL_MS` | `VLLM_RDNA_DECODE_STALL_MS` | `0` (off) | step-duration budget in ms; `250` in `27b-exl3`, opt-in `220` on Flash-Next |
+| `--decode-time-share` | `DECODE_SHARE` | `VLLM_RDNA_DECODE_SHARE` | `0` | minimum fraction of wall time owed to pure decode steps after mixed steps |
+| `--decode-stall-max-overhead` | `DECODE_STALL_MAX_OVERHEAD` | `VLLM_DECODE_STALL_MAX_OVERHEAD` | `0.0` (off) | optional efficiency floor `a / (max_overhead * slope)`; `0` strictly honors the latency budget |
+| `--decode-stall-fit-all` / `--no-decode-stall-fit-all` | `DECODE_STALL_FIT_ALL` | `VLLM_DECODE_STALL_FIT_ALL` | auto | which steps feed the fit: unset = all prefill steps on dense models, mixed steps only on MoE |
 
-The fit mode depends on the model (`MixedStepController.fit_all_steps_default`):
+All four knobs are excluded from `SchedulerConfig.compile_factors()` and
+`envs.compile_factors()`, so toggling them reuses warm `torch.compile` caches.
+Legacy env fallbacks are evaluated dynamically in `RocmPlatform.check_and_update_config()`
+(gated on `on_rdna_family()`); `serve_rdna.sh` forwards them as native CLI flags
+and unsets the legacy env vars so launcher overrides (e.g. `DECODE_SHARE=0`)
+never collide with recipe exports.
 
-- **MoE (Flash-Next): mixed steps only.** Prefill-only steps (deep-context
-  chunks, prompt-logprob steps) cost 330-795 ms of fixed time, which pushed the
-  fit above the budget, so the cap went back to whole 1024-token chunks.
-- **Dense (27B): all prefill-carrying steps.** With mixed steps only, the 27B
-  fit drifted up on deep-context mixed chunks: in the final pass the 16k
-  injection max gap was 472 ms on the first repeat, then 775 / 793 ms (mixed
-  steps 690-710 ms), against 394 ms with the all-steps fit.
+Key controller behaviors:
 
-With one bucket of samples the cap can also drop below its initial 512 tokens.
-
-The fit uses the last 64 eligible observations, with the last eight samples
-per token bucket reduced to a median. The smallest selectable chunk also
-feeds the fit: ignoring its measurements can lock the policy at that chunk
-forever. A cold bucket expires even if the policy no longer selects it.
-If the fitted intercept is negative, the slope is refitted through the
-origin; clamping only the intercept would overpredict work cost.
+- **Async in-flight provisional debt (`on_schedule` / `observe` / `cancel_inflight`).**
+  With `async_scheduling=True` (`batch_queue_size=2`), step `t+1` is scheduled
+  before step `t` reports `record_step_time()`. Provisional debt prevents
+  back-to-back mixed steps while a mixed step is already in flight, and
+  reconciles cleanly against actual measured wall time when `observe()` runs.
+- **Bounded Bresenham overpayment carry.** When a single coarse decode step
+  (e.g. ~93 ms at `MTP=4` with 6 decoders) overpays small debt, up to
+  `-0.5 * _decode_s` carries into the next mixed step (and clears on idle
+  decode steps), so the achieved pure-decode fraction matches `--decode-time-share`
+  linearly instead of snapping to 1:1 alternation.
+- **Single-bucket cold start and probe.** Initial cap starts conservatively at
+  `256` tokens. With only one observed bucket, the cap shrinks proportionally
+  for slow models or probes one tile rung upward when `y < 0.92 * budget_s` so
+  a fast model escapes a single-bucket dead zone (e.g. `256 -> 512` on
+  `block_size=1024`).
+- **Warmup and outlier filtering.** Observations `> 10 s` are rejected (after
+  reconciling provisional debt), cold decode steps `> 1 s` do not poison the
+  decode-step EWMA, and sub-granularity / 1-token prefix-hit steps do not accrue
+  prefill debt.
+- **Work-conserving deferral and anti-starvation.** `defer_prefill()` is
+  decoupled from `prefill_capacity_bound` so a second waiting prompt never
+  disables `--decode-time-share`. Under FCFS policy, running requests sort
+  decoders first, then nearly finished prompts (`<= 128` tokens remaining), then
+  long prefills (without overriding explicit `priority` scheduling). Waiting
+  admission reserves tokens for newly arrived requests next to a running long
+  prefill, and 1-token-left running prompts trigger the mixed-step cap so
+  `reverse` arrivals finish cleanly.
+- **Fit mode (`MixedStepController.fit_all_steps_default`).**
+  - **MoE (Flash-Next): mixed steps only.** Prefill-only steps (deep-context
+    chunks, prompt-logprob steps) carry high fixed cost that would push the fit
+    above budget.
+  - **Dense (27B): all prefill-carrying steps.** Mixed-only drifted up on
+    deep-context mixed chunks (16k inject max gap 775–793 ms vs 394 ms with
+    all-steps fit).
+  - The fit keeps the last 64 eligible observations, reduced to per-bucket
+    medians over the last 8 samples per bucket, including the smallest
+    selectable chunk so cold fits recover; negative intercepts refit through
+    the origin.
 
 ### Where it is on
 
@@ -360,21 +401,66 @@ chunks cost prefill and c=8 throughput. MTP0 measurements (16k injection into
 All other cells moved by about 3 % or less. All correctness gates passed in
 every arm.
 
-To turn it on for Flash-Next, add these to the serve command line:
+### Flash-Next W8A8 MTP4 (`flashnext-w8a8-mtp4`, 2026-12-01, 4× V620)
+
+With the W8A8 prefill kernels and `MixedStepController` improvements (default
+`max_overhead=0.0`, async in-flight provisional debt, bounded Bresenham carry,
+single-bucket upward probe, and 1-token-left reverse capping), the Flash-Next
+trade-off improves substantially. Measured mixed-step durations at 6 decoders
+(`MTP=4`, baseline ITL p50 `~92.5 ms`): pure decode `92.5 ms`, `256` tokens
+`157.6 ms`, `384` tokens `179–185 ms`, **`512` tokens `193.6 ms`** (efficiency
+knee), `1024` tokens `298.6 ms`.
+
+Full 4-cell validation + gated `stall_probe` (4× V620 TP4/EP4, `PLE=int4-disk`,
+`--temperature 0`, `RESET_PREFIX_CACHE=1`, 6 decoders, 3 repeats; all 5
+correctness probes — greedy, PPL `4.70–4.81`, prefix cache, concurrency `0`
+failing, after-load — passed with 0 GPU faults):
+
+| Arm (`flashnext-w8a8-mtp4`) | `inject:16k` max / p50 ms | `inject:16k` min/dec (retain) | `inject:16k` TTFT s (× solo) | `reverse:16k` maxgap ms (min/dec) | `1k/512` c=8 agg out / TTFT / ITL mean | `16k/1k` c=8 dec/req (agg out) / TTFT / ITL mean |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `DECODE_STALL_MS=0` (base) | 316 / 304 | 37 (0.34) | 5.14 (1.26) | 3186 (1) | 205.2 / 0.85 s / 104.2 ms | 17.6 (100.7) / 17.61 s / 133.5 ms |
+| `DECODE_STALL_MS=220 DECODE_SHARE=0` | **214** / 200 | 76 (0.54) | 6.69 (1.64) | **1576** (20) | 179.6 / 1.08 s / 102.9 ms | 19.4 (**107.9**) / 20.27 s / 138.9 ms |
+| `DECODE_STALL_MS=220 DECODE_SHARE=0.20` | **209** / 194 | **115** (0.63) | 8.19 (2.01) | **1605** (39) | 194.3 / 1.12 s / 104.1 ms | **21.3** (104.9) / 25.14 s / **130.3 ms** |
+
+Both `DECODE_STALL_MS=220` arms pass `--max-stall-ms 250 --max-reverse-stall-ms
+2000 --max-starved 0` with 0 KFD evictions (`verdict: PASS`), and `DECODE_SHARE=0.20`
+also passes `--min-decode-tokens-during-prefill 100 --min-decode-tokens-min-len
+16384` (for `DECODE_SHARE=0.20`, the 4 bulk cells come from the 0-eviction run
+and the gated stall-probe row from its 0-eviction `verdict: PASS` rerun; `1k/512`
+and `16k/1k` c=1 TTFT are unchanged at `0.31 s` and `4.18–4.20 s`).
+
+Decode-share sweep at `DECODE_STALL_MS=220` (4× V620, 6 decoders, 3 repeats,
+`stall_ab.sh`, `512`-token mixed chunks):
+
+| `DECODE_SHARE` | `inject:16k` max / p50 ms | `inject:16k` min/dec (retain) | `inject:16k` TTFT s (× solo) | `reverse:16k` maxgap ms (min/dec) |
+| ---: | ---: | ---: | ---: | ---: |
+| `0.00` | 208 / 199 | 76 (0.53) | 6.65 (1.64) | 1710 (23) |
+| `0.15` | 215 / 195 | 101 (0.62) | 7.80 (1.95) | 1587 (33) |
+| `0.20` | 208 / 193 | 109 (0.69) | 8.20 (2.03) | 1591 (40) |
+| `0.25` | 207 / 191 | 131 (0.65) | 8.63 (2.12) | 1601 (45) |
+| `0.35` (`200 ms`) | 226 / **98** | **177** (0.81) | 10.19 (2.54) | 1704 (61) |
+
+To turn it on for Flash-Next via the launcher (no extra `CG_SIZES` needed;
+decode stays on FULL cudagraphs and mixed steps run eager):
 
 ```bash
-bash tools/rdna/serve_rdna.sh RECIPE=flashnext-mtp0 \
-  VLLM_RDNA_DECODE_STALL_MS=250 VLLM_DECODE_STALL_MAX_OVERHEAD=1.0 \
-  CG_SIZES='[1,2,4,8,16,32,64,128,256,384,512,768,1024,1032]'
+# Balanced (512-tok mixed chunks, higher 16k c=8 aggregate decode output):
+bash tools/rdna/serve_rdna.sh RECIPE=flashnext-w8a8-mtp4 \
+  MODEL=/path/to/checkpoint DECODE_STALL_MS=220 DECODE_SHARE=0
+
+# Interactive (+20 % pure-decode time share during concurrent prefill):
+bash tools/rdna/serve_rdna.sh RECIPE=flashnext-w8a8-mtp4 \
+  MODEL=/path/to/checkpoint DECODE_STALL_MS=220 DECODE_SHARE=0.20
 ```
 
-Use it when interactive latency for requests that are already decoding matters
-more than 16k c=8 throughput, for example a chat front end with long pasted
-contexts.
+**Note on PIECEWISE mixed-step cudagraphs (rejected on Flash-Next W8A8):**
+Adding a `576`-token PIECEWISE capture bucket (`CG_SIZES` extended with `576`)
+was tested on `flashnext-w8a8-mtp4` and rejected: mixed steps ran 10–21 ms
+slower than eager (`229 ms` max / `200–206 ms` mean vs eager `208 ms` /
+`193–195 ms`), added `+120 MiB/rank` persistent scratch, and failed greedy
+probes due to W8A8 capture-time buffer aliasing. Keep the default decode-only
+FULL capture ladder (`CG_CAPTURE_SIZES=1`) and run mixed steps eager.
 
-The ≤ 300 ms gate is not reached yet: the cap stayed at its initial 512
-tokens. The single-bucket fix should give ~384-token chunks and ~280 ms steps,
-but it is not measured on GPU yet. Run `tools/rdna/port_v031/ladder_warmup.py`
-(called by `serve_validate.sh`; `WARMUP=0` skips it) before measuring with a
-capture ladder. Otherwise the first use of each new size compiles in the middle
-of the bench.
+Run `tools/rdna/port_v031/ladder_warmup.py` (called by `serve_validate.sh`;
+`WARMUP=0` skips it) before benchmarking so cold decode-ladder spikes do not
+land inside the first measured cell.
