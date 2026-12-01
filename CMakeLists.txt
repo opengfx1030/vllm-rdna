@@ -1838,7 +1838,13 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
       "csrc/rocm/rdna/dsv4/indexer_mqa_logits.cu"
       "csrc/rocm/rdna/dsv4/kv_insert.cu"
       "csrc/rocm/rdna/dsv4/mhc.cu"
-      "csrc/rocm/rdna/dsv4/sparse_mla_decode.cu")
+      "csrc/rocm/rdna/dsv4/sparse_mla_decode.cu"
+      # HYV4-Flash RDNA2 kernels (csrc/rocm/rdna/hy4/ layout).
+      "csrc/rocm/rdna/hy4/hy4_glue_rdna2.cu"
+      "csrc/rocm/rdna/hy4/ihc_rdna2.cu"
+      "csrc/rocm/rdna/hy4/engram_rdna2.cu"
+      "csrc/rocm/rdna/hy4/indexpool_rdna2.cu"
+      "csrc/rocm/rdna/hy4/sparse_mla_fp16_rdna2.cu")
     # moe_w8a16_fp8_rdna2.cu excluded from gfx1030 build (namespace parser
     # error per rdna2_extras commit 9ac015d0a9 / AGENTS.md 2026-08-05).
     # MoE experts fall back to existing CompressedTensorsWNA16MoEMethod

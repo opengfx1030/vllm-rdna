@@ -1,0 +1,404 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""RDNA2 (gfx1030) HIP kernel parity tests for HYV4-Flash components."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+import torch
+import torch.nn.functional as F
+
+from vllm import _custom_ops as ops
+from vllm.platforms import current_platform
+from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
+
+pytestmark = pytest.mark.skipif(
+    not current_platform.is_rocm()
+    or not hasattr(torch.ops, "_rocm_C")
+    or not hasattr(torch.ops._rocm_C, "sparse_mla_fp16_rdna2"),
+    reason="Requires RDNA2 _rocm_C HYV4-Flash kernels",
+)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("shape", [(1, 2048), (7, 1539), (65, 512)])
+def test_sigmoid_gate_mul_rdna2(dtype, shape):
+    torch.manual_seed(42)
+    x = torch.randn(shape, device="cuda", dtype=dtype)
+    g = torch.randn(shape, device="cuda", dtype=dtype)
+    out = ops.sigmoid_gate_mul_rdna2(x, g)
+    ref = (x.float() * torch.sigmoid(g.float())).to(dtype)
+    torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-2)
+
+
+def test_gather_lookback_rdna2():
+    torch.manual_seed(0)
+    all_toks = torch.randint(10, 5000, (4, 64), device="cuda", dtype=torch.int32)
+    idx_map = torch.tensor([2, 0, 3], device="cuda", dtype=torch.int32)
+    qsl = torch.tensor([0, 3, 4, 7], device="cuda", dtype=torch.int32)
+    positions = torch.tensor([5, 6, 7, 1, 20, 21, 22], device="cuda", dtype=torch.int32)
+    lookback = torch.full((4, 4), -99, device="cuda", dtype=torch.int32)
+    ops.gather_lookback_rdna2(lookback, idx_map, qsl, positions, all_toks, 3)
+
+    # req 0 -> idx_map[0]=2, pos[0]=5 -> [4, 3, 2, 1]
+    assert lookback[0].tolist() == [
+        all_toks[2, 4].item(),
+        all_toks[2, 3].item(),
+        all_toks[2, 2].item(),
+        all_toks[2, 1].item(),
+    ]
+    # req 1 -> idx_map[1]=0, pos[3]=1 -> [0, -1, -1, -1]
+    assert lookback[1].tolist() == [all_toks[0, 0].item(), -1, -1, -1]
+    # req 2 -> idx_map[2]=3, pos[4]=20 -> [19, 18, 17, 16]
+    assert lookback[2].tolist() == [
+        all_toks[3, 19].item(),
+        all_toks[3, 18].item(),
+        all_toks[3, 17].item(),
+        all_toks[3, 16].item(),
+    ]
+    # padding req 3 -> [-1, -1, -1, -1]
+    assert lookback[3].tolist() == [-1, -1, -1, -1]
+
+
+@pytest.mark.parametrize("tokens", [1, 8, 64])
+@pytest.mark.parametrize("has_prev", [False, True])
+@pytest.mark.parametrize("has_rms", [False, True])
+def test_hy4_ihc_ops_rdna2(tokens, has_prev, has_rms):
+    torch.manual_seed(7)
+    H = 256
+    hc = 4
+    rms_eps = 1e-5
+    hc_eps = 1e-6
+    hc_mag = 2.0
+
+    res = torch.randn(tokens, hc, H, device="cuda", dtype=torch.float16)
+    prev_x = (
+        torch.randn(tokens, H, device="cuda", dtype=torch.float16)
+        if has_prev
+        else res.new_empty(0)
+    )
+    prev_post = (
+        torch.rand(tokens, hc, device="cuda", dtype=torch.float32) + 0.1
+        if has_prev
+        else res.new_empty(0, dtype=torch.float32)
+    )
+    fn = torch.randn(2 * hc, hc * H, device="cuda", dtype=torch.float32) * 0.05
+    hc_scale = torch.tensor([0.01, 0.02], device="cuda", dtype=torch.float32)
+    hc_base = torch.randn(2 * hc, device="cuda", dtype=torch.float32)
+    rms_w = (
+        torch.randn(H, device="cuda", dtype=torch.float16)
+        if has_rms
+        else res.new_empty(0)
+    )
+
+    res_out, norm_out, next_post = ops.hy4_ihc_boundary_rdna2(
+        res, prev_x, prev_post, fn, hc_scale, hc_base, rms_w, rms_eps, hc_eps, hc_mag
+    )
+
+    # Eager reference
+    res_ref = res.float()
+    if has_prev:
+        res_ref = (
+            (res_ref + prev_post.unsqueeze(-1) * prev_x.float().unsqueeze(-2))
+            .half()
+            .float()
+        )
+    flat = res_ref.flatten(1)
+    rsqrt = torch.rsqrt(flat.square().mean(-1, keepdim=True) + rms_eps)
+    mixes = F.linear(flat, fn) * rsqrt
+    pre_g = torch.sigmoid(mixes[:, :hc] * hc_scale[0] + hc_base[:hc]) + hc_eps
+    post_g = hc_mag * torch.sigmoid(mixes[:, hc:] * hc_scale[1] + hc_base[hc:]) + hc_eps
+    collapsed = (pre_g.unsqueeze(-1) * res_ref).sum(dim=1).half()
+    if has_rms:
+        cf = collapsed.float()
+        r2 = torch.rsqrt(cf.square().mean(-1, keepdim=True) + rms_eps)
+        norm_ref = (cf * r2 * rms_w.float()).half()
+    else:
+        norm_ref = collapsed
+
+    torch.testing.assert_close(next_post, post_g, rtol=1e-3, atol=1e-3)
+    torch.testing.assert_close(norm_out, norm_ref, rtol=1e-2, atol=1e-2)
+    if has_prev:
+        torch.testing.assert_close(
+            ops.hy4_ihc_post_rdna2(prev_x, res, prev_post),
+            res_out,
+            rtol=1e-3,
+            atol=1e-3,
+        )
+
+    head_fn = torch.randn(hc, hc * H, device="cuda", dtype=torch.float32) * 0.05
+    head_sc = torch.tensor([0.03], device="cuda", dtype=torch.float32)
+    head_base = torch.randn(hc, device="cuda", dtype=torch.float32)
+    head_out = ops.hy4_ihc_head_rdna2(res, head_fn, head_sc, head_base, rms_eps, hc_eps)
+    hf = res.float().flatten(1)
+    hr = torch.rsqrt(hf.square().mean(-1, keepdim=True) + rms_eps)
+    hm = F.linear(hf, head_fn) * hr
+    hg = torch.sigmoid(hm * head_sc + head_base) + hc_eps
+    href = (hg.unsqueeze(-1) * res.float()).sum(dim=1).half()
+    torch.testing.assert_close(head_out, href, rtol=1e-2, atol=1e-2)
+
+
+def test_engram_ops_and_uva_rdna2():
+    torch.manual_seed(11)
+    vocab = 64
+    num_layers, max_ngram, num_heads = 2, 3, 4
+    n_cols = (max_ngram - 1) * num_heads
+    token_map = torch.arange(vocab, device="cuda", dtype=torch.int32)
+    token_map[10] = 5  # fold id 10 -> 5
+    multipliers = (
+        torch.randint(
+            1, 100000, (num_layers, max_ngram), device="cuda", dtype=torch.int64
+        )
+        * 2
+        + 1
+    )
+    primes = torch.tensor(
+        [
+            [[101, 103, 107, 109], [113, 127, 131, 137]],
+            [[139, 149, 151, 157], [163, 167, 173, 179]],
+        ],
+        device="cuda",
+        dtype=torch.int64,
+    )
+    offsets = torch.tensor(
+        [
+            np.cumsum([0, *primes[layer].flatten().tolist()[:-1]]).tolist()
+            for layer in range(num_layers)
+        ],
+        device="cuda",
+        dtype=torch.int64,
+    )
+    input_ids = torch.tensor([5, 6, 7, 10, 61, 63, 0], device="cuda", dtype=torch.int32)
+    qsl = torch.tensor([0, 3, 6], device="cuda", dtype=torch.int32)
+    seq_lens = torch.tensor([3, 5], device="cuda", dtype=torch.int32)
+    lookback = torch.tensor([[1, 2], [20, 21]], device="cuda", dtype=torch.int32)
+    visual_ids = torch.tensor([61], device="cuda", dtype=torch.int64)
+    hashes = ops.engram_hash_ids_rdna2(
+        input_ids,
+        token_map,
+        qsl,
+        seq_lens,
+        lookback,
+        multipliers,
+        primes.flatten(1).contiguous(),
+        offsets,
+        visual_ids,
+        6,
+        0,
+        63,
+        -1,
+    )
+    assert hashes.shape == (num_layers, 7, n_cols)
+    # Token 4 (vis=61), token 5 (pad=63), token 6 (>= num_actual=6) must all be -1.
+    assert (hashes[:, 4:, :] == -1).all()
+    assert (hashes[:, :4, :] >= 0).all()
+
+    # Check UVA pinned CPU int8 + fp16 scale lookup & RMSNorm
+    total_rows = int((primes[0].sum()).item()) + 16
+    head_dim = 96
+    w_cpu = torch.randint(
+        -120, 120, (total_rows, head_dim), dtype=torch.int8
+    ).pin_memory()
+    s_cpu = (torch.rand(total_rows, dtype=torch.float16) + 0.05).pin_memory()
+    w_uva = get_accelerator_view_from_cpu_tensor(w_cpu)
+    s_uva = get_accelerator_view_from_cpu_tensor(s_cpu)
+    gamma = torch.randn(4, head_dim, device="cuda", dtype=torch.float16)
+    eps = float(torch.finfo(torch.float32).eps)
+    out = ops.engram_uva_lookup_dequant_norm_rdna2(
+        w_uva, s_uva, hashes[0], 2, 6, 0, gamma, eps
+    )
+    assert out.shape == (7, 4 * head_dim)
+    assert (out[4:] == 0).all()
+
+    # Reference check on live row 0
+    row_ref = []
+    for lh in range(4):
+        idx = int(hashes[0, 0, 2 + lh].item())
+        raw = w_cpu[idx].float() * s_cpu[idx].float()
+        rstd = torch.rsqrt(raw.square().mean() + eps)
+        row_ref.append((raw * rstd * gamma[lh].cpu().float()).half())
+    torch.testing.assert_close(out[0], torch.cat(row_ref).cuda(), rtol=1e-2, atol=1e-2)
+
+    # Check gated_update
+    hc, H = 4, 256
+    hidden = torch.randn(7, hc, H, device="cuda", dtype=torch.float16)
+    proj = torch.randn(7, (hc + 1) * H, device="cuda", dtype=torch.float16)
+    kn = torch.randn(hc, H, device="cuda", dtype=torch.float16)
+    qn = torch.randn(hc, H, device="cuda", dtype=torch.float16)
+    pg = torch.randn(H, device="cuda", dtype=torch.float16)
+    hs = torch.randn(hc, H, device="cuda", dtype=torch.float16)
+    upd = ops.engram_gated_update_rdna2(hidden, proj, hashes[0], kn, qn, pg, hs, eps)
+    # Rows 4..6 have all -1 hashes -> identical pass-through
+    torch.testing.assert_close(upd[4:], hidden[4:])
+
+
+def test_indexpool_pipeline_and_mqa_h16_rdna2():
+    torch.manual_seed(99)
+    ratio = 4
+    page = 64
+    num_heads = 16
+    tokens = 10
+    ring = 8
+    keys = torch.randn(tokens, 128, device="cuda", dtype=torch.bfloat16)
+    positions = torch.arange(tokens, device="cuda", dtype=torch.int64)
+    qsl = torch.tensor([0, 6, 10], device="cuda", dtype=torch.int32)
+    seq_lens = torch.tensor([6, 4], device="cuda", dtype=torch.int32)
+    tail = torch.zeros(4, ring, 131, device="cuda", dtype=torch.float32)
+    tail_table = torch.tensor([[0], [1]], device="cuda", dtype=torch.int32)
+    cache = torch.zeros(4, page, 132, device="cuda", dtype=torch.uint8)
+    k_table = torch.tensor([[0], [1]], device="cuda", dtype=torch.int32)
+
+    (
+        raw,
+        gpos,
+        g_owner,
+        groups,
+        g_live,
+        owner,
+        logical,
+        upper,
+        t_live,
+    ) = ops.indexpool_prepare_groups_rdna2(
+        keys, positions, tail, tail_table, qsl, seq_lens, tokens, ratio
+    )
+    assert upper.tolist() == [0, 0, 0, 0, 1, 1, 0, 0, 0, 0]
+
+    ape = torch.randn(ratio, 128, device="cuda", dtype=torch.float32)
+    nw = torch.ones(128, device="cuda", dtype=torch.float32)
+    inv_freq = 10000.0 ** (
+        -torch.arange(0, 64, 2, device="cuda", dtype=torch.float32) / 64.0
+    )
+    ops.indexpool_pool_quantize_write_rdna2(
+        raw.float(),
+        raw.float(),
+        ape,
+        nw,
+        1e-5,
+        gpos,
+        inv_freq,
+        cache,
+        k_table,
+        g_owner,
+        groups,
+        g_live,
+        False,
+        False,
+        True,
+        0,
+        0,
+        0,
+    )
+    ops.indexpool_write_tails_rdna2(keys, positions, tail, tail_table, qsl, seq_lens)
+
+    query = torch.randn(tokens, num_heads, 128, device="cuda", dtype=torch.float16)
+    hw = torch.ones(tokens, num_heads, device="cuda", dtype=torch.float16)
+    quant_q, weights = ops.indexpool_quantize_query_rdna2(
+        query, hw, positions, inv_freq, 16, False, True, 0, 0, 0
+    )
+    logits = torch.ops._rocm_C.paged_mqa_logits_decode_rdna2(
+        quant_q.unsqueeze(1),
+        cache.unsqueeze(2),
+        weights,
+        upper.clamp_min(1).int(),
+        k_table[owner].contiguous(),
+        64,
+        True,
+    )
+    assert logits.shape == (tokens, 64)
+    budget = 16
+    out_idx = torch.full(
+        (tokens, budget * ratio + ratio), -1, device="cuda", dtype=torch.int32
+    )
+    ops.indexpool_expand_groups_rdna2(
+        logits, upper, budget, logical, t_live, ratio, out_idx
+    )
+    # Row 5 (req 0, logical 5): group 0 (0,1,2,3) + tail (4,5) -> [0,1,2,3,4,5,-1,...]
+    assert out_idx[5, :6].tolist() == [0, 1, 2, 3, 4, 5]
+    assert (out_idx[5, 6:] == -1).all()
+
+
+@pytest.mark.parametrize("num_heads,sliding_window", [(8, 0), (16, 12)])
+@pytest.mark.parametrize("num_actual,total_tokens", [(2, 4), (40, 48)])
+def test_sparse_mla_fp16_rdna2(num_heads, sliding_window, num_actual, total_tokens):
+    torch.manual_seed(123 + num_heads + num_actual)
+    block_size = 16
+    num_blocks = 12
+    kv_cache = (
+        torch.randn(num_blocks, block_size, 576, device="cuda", dtype=torch.float16)
+        * 0.25
+    )
+    q_nope = (
+        torch.randn(total_tokens, num_heads, 512, device="cuda", dtype=torch.float16)
+        * 0.25
+    )
+    q_pe = (
+        torch.randn(total_tokens, num_heads, 64, device="cuda", dtype=torch.float16)
+        * 0.25
+    )
+    attn_sink = torch.randn(num_heads, device="cuda", dtype=torch.float32) * 0.5
+    sm_scale = (192 + 64) ** -0.5
+
+    if num_actual == 2:
+        qsl = torch.tensor([0, 1, 2], device="cuda", dtype=torch.int32)
+        seq_lens = torch.tensor([18, 25], device="cuda", dtype=torch.int32)
+    else:
+        qsl = torch.tensor([0, 16, 40], device="cuda", dtype=torch.int32)
+        seq_lens = torch.tensor([24, 30], device="cuda", dtype=torch.int32)
+
+    block_table = torch.tensor(
+        [[3, 7, 1, 0], [5, 2, 9, 4]], device="cuda", dtype=torch.int32
+    )
+
+    topk = None
+    if sliding_window == 0:
+        K = 20
+        topk = torch.full((total_tokens, K), -1, device="cuda", dtype=torch.int32)
+        for req in range(2):
+            s, e = qsl[req].item(), qsl[req + 1].item()
+            sl = seq_lens[req].item()
+            for t in range(s, e):
+                cand = torch.randperm(sl)[: min(12, sl)].sort()[0]
+                topk[t, : cand.numel()] = cand.int().cuda()
+
+    out = ops.sparse_mla_fp16_rdna2(
+        q_nope,
+        q_pe,
+        kv_cache,
+        block_table,
+        qsl,
+        seq_lens,
+        topk,
+        attn_sink,
+        sm_scale,
+        sliding_window,
+        num_actual,
+    )
+    assert out.shape == (total_tokens, num_heads, 512)
+    assert (out[num_actual:] == 0).all()
+
+    # Exact PyTorch FP32 reference with learnable sink on all live tokens.
+    ref = torch.zeros_like(out)
+    for req in range(2):
+        s, e = qsl[req].item(), qsl[req + 1].item()
+        sl = seq_lens[req].item()
+        for t in range(s, e):
+            if sliding_window > 0:
+                pos = sl - (e - s) + (t - s)
+                lo = max(0, pos - sliding_window + 1)
+                idx = torch.arange(lo, pos + 1, device="cuda", dtype=torch.long)
+            else:
+                assert topk is not None
+                row_tk = topk[t]
+                idx = row_tk[(row_tk >= 0) & (row_tk < sl)].long()
+            phys_b = block_table[req, idx // block_size].long()
+            phys_o = (idx % block_size).long()
+            kv = kv_cache[phys_b, phys_o].float()  # [K_live, 576]
+            q_full = torch.cat([q_nope[t].float(), q_pe[t].float()], dim=-1)  # [H, 576]
+            logits = (q_full @ kv.t()) * sm_scale  # [H, K_live]
+            logits_sink = torch.cat([logits, attn_sink[:, None]], dim=-1)
+            probs = torch.softmax(logits_sink, dim=-1)[:, :-1]
+            v = kv[:, :512]
+            ref[t] = (probs @ v).to(torch.float16)
+
+    torch.testing.assert_close(out[:num_actual], ref[:num_actual], rtol=5e-3, atol=5e-3)
