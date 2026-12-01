@@ -30,9 +30,13 @@ from vllm.v1.hisparse.binding import (
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
+    KVCacheGroupRole,
     KVCacheSpec,
     MambaSpec,
     UniformTypeKVCacheSpecs,
+)
+from vllm.v1.kv_offload.layerwise_stream import (
+    allocate_layerwise_kv_caches,
 )
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.ubatch_utils import get_num_ubatches
@@ -316,6 +320,16 @@ def init_attn_backend(
                 elif hasattr(builder, "set_workspace_buffer"):
                     builder.set_workspace_buffer(attn_backend_workspace)
     attn_cg_support_info = get_attn_cg_support(attn_groups, vllm_config)
+    for gid, kv_group in enumerate(kv_cache_config.kv_cache_groups):
+        if kv_group.role == KVCacheGroupRole.LAYERWISE_HOST and kv_group.layer_names:
+            first_layer = attn_groups[gid] if gid < len(attn_groups) else ()
+            backend_name = (
+                first_layer[0].backend.__name__ if first_layer else "LayerwiseKVStream"
+            )
+            attn_cg_support_info = attn_cg_support_info.narrow(
+                AttentionCGSupport.NEVER, backend_name
+            )
+            break
     return attn_groups, attn_cg_support_info, kernel_block_sizes
 
 
@@ -423,6 +437,17 @@ def init_kv_cache(
                 device,
                 kernel_block_sizes,
                 vllm_config,
+                forward_context,
+                block_tables,
+                allocate=allocate,
+            )
+        elif kv_cache_config.layerwise_host_num_blocks is not None:
+            assert block_tables is not None
+            kv_caches, _ = allocate_layerwise_kv_caches(
+                kv_cache_config,
+                vllm_config,
+                device,
+                kernel_block_sizes,
                 forward_context,
                 block_tables,
                 allocate=allocate,

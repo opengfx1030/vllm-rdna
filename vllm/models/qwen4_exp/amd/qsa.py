@@ -771,48 +771,55 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         )
         if indexer_metadata.num_actual_tokens != num_tokens:
             raise RuntimeError("QSA main and side metadata token counts disagree")
-        selected, main_outputs = self.indexer(
-            hidden_states,
-            positions,
-            self.topk_indices_buffer[:num_tokens],
-            attn=self,
-            qkv=qkv,
-            slot_mapping=main_metadata.slot_mapping,
-            gate_out=gate,
-        )
-        if selected.shape != (
-            num_tokens,
-            self.indexer.output_width,
-        ):
-            raise RuntimeError("QSA indexer returned an invalid selection shape")
-        impl = self.impl
-        if main_outputs is None:
-            assert key is not None and value is not None
-            if impl.octave_fmt is not None:
-                flat = positions[0] if positions.dim() == 2 else positions
-                impl._octave_positions = flat.to(torch.int32)
-            impl.do_kv_cache_update(
-                self,
-                key,
-                value,
-                self.kv_cache,
-                main_metadata.slot_mapping,
+        layerwise_streamer = getattr(self, "_layerwise_streamer", None)
+        if layerwise_streamer is not None:
+            layerwise_streamer.before_layer(self.layer_name)
+        try:
+            selected, main_outputs = self.indexer(
+                hidden_states,
+                positions,
+                self.topk_indices_buffer[:num_tokens],
+                attn=self,
+                qkv=qkv,
+                slot_mapping=main_metadata.slot_mapping,
+                gate_out=gate,
             )
-        else:
-            query, _ = main_outputs
-            # The gate is applied to every row outside this op; padded rows
-            # must stay finite so they keep the zero output forward gives.
-            assert gate is not None
-            gate[num_tokens:].zero_()
-        assert query is not None
-        impl.forward(
-            self,
-            query,
-            self.kv_cache,
-            main_metadata,
-            output,
-            token_to_req=indexer_metadata.token_to_req,
-        )
+            if selected.shape != (
+                num_tokens,
+                self.indexer.output_width,
+            ):
+                raise RuntimeError("QSA indexer returned an invalid selection shape")
+            impl = self.impl
+            if main_outputs is None:
+                assert key is not None and value is not None
+                if impl.octave_fmt is not None:
+                    flat = positions[0] if positions.dim() == 2 else positions
+                    impl._octave_positions = flat.to(torch.int32)
+                impl.do_kv_cache_update(
+                    self,
+                    key,
+                    value,
+                    self.kv_cache,
+                    main_metadata.slot_mapping,
+                )
+            else:
+                query, _ = main_outputs
+                # The gate is applied to every row outside this op; padded rows
+                # must stay finite so they keep the zero output forward gives.
+                assert gate is not None
+                gate[num_tokens:].zero_()
+            assert query is not None
+            impl.forward(
+                self,
+                query,
+                self.kv_cache,
+                main_metadata,
+                output,
+                token_to_req=indexer_metadata.token_to_req,
+            )
+        finally:
+            if layerwise_streamer is not None:
+                layerwise_streamer.after_layer(self.layer_name)
 
     def forward(
         self,
@@ -928,7 +935,8 @@ direct_register_custom_op(
 )
 
 
-def qwen4_exp_qsa_prepare_with_output(
+@eager_break_during_capture
+def _qsa_prepare_with_output_eager(
     hidden_states: torch.Tensor,
     positions: torch.Tensor,
     qkv: torch.Tensor,
@@ -950,6 +958,20 @@ def qwen4_exp_qsa_prepare_with_output(
         output,
         qkv=qkv,
         gate=gate,
+    )
+
+
+def qwen4_exp_qsa_prepare_with_output(
+    hidden_states: torch.Tensor,
+    positions: torch.Tensor,
+    qkv: torch.Tensor,
+    output: torch.Tensor,
+    gate: torch.Tensor,
+    layer_name: LayerNameType,
+) -> None:
+    """Registered op; dispatches to the decorated break point during capture."""
+    _qsa_prepare_with_output_eager(
+        hidden_states, positions, qkv, output, gate, layer_name
     )
 
 

@@ -423,6 +423,10 @@ if TYPE_CHECKING:
     VLLM_WEIGHT_OFFLOADING_DISABLE_UVA: bool = False
     VLLM_RELOAD_MODE: Literal["layerwise", "direct"] = "layerwise"
     VLLM_KV_OFFLOAD_MAX_BATCH_DESCRIPTORS: int = 0
+    VLLM_KV_LAYERWISE_OFFLOAD: str = ""
+    VLLM_KV_LAYERWISE_OFFLOAD_HOST_GIB: float = 0.0
+    VLLM_KV_LAYERWISE_OFFLOAD_SLOTS: int = 2
+    VLLM_KV_LAYERWISE_OFFLOAD_STAGE_BLOCKS: int = 0
     VLLM_WSL2_ENABLE_PIN_MEMORY: bool = False
     VLLM_DISABLE_LOG_LOGO: bool = False
     VLLM_LORA_DISABLE_PDL: bool = False
@@ -2557,6 +2561,23 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # rocm 7.14/7.15 when batch copy is optimized; CUDA uncapped). Set >0 to override.
     "VLLM_KV_OFFLOAD_MAX_BATCH_DESCRIPTORS": lambda: int(
         os.getenv("VLLM_KV_OFFLOAD_MAX_BATCH_DESCRIPTORS", "0")
+    ),
+    # Lossless host-tiered layerwise ping-pong KV streaming for full-attention
+    # layers ("1" / "pingpong" enables; "" / "0" / "off" disables).
+    "VLLM_KV_LAYERWISE_OFFLOAD": lambda: os.getenv("VLLM_KV_LAYERWISE_OFFLOAD", ""),
+    # Host RAM budget in GiB per worker rank for offloaded full-attention KV
+    # pools (0.0 = auto-size from max_model_len, max_num_seqs, and host RAM).
+    "VLLM_KV_LAYERWISE_OFFLOAD_HOST_GIB": lambda: float(
+        os.getenv("VLLM_KV_LAYERWISE_OFFLOAD_HOST_GIB", "0.0")
+    ),
+    # Number of static GPU ping-pong staging slots per offloaded group (>= 2).
+    "VLLM_KV_LAYERWISE_OFFLOAD_SLOTS": lambda: int(
+        os.getenv("VLLM_KV_LAYERWISE_OFFLOAD_SLOTS", "2")
+    ),
+    # Optional explicit capacity (in blocks) per GPU ping-pong staging slot
+    # (0 = auto-size from max_model_len, max_num_seqs, and available GPU memory).
+    "VLLM_KV_LAYERWISE_OFFLOAD_STAGE_BLOCKS": lambda: int(
+        os.getenv("VLLM_KV_LAYERWISE_OFFLOAD_STAGE_BLOCKS", "0")
     ),
     # On WSL2 with a compatible kernel (>= 4.19.121), pinned memory is
     # supported but disabled by default due to a small performance regression.

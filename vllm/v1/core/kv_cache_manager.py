@@ -15,7 +15,10 @@ from vllm.v1.core.kv_cache_coordinator import (
 )
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock, KVCacheBlockCopy, trim_null_head
-from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    LayerwiseHostAttentionManager,
+    MambaManager,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     CrossAttentionSpec,
@@ -917,6 +920,32 @@ class KVCacheManager:
         ]
         retained_blocks = [block for pair in pending_copies for block in pair]
         return copies, retained_blocks
+
+    def take_layerwise_host_block_copies(
+        self,
+    ) -> tuple[
+        list[KVCacheBlockCopy],
+        list[tuple[LayerwiseHostAttentionManager, list[KVCacheBlock]]],
+    ]:
+        """Drain pending LayerwiseKVStream host CoW copies and retained blocks."""
+        copies: list[KVCacheBlockCopy] = []
+        retained_by_mgr: list[
+            tuple[LayerwiseHostAttentionManager, list[KVCacheBlock]]
+        ] = []
+        for mgr in self.coordinator.single_type_managers:
+            if isinstance(mgr, LayerwiseHostAttentionManager):
+                pairs = mgr.take_host_cow_copies()
+                if pairs:
+                    copies.extend(
+                        KVCacheBlockCopy(
+                            src_block_id=src.block_id, dst_block_id=dst.block_id
+                        )
+                        for src, dst in pairs
+                    )
+                    retained_by_mgr.append(
+                        (mgr, [blk for pair in pairs for blk in pair])
+                    )
+        return copies, retained_by_mgr
 
     def take_boundary_state_offloads(
         self,

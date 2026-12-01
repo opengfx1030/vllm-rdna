@@ -615,6 +615,7 @@ class Scheduler(SchedulerInterface):
         # FIFO of (fence_seq, blocks): blocks become safe to free once
         # processed_step_seq >= fence_seq.
         self.deferred_frees: deque[tuple[int, list[KVCacheBlock]]] = deque()
+        self.deferred_host_frees: deque[tuple[int, Any, list[KVCacheBlock]]] = deque()
         # Request id -> (fence_seq, num_external_tokens, connector prefix cache
         # queries, hits): async KV loads started once processed_step_seq >=
         # fence_seq.
@@ -2059,6 +2060,20 @@ class Scheduler(SchedulerInterface):
             # have run.
             self._free_cow_retained_blocks(cow_retained_blocks, self.sched_step_seq + 1)
         pending_kv_cache_block_copies = kv_cache_block_copies or None
+        host_cow_copies, host_cow_retained_by_mgr = (
+            self.kv_cache_manager.take_layerwise_host_block_copies()
+        )
+        if host_cow_copies:
+            for mgr, retained in host_cow_retained_by_mgr:
+                if not self.defer_block_free or (
+                    self.sched_step_seq + 1 <= self.processed_step_seq
+                ):
+                    mgr.block_pool.free_blocks(retained)
+                else:
+                    self.deferred_host_frees.append(
+                        (self.sched_step_seq + 1, mgr, retained[::-1])
+                    )
+        pending_layerwise_host_block_copies = host_cow_copies or None
 
         # Dynamic speculative decoding: compute optimal K
         num_spec_tokens_to_schedule = self.num_spec_tokens
@@ -2122,6 +2137,7 @@ class Scheduler(SchedulerInterface):
             new_block_ids_to_zero=self._get_new_block_ids_to_zero(),
             has_sync_kv_loads=has_sync_kv_loads,
             kv_cache_block_copies=pending_kv_cache_block_copies,
+            layerwise_host_block_copies=pending_layerwise_host_block_copies,
             kv_connector_block_state=kv_connector_block_state,
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
             skip_drafts=not drafts_needed,
@@ -3604,6 +3620,12 @@ class Scheduler(SchedulerInterface):
             _, blocks = self.deferred_frees.popleft()
             # Free in reverse order so that the tail blocks are evicted first.
             self.kv_cache_manager.block_pool.free_blocks(reversed(blocks))
+        while self.deferred_host_frees:
+            fence, _, _ = self.deferred_host_frees[0]
+            if fence > self.processed_step_seq:
+                break
+            _, mgr, blocks = self.deferred_host_frees.popleft()
+            mgr.block_pool.free_blocks(reversed(blocks))
 
     def _drain_deferred_loads(self) -> None:
         """Start deferred async loads whose fence step has completed."""

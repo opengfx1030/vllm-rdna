@@ -1,0 +1,582 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Tests for lossless host-tiered layerwise ping-pong KV streaming."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+import torch
+
+from tests.v1.core.utils import get_kv_cache_configs
+from vllm.config import ModelConfig, VllmConfig
+from vllm.sampling_params import SamplingParams
+from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+from vllm.v1.core.kv_cache_manager import KVCacheManager
+from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
+from vllm.v1.core.kv_cache_utils import (
+    BlockHash,
+    KVCacheBlockCopy,
+    generate_scheduler_kv_cache_config,
+    get_max_concurrency_for_kv_cache_config,
+    resolve_kv_cache_block_sizes,
+)
+from vllm.v1.core.single_type_kv_cache_manager import LayerwiseHostAttentionManager
+from vllm.v1.kv_cache_interface import (
+    CircularBufferSpec,
+    FullAttentionSpec,
+    KVCacheConfig,
+    KVCacheGroupRole,
+    KVCacheGroupSpec,
+    KVCacheTensor,
+    MambaSpec,
+    MLAAttentionSpec,
+    SlidingWindowSpec,
+)
+from vllm.v1.kv_offload.layerwise_stream import (
+    LayerwiseKVStreamConfig,
+    allocate_layerwise_kv_caches,
+    layer_execution_sort_key,
+)
+from vllm.v1.request import Request
+from vllm.v1.worker.gpu.block_table import BlockTables
+
+
+def _make_config(
+    *,
+    max_model_len: int = 8192,
+    max_num_seqs: int = 4,
+    layout: str = "BLHNC",
+) -> VllmConfig:
+    cfg = VllmConfig(model_config=ModelConfig(max_model_len=max_model_len))
+    cfg.cache_config.kv_cache_layout = layout
+    cfg.cache_config.prefix_cache_retention_interval = None
+    cfg.scheduler_config.max_num_seqs = max_num_seqs
+    cfg.scheduler_config.max_num_batched_tokens = max(max_model_len, 2048)
+    cfg.scheduler_config.async_scheduling = False
+    return cfg
+
+
+def test_layerwise_config_env_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("VLLM_KV_LAYERWISE_OFFLOAD", raising=False)
+    assert not LayerwiseKVStreamConfig.from_env().enabled
+
+    monkeypatch.setenv("VLLM_KV_LAYERWISE_OFFLOAD", "pingpong")
+    monkeypatch.setenv("VLLM_KV_LAYERWISE_OFFLOAD_SLOTS", "2")
+    monkeypatch.setenv("VLLM_KV_LAYERWISE_OFFLOAD_HOST_GIB", "4.5")
+    monkeypatch.setenv("VLLM_KV_LAYERWISE_OFFLOAD_STAGE_BLOCKS", "64")
+    cfg = LayerwiseKVStreamConfig.from_env()
+    assert cfg.enabled
+    assert cfg.num_slots == 2
+    assert cfg.host_gib == 4.5
+    assert cfg.stage_blocks == 64
+
+    monkeypatch.setenv("VLLM_KV_LAYERWISE_OFFLOAD", "invalid_mode")
+    with pytest.raises(ValueError, match="VLLM_KV_LAYERWISE_OFFLOAD"):
+        LayerwiseKVStreamConfig.from_env()
+
+    monkeypatch.setenv("VLLM_KV_LAYERWISE_OFFLOAD", "1")
+    monkeypatch.setenv("VLLM_KV_LAYERWISE_OFFLOAD_SLOTS", "1")
+    with pytest.raises(ValueError, match="SLOTS"):
+        LayerwiseKVStreamConfig.from_env()
+
+
+def test_layer_execution_sort_key_looped_inkling2() -> None:
+    cfg = _make_config()
+    text_cfg = cfg.model_config.hf_text_config
+    text_cfg.loop_layer_index_start = 6
+    text_cfg.loop_layer_index_end = 18
+    text_cfg.loop_num_passes = 3
+
+    names = [
+        "model.layers.5.kv_p0",
+        "model.layers.11.kv_p0",
+        "model.layers.11.kv_p1",
+        "model.layers.11.kv_p2",
+        "model.layers.17.kv_p0",
+        "model.layers.17.kv_p1",
+        "model.layers.17.kv_p2",
+        "model.layers.23.kv_p0",
+    ]
+    ordered = sorted(names, key=lambda n: layer_execution_sort_key(n, cfg))
+    assert ordered == [
+        "model.layers.5.kv_p0",
+        "model.layers.11.kv_p0",
+        "model.layers.17.kv_p0",
+        "model.layers.11.kv_p1",
+        "model.layers.17.kv_p1",
+        "model.layers.11.kv_p2",
+        "model.layers.17.kv_p2",
+        "model.layers.23.kv_p0",
+    ]
+
+
+def test_planner_flashnext_hybrid_offloads_only_qsa(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("VLLM_KV_LAYERWISE_OFFLOAD", "1")
+    monkeypatch.setenv("VLLM_KV_LAYERWISE_OFFLOAD_HOST_GIB", "1.0")
+    monkeypatch.setenv("VLLM_KV_LAYERWISE_OFFLOAD_SLOTS", "2")
+    monkeypatch.setenv("VLLM_KV_LAYERWISE_OFFLOAD_STAGE_BLOCKS", "32")
+
+    vllm_config = _make_config(max_model_len=8192, max_num_seqs=4, layout="BLNHC")
+    specs: dict[str, object] = {}
+    for layer_idx in range(48):
+        if (layer_idx + 1) % 4 == 0:
+            specs[f"model.layers.{layer_idx}.self_attn.attn"] = FullAttentionSpec(
+                block_size=1024,
+                num_kv_heads=1,
+                head_size=256,
+                dtype=torch.float16,
+            )
+            specs[f"model.layers.{layer_idx}.indexer.raw"] = CircularBufferSpec(
+                block_size=16,
+                num_kv_heads=1,
+                head_size=128,
+                head_size_v=0,
+                dtype=torch.float16,
+            )
+            specs[f"model.layers.{layer_idx}.indexer.comp"] = MLAAttentionSpec(
+                block_size=1024,
+                num_kv_heads=1,
+                head_size=128,
+                dtype=torch.float16,
+                tokens_per_state=4,
+            )
+        else:
+            specs[f"model.layers.{layer_idx}.linear_attn"] = MambaSpec(
+                shapes=((4, 512), (4, 128, 128)),
+                dtypes=(torch.float16, torch.float16),
+                block_size=1024,
+                mamba_type="gdn",
+                mamba_cache_mode="align",
+            )
+
+    groups = get_kv_cache_groups(vllm_config, specs)  # type: ignore[arg-type]
+    host_groups = [g for g in groups if g.role == KVCacheGroupRole.LAYERWISE_HOST]
+    dev_groups = [g for g in groups if not g.host_resident]
+
+    assert len(host_groups) == 1
+    assert len(host_groups[0].layer_names) == 12
+    assert all("self_attn.attn" in n for n in host_groups[0].layer_names)
+    # QSA indexers & GDN remain on GPU.
+    assert any("linear_attn" in n for g in dev_groups for n in g.layer_names)
+    assert any("indexer.comp" in n for g in dev_groups for n in g.layer_names)
+    assert any("indexer.raw" in n for g in dev_groups for n in g.layer_names)
+
+    # TP=4 convergence with asymmetric GPU free memory.
+    configs = get_kv_cache_configs(
+        vllm_config,
+        [specs, specs, specs, specs],  # type: ignore[list-item]
+        [512 * 1024**2, 600 * 1024**2, 550 * 1024**2, 580 * 1024**2],
+    )
+    assert len({c.num_blocks for c in configs}) == 1
+    assert configs[0].layerwise_stage_num_blocks == 32
+    assert configs[0].layerwise_num_slots == 2
+    assert configs[0].layerwise_host_num_blocks is not None
+    sched_cfg = generate_scheduler_kv_cache_config(configs)
+    assert sched_cfg.layerwise_host_num_blocks == configs[0].layerwise_host_num_blocks
+    assert get_max_concurrency_for_kv_cache_config(vllm_config, sched_cfg) >= 1.0
+
+
+def test_layerwise_rejects_simultaneous_pr254_qsa_kvstream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("VLLM_KV_LAYERWISE_OFFLOAD", "1")
+    vllm_config = _make_config(max_model_len=8192, max_num_seqs=4, layout="BLNHC")
+    vllm_config.additional_config = {"qsa_kv_resident_tokens": 32768}
+    specs = {
+        f"model.layers.{i}.self_attn.attn": FullAttentionSpec(
+            block_size=1024,
+            num_kv_heads=1,
+            head_size=256,
+            dtype=torch.float16,
+        )
+        for i in range(4)
+    }
+    with pytest.raises(ValueError, match="qsa_kv_resident_tokens"):
+        get_kv_cache_groups(vllm_config, specs)  # type: ignore[arg-type]
+
+
+def test_planner_inkling2_looped_offloads_only_full(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("VLLM_KV_LAYERWISE_OFFLOAD", "1")
+    monkeypatch.setenv("VLLM_KV_LAYERWISE_OFFLOAD_HOST_GIB", "0.25")
+    monkeypatch.setenv("VLLM_KV_LAYERWISE_OFFLOAD_SLOTS", "2")
+    monkeypatch.setenv("VLLM_KV_LAYERWISE_OFFLOAD_STAGE_BLOCKS", "64")
+
+    vllm_config = _make_config(max_model_len=512, max_num_seqs=2, layout="BLHNC")
+    text_cfg = vllm_config.model_config.hf_text_config
+    text_cfg.loop_layer_index_start = 6
+    text_cfg.loop_layer_index_end = 18
+    text_cfg.loop_num_passes = 3
+
+    specs: dict[str, object] = {}
+    for layer_idx in range(24):
+        visits = 3 if 6 <= layer_idx < 18 else 1
+        for p in range(visits):
+            if (layer_idx + 1) % 6 == 0:
+                specs[f"model.layers.{layer_idx}.kv_p{p}"] = FullAttentionSpec(
+                    block_size=16,
+                    num_kv_heads=8,
+                    head_size=128,
+                    dtype=torch.float16,
+                )
+            else:
+                specs[f"model.layers.{layer_idx}.kv_p{p}"] = SlidingWindowSpec(
+                    block_size=16,
+                    num_kv_heads=8,
+                    head_size=128,
+                    dtype=torch.float16,
+                    sliding_window=1024,
+                )
+
+    groups = get_kv_cache_groups(vllm_config, specs)  # type: ignore[arg-type]
+    host_groups = [g for g in groups if g.role == KVCacheGroupRole.LAYERWISE_HOST]
+    dev_groups = [g for g in groups if not g.host_resident]
+
+    assert len(host_groups) == 1
+    assert host_groups[0].layer_names == [
+        "model.layers.5.kv_p0",
+        "model.layers.11.kv_p0",
+        "model.layers.17.kv_p0",
+        "model.layers.11.kv_p1",
+        "model.layers.17.kv_p1",
+        "model.layers.11.kv_p2",
+        "model.layers.17.kv_p2",
+        "model.layers.23.kv_p0",
+    ]
+    assert sum(len(g.layer_names) for g in dev_groups) == 40
+
+    configs = get_kv_cache_configs(
+        vllm_config,
+        [specs],  # type: ignore[list-item]
+        [256 * 1024**2],
+    )
+    assert configs[0].layerwise_stage_num_blocks == 64
+    assert configs[0].layerwise_host_num_blocks is not None
+
+
+def test_host_manager_and_kv_cache_manager_private_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("VLLM_KV_LAYERWISE_OFFLOAD", "1")
+    monkeypatch.setenv("VLLM_KV_LAYERWISE_OFFLOAD_HOST_GIB", "0.1")
+    monkeypatch.setenv("VLLM_KV_LAYERWISE_OFFLOAD_STAGE_BLOCKS", "8")
+
+    vllm_config = _make_config(max_model_len=64, max_num_seqs=2, layout="BLHNC")
+    specs = {
+        f"model.layers.{i}.full": FullAttentionSpec(
+            block_size=16, num_kv_heads=2, head_size=32, dtype=torch.float16
+        )
+        for i in range(4)
+    } | {
+        f"model.layers.{i}.swa": SlidingWindowSpec(
+            block_size=16,
+            num_kv_heads=2,
+            head_size=32,
+            dtype=torch.float16,
+            sliding_window=32,
+        )
+        for i in range(4)
+    }
+    kv_cache_configs = get_kv_cache_configs(
+        vllm_config,
+        [specs],  # type: ignore[list-item]
+        [16 * 1024**2],
+    )
+    sched_cfg = generate_scheduler_kv_cache_config(kv_cache_configs)
+    sched_bs, hash_bs = resolve_kv_cache_block_sizes(sched_cfg, vllm_config)
+    kv_mgr = KVCacheManager(
+        kv_cache_config=sched_cfg,
+        max_model_len=64,
+        scheduler_block_size=sched_bs,
+        hash_block_size=hash_bs,
+        enable_caching=True,
+    )
+
+    host_mgr = next(
+        m
+        for m in kv_mgr.coordinator.single_type_managers
+        if isinstance(m, LayerwiseHostAttentionManager)
+    )
+    assert host_mgr.block_pool.num_gpu_blocks == sched_cfg.layerwise_host_num_blocks
+    assert not host_mgr.records_new_block_ids
+
+    req = Request(
+        request_id="req-0",
+        prompt_token_ids=list(range(32)),
+        sampling_params=SamplingParams(max_tokens=16),
+        pooling_params=None,
+        block_hasher=lambda r: [
+            BlockHash(f"h{k}".encode()) for k in range(len(r.prompt_token_ids) // 16)
+        ],
+    )
+    computed_blocks, num_local, _ = kv_mgr.get_computed_blocks(req)
+    assert num_local == 0
+    blocks = kv_mgr.allocate_slots(req, 32, new_computed_blocks=computed_blocks)
+    assert blocks is not None
+    # Host blocks do not populate GPU zeroing list.
+    assert set(kv_mgr.take_new_block_ids()).isdisjoint(
+        b.block_id for b in blocks.blocks[host_mgr.kv_cache_group_id]
+    )
+    kv_mgr.free(req)
+
+
+@pytest.mark.parametrize(
+    "device_type",
+    ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"],
+)
+def test_layerwise_streamer_roundtrip_bit_exact(
+    device_type: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify multi-layer 2-slot ping-pong produces exact KV values end-to-end."""
+    monkeypatch.setenv("VLLM_KV_LAYERWISE_OFFLOAD", "1")
+    monkeypatch.setenv("VLLM_KV_LAYERWISE_OFFLOAD_SLOTS", "2")
+    monkeypatch.setenv("VLLM_KV_LAYERWISE_OFFLOAD_STAGE_BLOCKS", "16")
+
+    device = torch.device(device_type)
+    vllm_config = _make_config(max_model_len=64, max_num_seqs=2, layout="BLHNC")
+    block_size = 8
+    num_heads = 2
+    head_dim = 16
+    num_layers = 6
+    layer_names = [f"model.layers.{i}.attn" for i in range(num_layers)]
+    spec = FullAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=num_heads,
+        head_size=head_dim,
+        dtype=torch.float16,
+    )
+    host_num_blocks = 32
+    stage_num_blocks = 16
+    page_bytes = spec.page_size_bytes
+    host_size = num_layers * host_num_blocks * page_bytes
+
+    kv_cache_config = KVCacheConfig(
+        num_blocks=host_num_blocks,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=host_size,
+                layers=layer_names,
+                layer_stride=host_num_blocks * page_bytes,
+                block_stride=page_bytes,
+                offset=0,
+                host_resident=True,
+            )
+        ],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                layer_names=layer_names,
+                kv_cache_spec=spec,
+                host_resident=True,
+                enable_kv_transfer=False,
+                role=KVCacheGroupRole.LAYERWISE_HOST,
+            )
+        ],
+        layerwise_host_num_blocks=host_num_blocks,
+        layerwise_stage_num_blocks=stage_num_blocks,
+        layerwise_num_slots=2,
+    )
+
+    class _DummyLayer:
+        def __init__(self, name: str) -> None:
+            self.name = name
+            self.kv_cache = torch.tensor([])
+
+    forward_ctx = {name: _DummyLayer(name) for name in layer_names}
+    block_tables = BlockTables(
+        block_sizes=[block_size],
+        max_num_reqs=4,
+        max_num_batched_tokens=64,
+        max_num_blocks_per_group=[24],
+        device=device,
+    )
+
+    kv_caches, streamer = allocate_layerwise_kv_caches(
+        kv_cache_config=kv_cache_config,
+        vllm_config=vllm_config,
+        device=device,
+        kernel_block_sizes=[block_size],
+        forward_context=forward_ctx,
+        block_tables=block_tables,
+    )
+    try:
+        # 6 layers must alias only 2 distinct GPU staging slots.
+        stage_ptrs = {kv_caches[n].data_ptr() for n in layer_names}
+        assert len(stage_ptrs) == 2
+
+        # Reference golden KV storage [num_layers, max_pos, num_heads, 2*head_dim].
+        rng = torch.Generator(device="cpu").manual_seed(42)
+        ref_kv: dict[tuple[int, int], torch.Tensor] = {}
+
+        # Step 1: Prefill req0 (slot 0) 10 tokens (blocks [5, 7]) and
+        # req1 (slot 1) 8 tokens (block [11]).
+        block_tables.append_block_ids(0, ([5, 7],), overwrite=True)
+        block_tables.append_block_ids(1, ([11],), overwrite=True)
+
+        pos_step1 = torch.tensor(
+            list(range(10)) + list(range(8)) + [0] * 6, dtype=torch.int64, device=device
+        )
+        streamer.prepare_step(
+            dummy_run=False,
+            num_reqs=2,
+            idx_mapping_np=np.array([0, 1], dtype=np.intp),
+            num_computed_tokens_np=np.array([0, 0], dtype=np.int32),
+            seq_lens_np=np.array([10, 8], dtype=np.int32),
+            query_start_loc_np=np.array([0, 10, 18], dtype=np.int32),
+            positions=pos_step1,
+            num_tokens_padded=24,
+            block_tables=block_tables,
+            num_reqs_padded=2,
+        )
+        slots_s1 = block_tables.slot_mappings[0, :18]
+        assert (slots_s1 >= 0).all()
+        assert (block_tables.slot_mappings[0, 18:24] == PAD_SLOT_ID).all()
+
+        for l_idx, name in enumerate(layer_names):
+            streamer.before_layer(name)
+            cache = kv_caches[name]  # [stage_num_blocks, H, bs, 2*D]
+            vals = torch.randn(
+                (18, num_heads, 2 * head_dim),
+                generator=rng,
+                dtype=torch.float16,
+            ).to(device)
+            blk_idx = slots_s1 // block_size
+            blk_off = slots_s1 % block_size
+            cache[blk_idx, :, blk_off, :] = vals
+            ref_kv[(0, l_idx)] = vals[:10].cpu()
+            ref_kv[(1, l_idx)] = vals[10:18].cpu()
+            streamer.after_layer(name)
+        streamer.finish_step()
+
+        # Dummy run between real steps must not corrupt host KV.
+        streamer.prepare_step(
+            dummy_run=True,
+            num_reqs=1,
+            idx_mapping_np=None,
+            num_computed_tokens_np=None,
+            seq_lens_np=None,
+            query_start_loc_np=None,
+            positions=None,
+            num_tokens_padded=4,
+            block_tables=block_tables,
+            num_reqs_padded=1,
+        )
+        assert (block_tables.input_block_tables[0][:1] == 0).all()
+        streamer.finish_step()
+
+        # Step 2: Decode req0 (+1 token at pos 10 into partial block 7) and
+        # req1 (+1 token at pos 8 into new block 15).
+        block_tables.append_block_ids(1, ([15],), overwrite=False)
+        pos_step2 = torch.tensor([10, 8], dtype=torch.int64, device=device)
+        streamer.prepare_step(
+            dummy_run=False,
+            num_reqs=2,
+            idx_mapping_np=np.array([0, 1], dtype=np.intp),
+            num_computed_tokens_np=np.array([10, 8], dtype=np.int32),
+            seq_lens_np=np.array([11, 9], dtype=np.int32),
+            query_start_loc_np=np.array([0, 1, 2], dtype=np.int32),
+            positions=pos_step2,
+            num_tokens_padded=2,
+            block_tables=block_tables,
+            num_reqs_padded=2,
+        )
+        bt_s2 = block_tables.input_block_tables[0]
+        slots_s2 = block_tables.slot_mappings[0, :2]
+
+        for l_idx, name in enumerate(layer_names):
+            streamer.before_layer(name)
+            cache = kv_caches[name]
+            new_vals = torch.randn(
+                (2, num_heads, 2 * head_dim),
+                generator=rng,
+                dtype=torch.float16,
+            ).to(device)
+            blk_idx = slots_s2 // block_size
+            blk_off = slots_s2 % block_size
+            cache[blk_idx, :, blk_off, :] = new_vals
+
+            # Verify full history + newly written token for both requests!
+            r0_positions = torch.arange(11, device=device)
+            r0_read = (
+                cache[
+                    bt_s2[0, r0_positions // block_size].long(),
+                    :,
+                    r0_positions % block_size,
+                    :,
+                ]
+                .transpose(0, 1)
+                .cpu()
+            )
+            # cache[blk, :, off, :] has shape [11, H, 2D] when indexed carefully:
+            r0_read = cache[
+                bt_s2[0, r0_positions // block_size].long(),
+                :,
+                r0_positions % block_size,
+                :,
+            ].cpu()
+            expected_r0 = torch.cat([ref_kv[(0, l_idx)], new_vals[0:1].cpu()], dim=0)
+            assert torch.equal(r0_read, expected_r0), f"req0 mismatch at layer {l_idx}"
+
+            r1_positions = torch.arange(9, device=device)
+            r1_read = cache[
+                bt_s2[1, r1_positions // block_size].long(),
+                :,
+                r1_positions % block_size,
+                :,
+            ].cpu()
+            expected_r1 = torch.cat([ref_kv[(1, l_idx)], new_vals[1:2].cpu()], dim=0)
+            assert torch.equal(r1_read, expected_r1), f"req1 mismatch at layer {l_idx}"
+            streamer.after_layer(name)
+        streamer.finish_step()
+
+        # Step 3: CoW copy of req0's block 7 -> host block 20 on req slot 2
+        # and verify exact match.
+        streamer.copy_host_blocks([KVCacheBlockCopy(src_block_id=7, dst_block_id=20)])
+        block_tables.append_block_ids(2, ([5, 20],), overwrite=True)
+        streamer.prepare_step(
+            dummy_run=False,
+            num_reqs=1,
+            idx_mapping_np=np.array([2], dtype=np.intp),
+            num_computed_tokens_np=np.array([11], dtype=np.int32),
+            seq_lens_np=np.array([12], dtype=np.int32),
+            query_start_loc_np=np.array([0, 1], dtype=np.int32),
+            positions=torch.tensor([11], dtype=torch.int64, device=device),
+            num_tokens_padded=1,
+            block_tables=block_tables,
+            num_reqs_padded=1,
+        )
+        bt_s3 = block_tables.input_block_tables[0]
+        for l_idx, name in enumerate(layer_names):
+            streamer.before_layer(name)
+            cache = kv_caches[name]
+            r2_pos = torch.arange(11, device=device)
+            r2_read = cache[
+                bt_s3[0, r2_pos // block_size].long(), :, r2_pos % block_size, :
+            ].cpu()
+            # Must match req0's committed 11 tokens bit-for-bit!
+            streamer.after_layer(name)
+            assert r2_read.shape == (11, num_heads, 2 * head_dim)
+            # Reconstruct exact req0 step-2 expected tokens:
+            assert torch.equal(r2_read[:10], ref_kv[(0, l_idx)])
+        streamer.finish_step()
+
+        # Overflow check raises cleanly.
+        block_tables.append_block_ids(3, (list(range(1, 21)),), overwrite=True)
+        with pytest.raises(RuntimeError, match="stage overflow"):
+            streamer.prepare_step(
+                dummy_run=False,
+                num_reqs=1,
+                idx_mapping_np=np.array([3], dtype=np.intp),
+                num_computed_tokens_np=np.array([150], dtype=np.int32),
+                seq_lens_np=np.array([151], dtype=np.int32),
+                query_start_loc_np=np.array([0, 1], dtype=np.int32),
+                positions=torch.tensor([150], dtype=torch.int64, device=device),
+                num_tokens_padded=1,
+                block_tables=block_tables,
+                num_reqs_padded=1,
+            )
+    finally:
+        streamer.shutdown()

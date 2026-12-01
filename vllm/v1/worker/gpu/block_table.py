@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Iterable
+from typing import Any
 
 import torch
 
@@ -97,8 +98,12 @@ class BlockTables:
             dtype=torch.int64,
             device=self.device,
         )
+        self._layerwise_streamer: Any | None = None
 
         self.init_block_table_layout_tensors()
+
+    def set_layerwise_streamer(self, streamer: Any | None) -> None:
+        self._layerwise_streamer = streamer
 
     def _make_ptr_tensor(self, x: Iterable[torch.Tensor]) -> torch.Tensor:
         # NOTE(woosuk): Use uint64 instead of int64 to cover all possible addresses.
@@ -134,9 +139,17 @@ class BlockTables:
     ) -> None:
         for i in range(self.num_kv_cache_groups):
             start = self.num_blocks.np[i, req_index] if not overwrite else 0
-            block_ids = new_block_ids[i]
+            raw_block_ids = new_block_ids[i]
+            block_ids = raw_block_ids
             if self.redirect_writes_to_null_block:
-                block_ids = [0] * len(block_ids)
+                raw_block_ids = [0] * len(block_ids)
+                block_ids = raw_block_ids
+            if self._layerwise_streamer is not None and (
+                self._layerwise_streamer.handles_group(i)
+            ):
+                self._layerwise_streamer.on_append_block_ids(
+                    i, req_index, raw_block_ids, overwrite
+                )
             end = start + len(block_ids)
             row_capacity = self.block_tables[i].gpu.shape[1]
             if end > row_capacity:
