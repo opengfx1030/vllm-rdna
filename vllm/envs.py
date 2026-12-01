@@ -417,6 +417,11 @@ if TYPE_CHECKING:
     # leapquant): a GDN page keeps its natural size and one KV-cache group holds
     # as many GDN layers as one block fits, so a request holds fewer block tables.
     VLLM_RDNA_GDN_LEAPQUANT_PACK: bool = False
+    VLLM_RDNA_DECODE_STALL_MS: float = 0.0
+    VLLM_RDNA_DECODE_SHARE: float = 0.0
+    VLLM_DECODE_STALL_MAX_OVERHEAD: float | None = None
+    VLLM_DECODE_STALL_FIT_ALL: bool | None = None
+    VLLM_RDNA2_W4A8_MOE_MIN_TOKENS: int = 512
     VLLM_LOG_MODEL_INSPECTION: bool = False
     VLLM_DEBUG_MFU_METRICS: bool = False
     VLLM_WEIGHT_OFFLOADING_DISABLE_PIN_MEMORY: bool = False
@@ -2528,6 +2533,26 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_RDNA_GDN_LEAPQUANT_PACK": lambda: (
         os.getenv("VLLM_RDNA_GDN_LEAPQUANT_PACK", "0") == "1"
     ),
+    "VLLM_RDNA_DECODE_STALL_MS": lambda: float(
+        os.getenv("VLLM_RDNA_DECODE_STALL_MS", "0") or "0"
+    ),
+    "VLLM_RDNA_DECODE_SHARE": lambda: float(
+        os.getenv("VLLM_RDNA_DECODE_SHARE", "0") or "0"
+    ),
+    "VLLM_DECODE_STALL_MAX_OVERHEAD": lambda: (
+        float(v)
+        if (v := os.getenv("VLLM_DECODE_STALL_MAX_OVERHEAD", "").strip())
+        else None
+    ),
+    "VLLM_DECODE_STALL_FIT_ALL": lambda: (
+        True
+        if (v := os.getenv("VLLM_DECODE_STALL_FIT_ALL", "").strip().lower())
+        in ("1", "true")
+        else (False if v in ("0", "false") else None)
+    ),
+    "VLLM_RDNA2_W4A8_MOE_MIN_TOKENS": lambda: int(
+        os.getenv("VLLM_RDNA2_W4A8_MOE_MIN_TOKENS", "512") or "512"
+    ),
     # Log model inspection after loading.
     # If enabled, logs a transformers-style hierarchical view of the model
     # with quantization methods and attention backends.
@@ -2835,6 +2860,13 @@ def compile_factors() -> dict[str, object]:
         # LeapQuant page packing changes the KV-cache page layout, not the
         # compiled graph (same reason replayssm_state_dtype is not hashed).
         "VLLM_RDNA_GDN_LEAPQUANT_PACK",
+        # Scheduling-only and runtime-dispatched MoE threshold knobs do not
+        # affect the compiled computation graph.
+        "VLLM_RDNA_DECODE_STALL_MS",
+        "VLLM_RDNA_DECODE_SHARE",
+        "VLLM_DECODE_STALL_MAX_OVERHEAD",
+        "VLLM_DECODE_STALL_FIT_ALL",
+        "VLLM_RDNA2_W4A8_MOE_MIN_TOKENS",
         "VLLM_REQUEST_BODY_LOG_LEVEL",
     }
 

@@ -572,7 +572,8 @@ def _get_hc_quant_scratch(
         y_i8 = torch.empty((m, dim), dtype=torch.int8, device=device)
         y_sc = torch.empty((m,), dtype=torch.float32, device=device)
         y_base = torch.empty((m,), dtype=torch.float32, device=device)
-        _HC_QUANT_SCRATCH[idx] = (y_i8, y_sc, y_base)
+        if not torch.cuda.is_current_stream_capturing():
+            _HC_QUANT_SCRATCH[idx] = (y_i8, y_sc, y_base)
         return y_i8, y_sc, y_base
     return buf[0][:m], buf[1][:m], buf[2][:m]
 

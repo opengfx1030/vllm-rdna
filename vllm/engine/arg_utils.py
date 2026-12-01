@@ -719,6 +719,8 @@ class EngineArgs:
     prefill_schedule_interval: int = SchedulerConfig.prefill_schedule_interval
     decode_stall_budget_ms: float | None = SchedulerConfig.decode_stall_budget_ms
     decode_time_share: float = SchedulerConfig.decode_time_share
+    decode_stall_max_overhead: float | None = SchedulerConfig.decode_stall_max_overhead
+    decode_stall_fit_all: bool | None = SchedulerConfig.decode_stall_fit_all
     cache_aware_admission_window: int = SchedulerConfig.cache_aware_admission_window
     cache_aware_admission_threshold: float = (
         SchedulerConfig.cache_aware_admission_threshold
@@ -1841,6 +1843,14 @@ class EngineArgs:
             "--decode-time-share", **scheduler_kwargs["decode_time_share"]
         )
         scheduler_group.add_argument(
+            "--decode-stall-max-overhead",
+            **scheduler_kwargs["decode_stall_max_overhead"],
+        )
+        scheduler_group.add_argument(
+            "--decode-stall-fit-all",
+            **scheduler_kwargs["decode_stall_fit_all"],
+        )
+        scheduler_group.add_argument(
             "--cache-aware-admission-window",
             **scheduler_kwargs["cache_aware_admission_window"],
         )
@@ -2729,6 +2739,8 @@ class EngineArgs:
             prefill_schedule_interval=self.prefill_schedule_interval,
             decode_stall_budget_ms=self.decode_stall_budget_ms,
             decode_time_share=self.decode_time_share,
+            decode_stall_max_overhead=self.decode_stall_max_overhead,
+            decode_stall_fit_all=self.decode_stall_fit_all,
             cache_aware_admission_window=self.cache_aware_admission_window,
             cache_aware_admission_threshold=self.cache_aware_admission_threshold,
             disable_hybrid_kv_cache_manager=self.disable_hybrid_kv_cache_manager,
