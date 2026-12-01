@@ -403,63 +403,83 @@ every arm.
 
 ### Flash-Next W8A8 MTP4 (`flashnext-w8a8-mtp4`, 2026-12-01, 4× V620)
 
-With the W8A8 prefill kernels and `MixedStepController` improvements (default
-`max_overhead=0.0`, async in-flight provisional debt, bounded Bresenham carry,
-single-bucket upward probe, and 1-token-left reverse capping), the Flash-Next
-trade-off improves substantially. Measured mixed-step durations at 6 decoders
-(`MTP=4`, baseline ITL p50 `~92.5 ms`): pure decode `92.5 ms`, `256` tokens
-`157.6 ms`, `384` tokens `179–185 ms`, **`512` tokens `193.6 ms`** (efficiency
-knee), `1024` tokens `298.6 ms`.
+With the W8A8 prefill kernels, native HIP replacements for all runtime Triton
+kernels (`gather_initial_states`, `scatter_states`, `mamba_align_block_table`,
+`causal_conv1d_fwd/update`, `ple_ngram_ids/gate/conv`,
+`fused_qk_rmsnorm_rope_gate`, `mono_qsa_mqa`, `spec_resample` with
+`skip_masked_vocab_blocks`), `VLLM_RDNA2_W4A8_MOE_MIN_TOKENS=128`, fixed
+`PIECEWISE` mixed-step CUDA graphs (`CG_SIZES='[5,10,20,40,192,256,320,448,576]'`),
+and concurrency-adaptive `MixedStepController` (`_effective_budget_s` scales
+from live pure-decode step duration `_decode_s` up to `budget_s`, plus 1-rung
+upward cliff guard):
 
-Full 4-cell validation + gated `stall_probe` (4× V620 TP4/EP4, `PLE=int4-disk`,
-`--temperature 0`, `RESET_PREFIX_CACHE=1`, 6 decoders, 3 repeats; all 5
-correctness probes — greedy, PPL `4.70–4.81`, prefix cache, concurrency `0`
-failing, after-load — passed with 0 GPU faults):
+1. **Root cause of previous PIECEWISE `M > 64` corruption (fixed):**
+   - `qwen_gdn_full_forward` (a splitting op) bypassed copying into its
+     graph-pool `output` tensor whenever
+     `not torch.cuda.is_current_stream_capturing() and hidden_states.shape[0] > 64`.
+     Because splitting ops execute outside `torch.cuda.graph`,
+     `is_current_stream_capturing()` is `False` during both piecewise capture
+     and replay, causing downstream captured subgraphs
+     (`hc_combine_norm_quant_4x2560_kernel`) to read a freed eager address.
+     Gating both that bypass and `core_attn_out`'s `skip_zero` on
+     `forward_context.cudagraph_runtime_mode == CUDAGraphMode.NONE` fixes all
+     `M > 64` PIECEWISE buckets cleanly.
+   - `gemm_w8a8_i8_rdna2` and `_get_hc_quant_scratch` also switched from
+     process-global scratch maps to per-call `torch::empty` allocations under
+     capture so graph replays never alias eager scratch buffers.
 
-| Arm (`flashnext-w8a8-mtp4`) | `inject:16k` max / p50 ms | `inject:16k` min/dec (retain) | `inject:16k` TTFT s (× solo) | `reverse:16k` maxgap ms (min/dec) | `1k/512` c=8 agg out / TTFT / ITL mean | `16k/1k` c=8 dec/req (agg out) / TTFT / ITL mean |
+2. **Measured PIECEWISE mixed-step curve (4× V620, zero runtime Triton kernels,
+   `VLLM_RDNA_AR_MAX_KB=256`, `VLLM_RDNA2_W4A8_MOE_MIN_TOKENS=128`):**
+   - `PW-64` (`60` tok): `96.7 ms` (`forward@cpu 46.0 ms`)
+   - `PW-128` (`120` tok): `106.7 ms` (`forward@cpu 40.7 ms`)
+   - `PW-192` (`180` tok): `119.3 ms` (`forward@cpu 40.7 ms`)
+   - `PW-256` (`240` tok): `127.0 ms` (`forward@cpu 43.3 ms`; `-16.8 ms` vs W4A16, `-29.1 ms` vs prior eager)
+   - `PW-384` (`363` tok): `145.9 ms` (`forward@cpu 46.3 ms`; `-25 ms` vs eager)
+   - `PW-512` (`487` tok): `160.3 ms` (`forward@cpu 46.3 ms` vs eager `89–100 ms` CPU)
+   - `EAGER` (`1012` tok): `245.9 ms` (`forward@cpu 99.1 ms`)
+   - Capturing `[5,10,20,40,192,256,320,448,576]` takes `~6 s` and `1.30 GiB` shared pool.
+
+3. **Concurrency-adaptive validation on a single unmodified `flashnext-w8a8-mtp4`
+   server (`DECODE_STALL_MS=220 DECODE_SHARE=0.20`, `PLE=int4-disk`, 4× V620):**
+   - **Zero runtime hand-written Triton kernels** verified via clean
+     `TRITON_CACHE_DIR` audit across full serving (`non_inductor_runtime=[]`;
+     only startup TorchInductor graphs + vision warmup `_fused_mm_input_norm_kernel`).
+   - **All 5 correctness probes passed** with `0` GPU / dmesg faults: greedy
+     `3/3`, PPL `4.86`, prefix cache `1.85×` (`53.1%` hit), concurrency `0`
+     failing / `48`, after-load `3/3`.
+   - **Automatic per-concurrency adaptation (same server, no tuning):**
+
+| Workload | Live `dec` / `eff` / `cap` | During-prefill gap `p50` / `p95` / `max` | Prefill rate / TTFT |
+| --- | --- | ---: | ---: |
+| `c=1` + `4.2k` prefill | `24.6 ms` / `148 ms` / `192` | `25.6` / **`139.8`** / **`146.0 ms`** | `955 tok/s` (`4.39 s`) |
+| `c=1` + `14.4k` prefill | `24.6 ms` / `148 ms` / `192` | `25.3` / **`140.4`** / **`161.9 ms`** | `1,570 tok/s` (`9.20 s`) |
+| `c=2` + `14.4k` prefill | `38.2 ms` / `220 ms` / `512` | `39.0` / **`199.2`** / **`203.8 ms`** | `1,924 tok/s` (`7.50 s`) |
+| `c=6` `inject:4096` (2 rep) | `96.4 ms` / `220 ms` / `512` | `174` / `219` / **`219 ms`** (`0.00 s` stall) | `2.31 s` (`2.14×` solo) |
+| `c=6` `inject:16384` (2 rep) | `96.4 ms` / `220 ms` / `512` | `210` / `224` / **`224 ms`** (`0.00 s` stall, `jain 0.96`) | `8.83 s` (`2.10×` solo) |
+| `c=6` `periodic:busy` (2 rep) | `96.0 ms` / `220 ms` / `512` | `97` / `220` / **`221 ms`** (`retain 0.89`, `jain 0.99`) | `2.31–2.39 s` |
+| `c=6` `reverse:16384` (2 rep) | `96.4 ms` / `220 ms` / `512` | `211` / `1659` / **`1659 ms`** (`min/dec 40`, `jain 0.99`) | `6.33 s` (`1.50×` solo) |
+
+   - Bulk cells (0-eviction cells): `1k/512 c=1` TTFT `0.32 s`, decode `111.6 tok/s`,
+     ITL `23.8 ms`; `16k/1k c=1` TTFT `4.33 s`, prefill `3,784 tok/s`, decode
+     `111.0 tok/s`, ITL `24.2 ms`; `16k/1k c=8` prefill agg `2,401 tok/s`,
+     decode `19.1 tok/s/req` (`101.5` agg), TTFT `23.74 s`, ITL med `104.6 ms`.
+
+Prior eager-mixed A/B sweep (`DECODE_STALL_MS=0` vs `220` at `DECODE_SHARE=0..0.35`,
+6 decoders, 3 repeats, `--temperature 0`, `RESET_PREFIX_CACHE=1`):
+
+| Arm (`flashnext-w8a8-mtp4`, eager mixed) | `inject:16k` max / p50 ms | `inject:16k` min/dec (retain) | `inject:16k` TTFT s (× solo) | `reverse:16k` maxgap ms (min/dec) | `1k/512` c=8 agg out / TTFT / ITL mean | `16k/1k` c=8 dec/req (agg out) / TTFT / ITL mean |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `DECODE_STALL_MS=0` (base) | 316 / 304 | 37 (0.34) | 5.14 (1.26) | 3186 (1) | 205.2 / 0.85 s / 104.2 ms | 17.6 (100.7) / 17.61 s / 133.5 ms |
 | `DECODE_STALL_MS=220 DECODE_SHARE=0` | **214** / 200 | 76 (0.54) | 6.69 (1.64) | **1576** (20) | 179.6 / 1.08 s / 102.9 ms | 19.4 (**107.9**) / 20.27 s / 138.9 ms |
 | `DECODE_STALL_MS=220 DECODE_SHARE=0.20` | **209** / 194 | **115** (0.63) | 8.19 (2.01) | **1605** (39) | 194.3 / 1.12 s / 104.1 ms | **21.3** (104.9) / 25.14 s / **130.3 ms** |
 
-Both `DECODE_STALL_MS=220` arms pass `--max-stall-ms 250 --max-reverse-stall-ms
-2000 --max-starved 0` with 0 KFD evictions (`verdict: PASS`), and `DECODE_SHARE=0.20`
-also passes `--min-decode-tokens-during-prefill 100 --min-decode-tokens-min-len
-16384` (for `DECODE_SHARE=0.20`, the 4 bulk cells come from the 0-eviction run
-and the gated stall-probe row from its 0-eviction `verdict: PASS` rerun; `1k/512`
-and `16k/1k` c=1 TTFT are unchanged at `0.31 s` and `4.18–4.20 s`).
-
-Decode-share sweep at `DECODE_STALL_MS=220` (4× V620, 6 decoders, 3 repeats,
-`stall_ab.sh`, `512`-token mixed chunks):
-
-| `DECODE_SHARE` | `inject:16k` max / p50 ms | `inject:16k` min/dec (retain) | `inject:16k` TTFT s (× solo) | `reverse:16k` maxgap ms (min/dec) |
-| ---: | ---: | ---: | ---: | ---: |
-| `0.00` | 208 / 199 | 76 (0.53) | 6.65 (1.64) | 1710 (23) |
-| `0.15` | 215 / 195 | 101 (0.62) | 7.80 (1.95) | 1587 (33) |
-| `0.20` | 208 / 193 | 109 (0.69) | 8.20 (2.03) | 1591 (40) |
-| `0.25` | 207 / 191 | 131 (0.65) | 8.63 (2.12) | 1601 (45) |
-| `0.35` (`200 ms`) | 226 / **98** | **177** (0.81) | 10.19 (2.54) | 1704 (61) |
-
-To turn it on for Flash-Next via the launcher (no extra `CG_SIZES` needed;
-decode stays on FULL cudagraphs and mixed steps run eager):
+`flashnext-w8a8-mtp4` enables `DECODE_STALL_MS=220`, `DECODE_SHARE=0.20`, and
+`CG_SIZES='[5,10,20,40,192,256,320,448,576]'` by default (pass
+`DECODE_STALL_MS=0` to disable stall control):
 
 ```bash
-# Balanced (512-tok mixed chunks, higher 16k c=8 aggregate decode output):
-bash tools/rdna/serve_rdna.sh RECIPE=flashnext-w8a8-mtp4 \
-  MODEL=/path/to/checkpoint DECODE_STALL_MS=220 DECODE_SHARE=0
-
-# Interactive (+20 % pure-decode time share during concurrent prefill):
-bash tools/rdna/serve_rdna.sh RECIPE=flashnext-w8a8-mtp4 \
-  MODEL=/path/to/checkpoint DECODE_STALL_MS=220 DECODE_SHARE=0.20
+bash tools/rdna/serve_rdna.sh RECIPE=flashnext-w8a8-mtp4 MODEL=/path/to/checkpoint
 ```
-
-**Note on PIECEWISE mixed-step cudagraphs (rejected on Flash-Next W8A8):**
-Adding a `576`-token PIECEWISE capture bucket (`CG_SIZES` extended with `576`)
-was tested on `flashnext-w8a8-mtp4` and rejected: mixed steps ran 10–21 ms
-slower than eager (`229 ms` max / `200–206 ms` mean vs eager `208 ms` /
-`193–195 ms`), added `+120 MiB/rank` persistent scratch, and failed greedy
-probes due to W8A8 capture-time buffer aliasing. Keep the default decode-only
-FULL capture ladder (`CG_CAPTURE_SIZES=1`) and run mixed steps eager.
 
 Run `tools/rdna/port_v031/ladder_warmup.py` (called by `serve_validate.sh`;
 `WARMUP=0` skips it) before benchmarking so cold decode-ladder spikes do not

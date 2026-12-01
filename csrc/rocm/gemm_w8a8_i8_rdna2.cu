@@ -505,47 +505,18 @@ __global__ void __launch_bounds__(256)
 
 namespace {
 
-struct Scratch {
-  torch::Tensor a_i8;
-  torch::Tensor a_scale;
-  torch::Tensor splitk_part;
-  int64_t cap_elems = 0;
-  int64_t cap_rows = 0;
-  int64_t cap_part = 0;
-};
-
-std::mutex g_scratch_mu;
-std::map<int, Scratch> g_scratch;
-
-void get_scratch(int dev, int64_t M, int64_t K, torch::Tensor& a_i8,
+// Allocate transient quantization / split-K scratch through PyTorch's caching
+// allocator (same pattern as moe_fp32_scratch in moe_accum_rdna2.cuh).
+// In eager mode the caching allocator reuses blocks across sequential ops on
+// the same stream while keeping concurrent streams isolated; under HIP graph
+// capture it allocates from the graph's private pool so pointers never alias
+// across graphs or get invalidated by a later eager reallocation.
+void get_scratch(int /*dev*/, int64_t M, int64_t K, torch::Tensor& a_i8,
                  torch::Tensor& a_scale, const torch::Device& device) {
-  std::lock_guard<std::mutex> lk(g_scratch_mu);
-  Scratch& s = g_scratch[dev];
-  const int64_t need_elems = M * K;
-  if (s.cap_elems < need_elems) {
-    s.a_i8 =
-        torch::empty({need_elems},
-                     torch::TensorOptions().dtype(torch::kInt8).device(device));
-    s.cap_elems = need_elems;
-  }
-  if (s.cap_rows < M) {
-    s.a_scale = torch::empty(
-        {2 * M}, torch::TensorOptions().dtype(torch::kFloat32).device(device));
-    s.cap_rows = M;
-  }
-  a_i8 = s.a_i8;
-  a_scale = s.a_scale;
-}
-
-int32_t* get_splitk_part(int dev, int64_t elems, const torch::Device& device) {
-  std::lock_guard<std::mutex> lk(g_scratch_mu);
-  Scratch& s = g_scratch[dev];
-  if (s.cap_part < elems) {
-    s.splitk_part = torch::empty(
-        {elems}, torch::TensorOptions().dtype(torch::kInt32).device(device));
-    s.cap_part = elems;
-  }
-  return s.splitk_part.data_ptr<int32_t>();
+  a_i8 = torch::empty(
+      {M * K}, torch::TensorOptions().dtype(torch::kInt8).device(device));
+  a_scale = torch::empty(
+      {2 * M}, torch::TensorOptions().dtype(torch::kFloat32).device(device));
 }
 
 template <class P>
@@ -553,12 +524,15 @@ void launch_i8(const int8_t* A, const int8_t* W, const float* a_scale,
                const float* a_base, const int32_t* w_colsum,
                const _Float16* w_scale, const _Float16* bias, _Float16* C,
                int64_t M, int64_t N, int64_t K, hipStream_t stream,
-               int k_splits = 1, int dev = 0,
+               int k_splits = 1, int /*dev*/ = 0,
                const torch::Device& device = torch::kCUDA) {
   const int64_t ntm = (M + P::BM - 1) / P::BM;
   const int64_t ntn = (N + P::BN - 1) / P::BN;
   if (k_splits > 1) {
-    int32_t* part = get_splitk_part(dev, (int64_t)k_splits * M * N, device);
+    torch::Tensor part_buf = torch::empty(
+        {(int64_t)k_splits * M * N},
+        torch::TensorOptions().dtype(torch::kInt32).device(device));
+    int32_t* part = part_buf.data_ptr<int32_t>();
     gemm_w8a8_i8_kernel<P, true>
         <<<dim3(static_cast<unsigned>(ntm * ntn),
                 static_cast<unsigned>(k_splits)),

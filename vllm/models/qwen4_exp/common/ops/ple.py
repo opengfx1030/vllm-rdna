@@ -10,11 +10,13 @@ N-gram IDs hash each suffix with
 updates its persistent history.
 """
 
+import os
 from typing import Literal
 
 import torch
 
 from vllm.platforms import current_platform
+from vllm.platforms.rdna import on_rdna2_hip
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
@@ -124,6 +126,29 @@ def _ple_ngram_ids(
     heads_per_ngram: int,
 ) -> None:
     input_ids = input_ids.reshape(-1)
+    if (
+        on_rdna2_hip()
+        and os.environ.get("VLLM_RDNA_PLE_CONV_HIP", "1") != "0"
+        and input_ids.is_cuda
+        and input_ids.is_contiguous()
+        and query_start_loc.is_contiguous()
+        and query_start_loc.dtype == torch.int32
+        and ngram_context.is_contiguous()
+        and hasattr(torch.ops, "_rocm_C")
+        and hasattr(torch.ops._rocm_C, "ple_ngram_ids_rdna2")
+    ):
+        torch.ops._rocm_C.ple_ngram_ids_rdna2(
+            input_ids,
+            query_start_loc,
+            ngram_context,
+            layer_multipliers,
+            ngram_heads_vocab_sizes,
+            ngram_heads_offsets,
+            output,
+            int(eos_token_id),
+            int(heads_per_ngram),
+        )
+        return
     num_tokens = input_ids.shape[0]
     num_reqs = query_start_loc.numel() - 1
     ctx_len = ngram_context.shape[1]
@@ -259,6 +284,29 @@ def ple_gate(
         raise ValueError("PLE gate supports BF16 and FP16 inputs")
     gated = torch.empty_like(hidden)
     normed = torch.empty_like(hidden)
+    if (
+        on_rdna2_hip()
+        and os.environ.get("VLLM_RDNA_PLE_CONV_HIP", "1") != "0"
+        and key.is_cuda
+        and norm_key_w.dtype == norm_query_w.dtype == norm_conv_w.dtype
+        and norm_key_w.is_contiguous()
+        and norm_query_w.is_contiguous()
+        and norm_conv_w.is_contiguous()
+        and hasattr(torch.ops, "_rocm_C")
+        and hasattr(torch.ops._rocm_C, "ple_gate_rdna2")
+    ):
+        torch.ops._rocm_C.ple_gate_rdna2(
+            key,
+            value,
+            hidden,
+            norm_key_w,
+            norm_query_w,
+            norm_conv_w,
+            gated,
+            normed,
+            float(eps),
+        )
+        return gated, normed
     _ple_gate_kernel[(num_tokens, hc)](
         key,
         value,
@@ -598,6 +646,39 @@ def ple_conv(
     launch_pdl = current_platform.is_arch_support_pdl()
     # Pure-prefill indices can be a strided block-table column view.
     state_idx_stride = state_indices.stride(0)
+
+    if (
+        on_rdna2_hip()
+        and os.environ.get("VLLM_RDNA_PLE_CONV_HIP", "1") != "0"
+        and inputs.is_cuda
+        and inputs.dtype in (torch.float16, torch.bfloat16)
+        and inputs.is_contiguous()
+        and residual.is_contiguous()
+        and conv_weights.is_contiguous()
+        and (outer_residual is None or outer_residual.is_contiguous())
+        and (query_start_loc is None or query_start_loc.dtype == torch.int32)
+        and (num_accepted_tokens is None or num_accepted_tokens.dtype == torch.int32)
+        and hasattr(torch.ops, "_rocm_C")
+        and hasattr(torch.ops._rocm_C, "ple_conv_rdna2")
+    ):
+        mode_id = 0 if mode == "decode" else (1 if mode == "spec" else 2)
+        torch.ops._rocm_C.ple_conv_rdna2(
+            inputs,
+            residual,
+            conv_state,
+            conv_weights,
+            state_indices,
+            outer_residual,
+            query_start_loc,
+            num_accepted_tokens,
+            has_initial_states,
+            token_indices,
+            mode_id,
+            int(dilation),
+            int(kernel_spec_query_len),
+            int(NULL_BLOCK_ID),
+        )
+        return
 
     # Constexpr flags eliminate accesses to optional None arguments. Without a
     # token map, state_indices is an unused but device-resident placeholder.

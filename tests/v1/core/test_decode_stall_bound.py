@@ -741,3 +741,87 @@ def test_stall_probe_reverse_and_min_len_gates():
     # max_stall_ms (250).
     rev_gates = [c["gate"] for c in checks if c["window"] == "reverse:16384"]
     assert rev_gates == ["max_reverse_stall_ms"]
+
+
+def test_concurrency_adaptive_budget_tracks_decode_latency():
+    # Flash-Next-like curve: ~95 ms fixed + 0.16 ms/tok.
+    c = _trained(budget_s=0.22, share=0.20, a=0.095, b=0.00016, max_overhead=0.0)
+    # Before observing pure decode, full budget_s applies (512 tok on 1024 block).
+    assert c.prefill_cap(block_size=1024) == 512
+
+    # Low concurrency (c=1, ~23 ms decode): effective budget tightens to ~138 ms
+    # and selects a smaller chunk automatically.
+    c.observe(0, 1, 0.023)
+    assert c._effective_budget_s() == pytest.approx(6.0 * 0.023)
+    cap_c1 = c.prefill_cap(block_size=1024)
+    assert cap_c1 <= 256
+
+    # High concurrency (c=8, ~93 ms decode): effective budget returns to 220 ms.
+    for _ in range(16):
+        c.observe(0, 8, 0.093)
+    assert c._effective_budget_s() == pytest.approx(0.22)
+    assert c.prefill_cap(block_size=1024) == 512
+
+    # Dropping back to c=1 tightens the cap again without manual re-tuning.
+    for _ in range(16):
+        c.observe(0, 1, 0.023)
+    assert c.prefill_cap(block_size=1024) <= 256
+
+
+def test_no_unmeasured_cliff_extrapolation():
+    # Shallow 2-point fit at (256, 384) would extrapolate past 1024, but the
+    # controller must step up at most one tile rung (512) past max_obs_x.
+    c = MixedStepController(0.22, 0.0, 2048, granularity=64, initial_cap=256)
+    for _ in range(4):
+        c.observe(256, 6, 0.120)
+        c.observe(384, 6, 0.130)
+    assert c.prefill_cap(block_size=1024) == 512
+    # Once 512 is observed near the budget, it stays at 512 rather than leaping.
+    for _ in range(4):
+        c.observe(512, 6, 0.195)
+    assert c.prefill_cap(block_size=1024) == 512
+
+
+def test_qwen_gdn_full_forward_preserves_output_buffer_in_piecewise_mode(monkeypatch):
+    # Regression for PIECEWISE M > 64 corruption: splitting ops run outside
+    # torch.cuda.graph (is_current_stream_capturing() == False), yet the
+    # downstream captured graph still reads `output.data_ptr()`.
+    import torch
+
+    from vllm.config import CUDAGraphMode
+    from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn as gdn
+
+    class _DummyLayer:
+        def _forward_method(self, hidden_states):
+            return hidden_states * 2.0
+
+        def _full_forward(self, hidden_states, output):
+            res = self._forward_method(hidden_states)
+            output[: res.shape[0]].copy_(res)
+
+    class _DummyCtx:
+        def __init__(self, mode):
+            self.cudagraph_runtime_mode = mode
+            self.no_compile_layers = {"layer0": _DummyLayer()}
+
+    x = torch.arange(192 * 4, dtype=torch.float16).reshape(192, 4)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+    # PIECEWISE mode: MUST write into `output` and return `output` itself.
+    out_pw = torch.zeros_like(x)
+    monkeypatch.setattr(
+        gdn, "get_forward_context", lambda: _DummyCtx(CUDAGraphMode.PIECEWISE)
+    )
+    ret_pw = gdn.qwen_gdn_full_forward(x, out_pw, "layer0")
+    assert ret_pw is out_pw
+    assert ret_pw.data_ptr() == out_pw.data_ptr()
+    assert torch.equal(out_pw, x * 2.0)
+
+    # Eager (NONE) mode with M > 64: may skip the copy and return directly.
+    out_eager = torch.zeros_like(x)
+    monkeypatch.setattr(
+        gdn, "get_forward_context", lambda: _DummyCtx(CUDAGraphMode.NONE)
+    )
+    ret_eager = gdn.qwen_gdn_full_forward(x, out_eager, "layer0")
+    assert ret_eager is not out_eager
+    assert torch.equal(ret_eager, x * 2.0)
