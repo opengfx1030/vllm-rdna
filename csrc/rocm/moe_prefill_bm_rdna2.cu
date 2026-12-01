@@ -55,7 +55,11 @@ constexpr int kNvfp4Kc = 128;  // K staged per LDS chunk (NVFP4)
 constexpr int kMxfp8Kc = 256;  // K staged per LDS chunk (MXFP8)
 constexpr int kI8Kc = 256;     // K staged per LDS chunk (W4A8 NVFP4)
 constexpr int kMetaThreads = 256;
+#if defined(__HIP__RDNA2__) || !defined(__HIP_DEVICE_COMPILE__)
 constexpr int kCtaMaxExperts = 1024;
+#else
+constexpr int kCtaMaxExperts = kMetaThreads;
+#endif
 
 using vllm::mxfp4_dot2::atomic_add_pk4_f16;
 

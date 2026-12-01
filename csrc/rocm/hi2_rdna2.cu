@@ -2580,6 +2580,7 @@ void hi2_moe_swiglu_transform_rdna2(torch::Tensor gate_up,
             static_cast<float>(up_softcap),
             reinterpret_cast<__half*>(out.data_ptr<at::Half>()), P, act_len,
             k_pad, has_cs);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
   };
   switch (act_mode) {
     case 0:
@@ -2822,6 +2823,7 @@ void launch_reduce_v4(const __half* rows, const float* tw, __half* out,
                                      stream>>>(
         rows, tw, out, static_cast<int>(T), static_cast<int>(top_k),
         static_cast<int>(H));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
   } else {
     const int64_t vec_cols = (H + 3) / 4;
     const dim3 grid(static_cast<unsigned>((vec_cols + hv4::kReduceThreads - 1) /
@@ -2830,6 +2832,7 @@ void launch_reduce_v4(const __half* rows, const float* tw, __half* out,
     hv4::moe_reduce_v4_kernel<<<grid, dim3(hv4::kReduceThreads), 0, stream>>>(
         rows, tw, out, static_cast<int>(T), static_cast<int>(top_k),
         static_cast<int>(H));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
 }
 
@@ -2987,6 +2990,7 @@ void hi2_moe_swiglu_transform_i8_rdna2(torch::Tensor gate_up,
             col_off, act_offset, static_cast<float>(gate_softcap),
             static_cast<float>(up_softcap), out_i8.data_ptr<int8_t>(),
             out_sc.data_ptr<float>(), P, act_len, k_pad, has_cs);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
   };
   switch (act_mode) {
     case 0:
@@ -3294,6 +3298,7 @@ void launch_a8_gemm_stage(
         po_p, rid_p, wo_p, cb2_p, cb3_p, cb4_p, o_p, static_cast<int>(pairs),
         static_cast<int>(num_experts), static_cast<int>(num_parts),
         static_cast<int>(rows_per_part), static_cast<int>(k));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
     return;
   }
 
@@ -3310,6 +3315,7 @@ void launch_a8_gemm_stage(
             static_cast<int>(pairs), static_cast<int>(num_experts),
             static_cast<int>(num_parts), static_cast<int>(rows_per_part),
             static_cast<int>(k));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
   };
   if (block_size_m == 1) {
     launch_splitk.template operator()<1, 8>();
@@ -3325,6 +3331,7 @@ void launch_a8_gemm_stage(
             static_cast<int>(pairs), static_cast<int>(num_experts),
             static_cast<int>(num_parts), static_cast<int>(rows_per_part),
             static_cast<int>(k));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
 }
 
@@ -3343,6 +3350,7 @@ void launch_swiglu_transform_i8(const __half* gate_up, const int32_t* eids,
            stream>>>(gate_up, eids, inv_cs, col_off, act_offset,
                      static_cast<float>(gate_cap), static_cast<float>(up_cap),
                      out_i8, out_sc, P, act_len, k_pad, has_cs);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
   };
   switch (act_mode) {
     case 0:
@@ -3516,6 +3524,7 @@ void hi2_moe_forward_a8_rdna2(
                : nullptr,
       w13_col_off, w13_act_offset, i8_ptr, sc_ptr, x13_rows, hidden_dim, k13,
       has_cs13, has_cs13);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 
   // 2. w13 grouped A8 sdot4 GEMM -> gate_up in inter_f16
   launch_a8_gemm_stage(i8_ptr, sc_ptr, gemm13_sdiv, s_p, e_p, nt_p, ci_p,
