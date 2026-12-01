@@ -1157,7 +1157,7 @@ class LayerwiseKVStreamer:
         # Zero newly written (non-loaded) stage blocks so stale bytes from
         # layer (l - num_slots) cannot corrupt masked attention tiles.
         if group.zero_stage_ids is not None:
-            group.stage_byte_views[slot][group.zero_stage_ids].zero_()
+            group.stage_byte_views[slot].index_fill_(0, group.zero_stage_ids, 0)
 
     def before_layer(self, layer_name: str) -> None:
         """Wait for current layer's staging slot and prefetch the next layer."""

@@ -702,3 +702,109 @@ def test_load_hip_runtime_prefers_versioned_soname(
     monkeypatch.setattr(cuda_mem_ops.ctypes, "CDLL", _fake_cdll)
     cuda_mem_ops._load_hip_runtime()
     assert tried == ["libamdhip64.so.7"]
+
+
+@pytest.mark.parametrize(
+    "device_type",
+    ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"],
+)
+def test_fresh_stage_blocks_zeroed_in_place(device_type: str) -> None:
+    """Verify non-loaded stage blocks are zeroed in-place via index_fill_."""
+    device = torch.device(device_type)
+    vllm_config = _make_config(max_model_len=64, max_num_seqs=2, layout="BLHNC")
+    block_size = 8
+    num_layers = 4
+    host_num_blocks = 16
+    stage_num_blocks = 8
+    layer_names = [f"model.layers.{i}.attn" for i in range(num_layers)]
+    spec = FullAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=2,
+        head_size=16,
+        dtype=torch.float16,
+    )
+    page_bytes = spec.page_size_bytes
+    host_size = num_layers * host_num_blocks * page_bytes
+    kv_cache_config = KVCacheConfig(
+        num_blocks=host_num_blocks,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=host_size,
+                layers=layer_names,
+                layer_stride=host_num_blocks * page_bytes,
+                block_stride=page_bytes,
+                offset=0,
+                host_resident=True,
+            )
+        ],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                layer_names=layer_names,
+                kv_cache_spec=spec,
+                host_resident=True,
+                enable_kv_transfer=False,
+                role=KVCacheGroupRole.LAYERWISE_HOST,
+            )
+        ],
+        layerwise_host_num_blocks=host_num_blocks,
+        layerwise_stage_num_blocks=stage_num_blocks,
+        layerwise_num_slots=2,
+    )
+
+    class _DummyLayer:
+        def __init__(self, name: str) -> None:
+            self.name = name
+            self.kv_cache = torch.tensor([])
+
+    forward_ctx = {n: _DummyLayer(n) for n in layer_names}
+    block_tables = BlockTables(
+        block_sizes=[block_size],
+        max_num_reqs=2,
+        max_num_batched_tokens=32,
+        max_num_blocks_per_group=[8],
+        device=device,
+    )
+    _, streamer = allocate_layerwise_kv_caches(
+        kv_cache_config=kv_cache_config,
+        vllm_config=vllm_config,
+        device=device,
+        kernel_block_sizes=[block_size],
+        forward_context=forward_ctx,
+        block_tables=block_tables,
+    )
+    try:
+        group = streamer.groups[0]
+        # Poison every byte in both staging slots before preparing a fresh write.
+        for view in group.stage_byte_views:
+            view.fill_(0x5A)
+
+        block_tables.append_block_ids(0, ([3, 5],), overwrite=True)
+        positions = torch.arange(12, dtype=torch.int64, device=device)
+        streamer.prepare_step(
+            dummy_run=False,
+            num_reqs=1,
+            idx_mapping_np=np.asarray([0], dtype=np.int32),
+            num_computed_tokens_np=np.asarray([0], dtype=np.int32),
+            seq_lens_np=np.asarray([12], dtype=np.int32),
+            query_start_loc_np=np.asarray([0, 12], dtype=np.int32),
+            positions=positions,
+            num_tokens_padded=12,
+            block_tables=block_tables,
+            num_reqs_padded=1,
+        )
+        # Fresh prefill assigns stage blocks 1 and 2, zeroed before L0 runs.
+        streamer.before_layer(layer_names[0])
+        assert torch.all(group.stage_byte_views[0][1:3] == 0)
+        # Null block 0 and unreferenced blocks retain sentinel bytes.
+        assert torch.all(group.stage_byte_views[0][0] == 0x5A)
+        assert torch.all(group.stage_byte_views[0][3:] == 0x5A)
+        streamer.after_layer(layer_names[0])
+
+        # Slot 1 prefetched for L1 must also zero blocks 1 and 2 in-place.
+        streamer.before_layer(layer_names[1])
+        assert torch.all(group.stage_byte_views[1][1:3] == 0)
+        assert torch.all(group.stage_byte_views[1][0] == 0x5A)
+        streamer.after_layer(layer_names[1])
+        streamer.finish_step()
+    finally:
+        streamer.shutdown()
