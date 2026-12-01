@@ -170,6 +170,8 @@ class KVBlockZeroer:
             for layer_name in group.layer_names:
                 if layer_name in runner_only_attn_layers:
                     continue
+                if getattr(spec, "host_streamed", False):
+                    continue
                 kv = static_forward_context[layer_name].kv_cache
                 if not isinstance(kv, torch.Tensor):
                     continue
@@ -590,7 +592,13 @@ def allocate_kv_cache(
     if not kv_cache_config.kv_cache_tensors:
         return {}
 
-    sizes = {tensor.size for tensor in kv_cache_config.kv_cache_tensors}
+    device_tensors = [
+        t for t in kv_cache_config.kv_cache_tensors if not t.host_resident
+    ]
+    if not device_tensors:
+        return {}
+
+    sizes = {tensor.size for tensor in device_tensors}
     assert len(sizes) == 1, "KV cache tensors must share one backing allocation."
     raw_size = sizes.pop()
     if allocate is not None:
@@ -599,7 +607,7 @@ def allocate_kv_cache(
         buf = _allocate_kv_cache_buffer(raw_size, device)
 
     kv_caches: dict[str, torch.Tensor] = {}
-    for tensor in kv_cache_config.kv_cache_tensors:
+    for tensor in device_tensors:
         group_id, spec = layer_spec_for_tensor(kv_cache_config, tensor)
         if not spec.has_layer_views:
             kv_caches.update((name, buf) for name in tensor.layers)
@@ -954,6 +962,8 @@ def clear_layer_kv_caches(layers: Iterable[Any]) -> None:
         for name in ("_replayssm_ring_start", "_replayssm_prev_num_accepted"):
             if hasattr(layer, name):
                 setattr(layer, name, torch.empty(0, dtype=torch.int32))
+        if hasattr(layer, "kv_stream_state"):
+            layer.kv_stream_state = None
 
 
 def copy_kv_cache_blocks_inplace(
@@ -1013,6 +1023,12 @@ def copy_kv_cache_blocks_inplace(
             # scheduler blocks; unflatten of dim 0 is always a view.
             blocks = cache.unflatten(0, (num_blocks, kernel_blocks_per_block))
         blocks[dst] = blocks[src]
+    if current_platform.is_rocm():
+        from vllm.models.qwen4_exp.amd.qsa_kvstream import (
+            invalidate_qsa_kvstream_rings_for_copy,
+        )
+
+        invalidate_qsa_kvstream_rings_for_copy()
 
 
 def is_uniform_query_len(num_reqs: int, num_tokens: int, max_query_len: int) -> bool:

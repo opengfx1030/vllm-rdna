@@ -1287,6 +1287,48 @@ torch::Tensor qsa_sparse_paged_attention_int8_rdna2(
     const at::Tensor& logical_indices, const at::Tensor& block_table,
     const at::Tensor& token_to_req, c10::optional<at::Tensor> out);
 
+// Host-authoritative QSA KV streaming ops for gfx1030
+// (csrc/rocm/qsa_kvstream_rdna2.cu).
+torch::Tensor alloc_mapped_host_kv_rdna2(int64_t nbytes,
+                                         int64_t headroom_bytes);
+
+torch::Tensor map_fd_host_kv_rdna2(int64_t fd, int64_t nbytes,
+                                   int64_t headroom_bytes, bool zero_init);
+
+void qsa_kv_store_streamed_int4_rdna2(torch::Tensor key, torch::Tensor value,
+                                      torch::Tensor host_mirror,
+                                      torch::Tensor vram_cache,
+                                      torch::Tensor slot_mapping,
+                                      torch::Tensor map_table,
+                                      int64_t page_size, int64_t mode,
+                                      bool use_rht = true);
+
+void qsa_kv_store_streamed_fp16_rdna2(torch::Tensor key, torch::Tensor value,
+                                      torch::Tensor host_mirror,
+                                      torch::Tensor vram_cache,
+                                      torch::Tensor slot_mapping,
+                                      torch::Tensor map_table,
+                                      int64_t page_size, int64_t mode);
+
+void qsa_kv_resolve_raw_rdna2(torch::Tensor sel, torch::Tensor nsel,
+                              torch::Tensor res, torch::Tensor slot_block,
+                              torch::Tensor slot_state, torch::Tensor ctl,
+                              torch::Tensor host_mirror,
+                              torch::Tensor vram_ring, torch::Tensor miss_block,
+                              torch::Tensor miss_slot);
+
+void qsa_kv_resolve_indices_rdna2(
+    torch::Tensor logical_indices, torch::Tensor block_table,
+    torch::Tensor token_to_req, torch::Tensor res, torch::Tensor slot_block,
+    torch::Tensor slot_state, torch::Tensor ctl, torch::Tensor host_mirror,
+    torch::Tensor vram_ring, torch::Tensor miss_block, torch::Tensor miss_slot,
+    torch::Tensor out_ring_indices, int64_t page_size);
+
+void qsa_kv_stage_copy_rdna2(torch::Tensor host_mirror,
+                             torch::Tensor vram_stage,
+                             torch::Tensor active_hma_blocks,
+                             int64_t num_active, int64_t hma_block_bytes);
+
 torch::Tensor qsa_expand_indices_rdna2(
     const at::Tensor& block_indices, const at::Tensor& query_positions,
     const at::Tensor& sequence_lengths, const at::Tensor& token_to_req,

@@ -861,6 +861,154 @@ def qsa_sparse_paged_attention_int8_rdna2(
     )
 
 
+def alloc_mapped_host_kv_rdna2(
+    nbytes: int,
+    headroom_bytes: int = 0,
+) -> torch.Tensor:
+    return torch.ops._rocm_C.alloc_mapped_host_kv_rdna2(
+        nbytes,
+        headroom_bytes,
+    )
+
+
+def map_fd_host_kv_rdna2(
+    fd: int,
+    nbytes: int,
+    headroom_bytes: int = 0,
+    zero_init: bool = False,
+) -> torch.Tensor:
+    return torch.ops._rocm_C.map_fd_host_kv_rdna2(
+        fd,
+        nbytes,
+        headroom_bytes,
+        zero_init,
+    )
+
+
+def qsa_kv_store_streamed_int4_rdna2(
+    key: torch.Tensor,
+    value: torch.Tensor,
+    host_mirror: torch.Tensor,
+    vram_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    map_table: torch.Tensor,
+    page_size: int,
+    mode: int,
+    use_rht: bool | None = None,
+) -> None:
+    if use_rht is None:
+        from vllm.v1.attention.ops.int4_fp16_kv_layout import int4_kv_rht_enabled
+
+        use_rht = int4_kv_rht_enabled()
+    torch.ops._rocm_C.qsa_kv_store_streamed_int4_rdna2(
+        key,
+        value,
+        host_mirror,
+        vram_cache,
+        slot_mapping,
+        map_table,
+        page_size,
+        mode,
+        use_rht,
+    )
+
+
+def qsa_kv_store_streamed_fp16_rdna2(
+    key: torch.Tensor,
+    value: torch.Tensor,
+    host_mirror: torch.Tensor,
+    vram_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    map_table: torch.Tensor,
+    page_size: int,
+    mode: int,
+) -> None:
+    torch.ops._rocm_C.qsa_kv_store_streamed_fp16_rdna2(
+        key,
+        value,
+        host_mirror,
+        vram_cache,
+        slot_mapping,
+        map_table,
+        page_size,
+        mode,
+    )
+
+
+def qsa_kv_resolve_raw_rdna2(
+    sel: torch.Tensor,
+    nsel: torch.Tensor,
+    res: torch.Tensor,
+    slot_block: torch.Tensor,
+    slot_state: torch.Tensor,
+    ctl: torch.Tensor,
+    host_mirror: torch.Tensor,
+    vram_ring: torch.Tensor,
+    miss_block: torch.Tensor,
+    miss_slot: torch.Tensor,
+) -> None:
+    torch.ops._rocm_C.qsa_kv_resolve_raw_rdna2(
+        sel,
+        nsel,
+        res,
+        slot_block,
+        slot_state,
+        ctl,
+        host_mirror,
+        vram_ring,
+        miss_block,
+        miss_slot,
+    )
+
+
+def qsa_kv_resolve_indices_rdna2(
+    logical_indices: torch.Tensor,
+    block_table: torch.Tensor,
+    token_to_req: torch.Tensor,
+    res: torch.Tensor,
+    slot_block: torch.Tensor,
+    slot_state: torch.Tensor,
+    ctl: torch.Tensor,
+    host_mirror: torch.Tensor,
+    vram_ring: torch.Tensor,
+    miss_block: torch.Tensor,
+    miss_slot: torch.Tensor,
+    out_ring_indices: torch.Tensor,
+    page_size: int,
+) -> None:
+    torch.ops._rocm_C.qsa_kv_resolve_indices_rdna2(
+        logical_indices,
+        block_table,
+        token_to_req,
+        res,
+        slot_block,
+        slot_state,
+        ctl,
+        host_mirror,
+        vram_ring,
+        miss_block,
+        miss_slot,
+        out_ring_indices,
+        page_size,
+    )
+
+
+def qsa_kv_stage_copy_rdna2(
+    host_mirror: torch.Tensor,
+    vram_stage: torch.Tensor,
+    active_hma_blocks: torch.Tensor,
+    num_active: int,
+    hma_block_bytes: int,
+) -> None:
+    torch.ops._rocm_C.qsa_kv_stage_copy_rdna2(
+        host_mirror,
+        vram_stage,
+        active_hma_blocks,
+        num_active,
+        hma_block_bytes,
+    )
+
+
 def qsa_expand_indices_rdna2(
     block_indices: torch.Tensor,
     query_positions: torch.Tensor,

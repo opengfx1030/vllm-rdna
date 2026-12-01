@@ -614,7 +614,9 @@ def _get_per_layer_spec(
 
 def _get_layer_block_stride(spec: KVCacheSpec) -> int:
     """A layer-outer block stride: the page padded to its alignment."""
-    return round_up(spec.page_size_bytes, spec.get_block_stride_alignment())
+    if spec.device_page_size_bytes == 0:
+        return 0
+    return round_up(spec.device_page_size_bytes, spec.get_block_stride_alignment())
 
 
 def _get_kv_cache_bytes_per_block(
@@ -632,7 +634,7 @@ def _get_kv_cache_bytes_per_block(
         )
     bytes_per_block = max(
         sum(
-            _get_per_layer_spec(group, layer_name).page_size_bytes
+            _get_per_layer_spec(group, layer_name).device_page_size_bytes
             for layer_name in group.layer_names
         )
         for group in kv_cache_groups
@@ -643,6 +645,7 @@ def _get_kv_cache_bytes_per_block(
             _get_per_layer_spec(group, layer_name).get_block_stride_alignment()
             for group in kv_cache_groups
             for layer_name in group.layer_names
+            if _get_per_layer_spec(group, layer_name).device_page_size_bytes > 0
         )
     )
     return round_up(bytes_per_block, alignment)
@@ -660,9 +663,10 @@ def validate_kv_cache_layout(
     layout reaching this point is an error.
     """
     page_sizes = {
-        _get_per_layer_spec(group, layer_name).page_size_bytes
+        _get_per_layer_spec(group, layer_name).device_page_size_bytes
         for group in kv_cache_groups
         for layer_name in group.layer_names
+        if _get_per_layer_spec(group, layer_name).device_page_size_bytes > 0
     }
     if len(page_sizes) == 1:
         # A rectangular layer dim exists; every layout can express it.
@@ -744,6 +748,18 @@ def get_kv_cache_config_from_groups(
 
         byte_offset = 0
         for spec, layer_names in layers_by_spec.items():
+            if getattr(spec, "host_streamed", False):
+                kv_cache_tensors.append(
+                    KVCacheTensor(
+                        size=0,
+                        layers=layer_names,
+                        layer_stride=0,
+                        block_stride=0,
+                        offset=0,
+                        host_resident=True,
+                    )
+                )
+                continue
             block_stride = interleaved_block_stride
             padded_page = _get_layer_block_stride(spec)
             if block_stride is None and padded_page != spec.page_size_bytes:
@@ -992,7 +1008,7 @@ def _get_packed_kv_cache_groups(
         assert uniform_spec is not None
         page_size_layers: dict[int, list[str]] = defaultdict(list)
         for layer_name, layer_spec in bucket.items():
-            page_size_layers[layer_spec.page_size_bytes].append(layer_name)
+            page_size_layers[layer_spec.device_page_size_bytes].append(layer_name)
         # Only 1:1 patterns (one layer of each page size per repeat) are
         # supported; counts sharing a gcd > 1 (e.g. 2:1) could in principle
         # repeat too, but such buckets are emitted whole instead.
@@ -1640,6 +1656,52 @@ def get_kv_cache_configs(
         _project_kv_cache_groups_to_worker(global_kv_cache_groups, worker_spec)
         for worker_spec in kv_cache_specs
     ]
+
+    # When QSA KV streaming is enabled on any worker, reserve its fixed VRAM
+    # ring/stage pool out of available_memory and cap by pinned host RAM budget
+    # so auto-fit, capacity checks, and ExtensibleKVCache all plan consistently.
+    adjusted_stream_mem: list[int] | None = None
+    for idx, (groups, avail_mem) in enumerate(
+        zip(projected_groups_per_worker, available_memory)
+    ):
+        streamed_specs = [
+            _get_per_layer_spec(group, layer_name)
+            for group in groups
+            for layer_name in group.layer_names
+            if getattr(_get_per_layer_spec(group, layer_name), "host_streamed", False)
+        ]
+        if not streamed_specs:
+            if adjusted_stream_mem is not None:
+                adjusted_stream_mem.append(avail_mem)
+            continue
+        if adjusted_stream_mem is None:
+            adjusted_stream_mem = list(available_memory[:idx])
+        from vllm.models.qwen4_exp.amd.qsa_kvstream import (
+            estimate_qsa_kvstream_budget,
+        )
+
+        fixed_vram, max_host_blocks = estimate_qsa_kvstream_budget(
+            vllm_config,
+            num_qsa_layers=len(streamed_specs),
+            page_size=streamed_specs[0].block_size,
+            hma_block_bytes=streamed_specs[0].page_size_bytes,
+        )
+        bytes_per_block = _pool_bytes_per_block_from_builder(
+            builder, vllm_config, groups
+        )
+        eff = max(0, avail_mem - fixed_vram)
+        max_by_host = max_host_blocks * bytes_per_block
+        if eff > max_by_host:
+            logger.info_once(
+                "QSA KV streaming: capping planned capacity to %d blocks "
+                "(%d tokens) to fit pinned host RAM budget.",
+                max_host_blocks,
+                max_host_blocks * streamed_specs[0].block_size,
+            )
+            eff = max_by_host
+        adjusted_stream_mem.append(eff)
+    if adjusted_stream_mem is not None:
+        available_memory = adjusted_stream_mem
 
     # If `num_gpu_blocks_override` is set, the cache size that will actually
     # be allocated is decoupled from the profiled `available_memory`. Reflect

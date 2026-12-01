@@ -1819,6 +1819,7 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
       "csrc/rocm/mrope_rdna2.cu"
       "csrc/rocm/hc_rdna2.cu"
       "csrc/rocm/qsa_rdna2.cu"
+      "csrc/rocm/qsa_kvstream_rdna2.cu"
       "csrc/rocm/ple_short_conv_rdna2.cu"
       "csrc/rocm/v1_worker_rdna2.cu"
       "csrc/rocm/v1_input_batch_rdna2.cu"

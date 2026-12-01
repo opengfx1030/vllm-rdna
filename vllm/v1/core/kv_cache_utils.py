@@ -1163,7 +1163,9 @@ def update_kv_cache_capacity(
     vllm_config.cache_config.kv_cache_max_concurrency = max_concurrency
     max_model_len = vllm_config.model_config.max_model_len
     pools = _kv_cache_device_name(vllm_config)
-    if vllm_config.attention_config.hisparse_config is not None:
+    if vllm_config.attention_config.hisparse_config is not None or any(
+        t.host_resident for t in kv_cache_config.kv_cache_tensors
+    ):
         pools += " + host"
     logger.info_once(
         "%s KV cache size: %s tokens, "
