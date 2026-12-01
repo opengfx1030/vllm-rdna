@@ -471,13 +471,37 @@ def _rdna_shared_expert(
         and s1 is not None
         and s2 is not None
         and _w8a8_prefill_ok(x, w1_i8)
-        and w2_i8.size(-1) % 64 == 0
+        and w2_i8.size(-1) % 32 == 0
         and not (_w8a8_excluded(gu_key) and _w8a8_excluded(down_key))
     ):
         from vllm import _custom_ops as ops
         from vllm.model_executor.layers.rdna_dense_int8 import weight_for_gemm
 
         x2 = x.reshape(-1, x.size(-1)).contiguous()
+        if (
+            not calib.capture()
+            and not _w8a8_excluded(gu_key)
+            and not _w8a8_excluded(down_key)
+            and w_gate.dtype == torch.float16
+            and w_gate.numel() == x2.size(-1)
+            and hasattr(torch.ops._rocm_C, "se_prefill_w8a8_rdna2")
+        ):
+            out = ops.se_prefill_w8a8_rdna2(
+                x2,
+                w1_i8,
+                s1,
+                calib.bias_for(gu_key, w1_i8, s1, None, torch.float16),
+                w1_colsum if _W8A8_ASYM else None,
+                calib.shift_for(gu_key, w1_i8.device),
+                w2_i8,
+                s2,
+                calib.bias_for(down_key, w2_i8, s2, None, torch.float16),
+                w2_colsum if _W8A8_ASYM else None,
+                calib.shift_for(down_key, w2_i8.device),
+                w_gate.reshape(-1).contiguous(),
+                _W8A8_ASYM,
+            )
+            return out.reshape(*x.shape[:-1], out.shape[-1])
         if not _w8a8_excluded(gu_key):
             calib.observe(gu_key, x2)
             gu = ops.gemm_w8a8_i8_rdna2(

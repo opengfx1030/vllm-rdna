@@ -2421,6 +2421,29 @@ if hasattr(torch.ops, "_rocm_C") and hasattr(
 
 
 if hasattr(torch.ops, "_rocm_C") and hasattr(
+    torch.ops._rocm_C, "se_prefill_w8a8_rdna2"
+):
+
+    @register_fake("_rocm_C::se_prefill_w8a8_rdna2")
+    def _se_prefill_w8a8_rdna2_fake(
+        x: torch.Tensor,
+        w1_i8: torch.Tensor,
+        s1: torch.Tensor,
+        b1: torch.Tensor | None,
+        w1_colsum: torch.Tensor | None,
+        shift1: torch.Tensor | None,
+        w2_i8: torch.Tensor,
+        s2: torch.Tensor,
+        b2: torch.Tensor | None,
+        w2_colsum: torch.Tensor | None,
+        shift2: torch.Tensor | None,
+        w_gate: torch.Tensor,
+        asym: bool = False,
+    ) -> torch.Tensor:
+        return x.new_empty((x.shape[0], w2_i8.shape[0]))
+
+
+if hasattr(torch.ops, "_rocm_C") and hasattr(
     torch.ops._rocm_C, "gemm_skinny_n_f16_rdna2"
 ):
 
@@ -5995,6 +6018,39 @@ def se_gate_mul_f16_rdna2(
 ) -> None:
     """gfx1030 fused in-place out[m] *= sigmoid(dot(x[m], w_gate))."""
     torch.ops._rocm_C.se_gate_mul_f16_rdna2(x, w_gate, out)
+
+
+def se_prefill_w8a8_rdna2(
+    x: torch.Tensor,
+    w1_i8: torch.Tensor,
+    s1: torch.Tensor,
+    b1: torch.Tensor | None,
+    w1_colsum: torch.Tensor | None,
+    shift1: torch.Tensor | None,
+    w2_i8: torch.Tensor,
+    s2: torch.Tensor,
+    b2: torch.Tensor | None,
+    w2_colsum: torch.Tensor | None,
+    shift2: torch.Tensor | None,
+    w_gate: torch.Tensor,
+    asym: bool = False,
+) -> torch.Tensor:
+    """gfx1030 fused W8A8 shared expert prefill."""
+    return torch.ops._rocm_C.se_prefill_w8a8_rdna2(
+        x,
+        w1_i8,
+        s1,
+        b1,
+        w1_colsum,
+        shift1,
+        w2_i8,
+        s2,
+        b2,
+        w2_colsum,
+        shift2,
+        w_gate,
+        asym,
+    )
 
 
 def gemm_skinny_n_f16_rdna2(

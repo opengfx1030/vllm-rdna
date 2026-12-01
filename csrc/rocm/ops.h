@@ -70,6 +70,15 @@ void dequant_i8_f16_rdna2(const at::Tensor& weight_i8, const at::Tensor& scale,
                           at::Tensor& out);
 void se_gate_mul_f16_rdna2(const at::Tensor& x, const at::Tensor& w_gate,
                            at::Tensor& out);
+at::Tensor se_prefill_w8a8_rdna2(
+    const at::Tensor& x, const at::Tensor& w1_i8, const at::Tensor& s1,
+    const std::optional<at::Tensor>& b1,
+    const std::optional<at::Tensor>& w1_colsum,
+    const std::optional<at::Tensor>& shift1, const at::Tensor& w2_i8,
+    const at::Tensor& s2, const std::optional<at::Tensor>& b2,
+    const std::optional<at::Tensor>& w2_colsum,
+    const std::optional<at::Tensor>& shift2, const at::Tensor& w_gate,
+    bool asym);
 at::Tensor gemm_skinny_n_f16_rdna2(const at::Tensor& x, const at::Tensor& w,
                                    const std::optional<at::Tensor>& bias);
 std::tuple<at::Tensor, at::Tensor> rdna_gemv_act(
