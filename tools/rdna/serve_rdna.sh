@@ -187,6 +187,10 @@ DECODE_STALL_FIT_ALL=${DECODE_STALL_FIT_ALL:-${VLLM_DECODE_STALL_FIT_ALL:-}}
 # launcher override (e.g. DECODE_SHARE=0) is never shadowed by a recipe export.
 unset VLLM_RDNA_DECODE_STALL_MS VLLM_RDNA_DECODE_SHARE \
     VLLM_DECODE_STALL_MAX_OVERHEAD VLLM_DECODE_STALL_FIT_ALL
+# Translated to --speculative-config index_share_for_mtp_iteration by
+# rdna_mtp_args; unset so child vLLM does not warn on an unknown VLLM_* env var.
+MTP_INDEX_SHARE=${MTP_INDEX_SHARE:-${VLLM_RDNA_MTP_INDEX_SHARE:-0}}
+unset VLLM_RDNA_MTP_INDEX_SHARE
 DIST_TIMEOUT=${DIST_TIMEOUT:-}
 SERVE_ENTRY=${SERVE_ENTRY:-cli}
 COMPILE_MODE=${COMPILE_MODE:-}

@@ -738,9 +738,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         self.register_buffer(
             "topk_indices_buffer",
-            torch.empty(
-                max_tokens,
-                self.indexer.output_width,
+            torch.full(
+                (max_tokens, self.indexer.output_width),
+                -1,
                 dtype=torch.int32,
             ),
             persistent=False,

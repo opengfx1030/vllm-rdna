@@ -367,3 +367,56 @@ def test_qwen4_exp_mtp_uses_replicated_fc_projections() -> None:
     assert "self.fc_embedding = ReplicatedLinear(" in src
     assert "self.fc_hidden = ReplicatedLinear(" in src
     assert "ColumnParallelLinear" not in src
+
+
+def test_mtp_speculator_index_share_lifecycle(monkeypatch) -> None:
+    """index_share_for_mtp_iteration compacts step-0 QSA top-k indices on
+    on_prefill_end and toggles skip_topk around multi-step draft decode."""
+    from types import SimpleNamespace
+
+    from vllm.models.qwen4_exp.amd import mtp as amd_mtp
+    from vllm.v1.worker.gpu.spec_decode.mtp import speculator as mtp_spec_mod
+
+    indexer = SimpleNamespace(skip_topk=False)
+    topk_buf = torch.full((12, 4), -1, dtype=torch.int32)
+    topk_buf[3] = torch.tensor([10, 11, 12, -1], dtype=torch.int32)
+    topk_buf[7] = torch.tensor([20, 21, -1, -1], dtype=torch.int32)
+    attn = SimpleNamespace(indexer=indexer, topk_indices_buffer=topk_buf)
+
+    predictor = amd_mtp.Qwen4ExpMultiTokenPredictor.__new__(
+        amd_mtp.Qwen4ExpMultiTokenPredictor
+    )
+    predictor._iter_qsa_attentions = lambda: iter([attn])
+    draft_model = SimpleNamespace(model=predictor)
+
+    monkeypatch.setattr(
+        mtp_spec_mod, "load_eagle_model", lambda target, cfg: draft_model
+    )
+
+    spec = mtp_spec_mod.MTPSpeculator.__new__(mtp_spec_mod.MTPSpeculator)
+    spec.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
+        speculative_config=SimpleNamespace(
+            draft_model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(index_share_for_mtp_iteration=True)
+            )
+        ),
+    )
+    spec.num_speculative_steps = 4
+    spec.last_token_indices = torch.tensor([3, 7, 0, 0], dtype=torch.int64)
+    spec.model = spec.load_draft_model(nn.Identity(), set())
+    assert spec.share_mtp_topk_indices is True
+
+    indexer.skip_topk = True
+    spec.on_prefill_begin(2)
+    assert indexer.skip_topk is False
+
+    spec.on_prefill_end(2)
+    assert topk_buf[0].tolist() == [10, 11, 12, -1]
+    assert topk_buf[1].tolist() == [20, 21, -1, -1]
+
+    spec.on_multi_step_decode_begin(2)
+    assert indexer.skip_topk is True
+
+    spec.on_multi_step_decode_end(2)
+    assert indexer.skip_topk is False

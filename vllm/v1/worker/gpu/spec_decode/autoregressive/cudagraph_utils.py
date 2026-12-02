@@ -61,16 +61,39 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
         if specialize_spec_tokens:
             speculative_config = self.vllm_config.speculative_config
             assert speculative_config is not None
-            dense_schedule = build_dynamic_sd_schedule_lookup(
-                speculative_config.num_speculative_tokens_per_batch_size,
-                vllm_max_batch_size=self.max_num_reqs,
-                vllm_num_speculative_tokens=self.vllm_config.num_speculative_tokens,
-            )
+            adaptive = speculative_config.speculator_config.uses_adaptive_num_tokens
+            if speculative_config.uses_dynamic_speculative_decoding():
+                dense_schedule = build_dynamic_sd_schedule_lookup(
+                    speculative_config.num_speculative_tokens_per_batch_size,
+                    vllm_max_batch_size=self.max_num_reqs,
+                    vllm_num_speculative_tokens=self.vllm_config.num_speculative_tokens,
+                )
+            else:
+                dense_schedule = [0] + [
+                    self.vllm_config.num_speculative_tokens
+                ] * self.max_num_reqs
+            if adaptive:
+                min_k = getattr(
+                    speculative_config.speculator_config,
+                    "min_adaptive_num_tokens",
+                    0,
+                )
+                spec_ks = sorted(
+                    {
+                        k_step
+                        for k in dense_schedule[1:]
+                        if k >= 2
+                        for k_step in range(max(min(min_k, k), 2), k + 1)
+                    },
+                    reverse=True,
+                )
+            else:
+                spec_ks = sorted(set(dense_schedule) - {0, 1}, reverse=True)
             self._capture_descs = {
                 mode: [
                     SpeculatorBatchDescriptor(**vars(desc), num_speculative_tokens=k)
                     for desc in descs
-                    for k in sorted(set(dense_schedule) - {0, 1}, reverse=True)
+                    for k in spec_ks
                 ]
                 for mode, descs in self._capture_descs.items()
             }

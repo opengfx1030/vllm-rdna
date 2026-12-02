@@ -52,7 +52,7 @@ def inventory():
     return rows
 
 
-def plan(tmp_path, recipe):
+def plan(tmp_path, recipe, *extra_args, extra_env=None):
     python = tmp_path / "venv" / "bin" / "python"
     python.parent.mkdir(parents=True, exist_ok=True)
     python.write_text("#!/bin/sh\nexit 1\n")
@@ -64,8 +64,10 @@ def plan(tmp_path, recipe):
         GGUF_DIR="/nonexistent/gguf",
         PRINT="1",
     )
+    if extra_env:
+        env.update(extra_env)
     return subprocess.run(
-        ["bash", str(LAUNCHER), f"RECIPE={recipe}"],
+        ["bash", str(LAUNCHER), f"RECIPE={recipe}", *extra_args],
         capture_output=True,
         text=True,
         env=env,
@@ -141,11 +143,8 @@ def test_flashnext_w8a8_mtp4_emits_dynamic_schedule_and_split_cg_sizes(tmp_path)
 
     assert spec["method"] == "mtp"
     assert spec["num_speculative_tokens"] == 4
-    assert spec["num_speculative_tokens_per_batch_size"] == [
-        [1, 2, 4],
-        [3, 4, 3],
-        [5, 8, 2],
-    ]
+    assert spec["num_speculative_tokens_per_batch_size"] == [[1, 8, 4]]
+    assert spec["speculator_options"] == {"adaptive_k": {}}
     assert comp["decode_cudagraph_capture_request_sizes"] == [1, 2, 3, 4, 5, 6, 7, 8]
     assert comp["prefill_cudagraph_capture_token_sizes"] == [
         4,
@@ -161,3 +160,56 @@ def test_flashnext_w8a8_mtp4_emits_dynamic_schedule_and_split_cg_sizes(tmp_path)
         576,
     ]
     assert "cudagraph_capture_sizes" not in comp
+    assert "index_share_for_mtp_iteration" not in spec
+
+
+def test_flashnext_w8a8_mtp4_adaptive_and_index_share_toggles(tmp_path):
+    import json
+    import shlex
+
+    def _parse_spec(result):
+        assert result.returncode == 0, result.stderr
+        cmd_line = [
+            line
+            for line in result.stdout.splitlines()
+            if "'--speculative-config'" in line
+        ][-1]
+        tokens = shlex.split(cmd_line)
+        return json.loads(tokens[tokens.index("--speculative-config") + 1])
+
+    # Static rollback restores the tiered batch-size schedule without adaptive_k.
+    static_res = plan(tmp_path, "flashnext-w8a8-mtp4", "MTP_DYNAMIC_MODE=static")
+    static_spec = _parse_spec(static_res)
+    assert static_spec["num_speculative_tokens_per_batch_size"] == [
+        [1, 2, 4],
+        [3, 4, 3],
+        [5, 8, 2],
+    ]
+    assert "speculator_options" not in static_spec
+    assert "index_share_for_mtp_iteration" not in static_spec
+
+    # Opt-in index_share works via trailing KEY=val and env var without exporting
+    # VLLM_RDNA_MTP_INDEX_SHARE into the child vLLM environment.
+    for res in (
+        plan(tmp_path, "flashnext-w8a8-mtp4", "VLLM_RDNA_MTP_INDEX_SHARE=1"),
+        plan(
+            tmp_path,
+            "flashnext-w8a8-mtp4",
+            extra_env={"VLLM_RDNA_MTP_INDEX_SHARE": "1"},
+        ),
+    ):
+        spec = _parse_spec(res)
+        assert spec["method"] == "mtp"
+        assert spec["num_speculative_tokens"] == 4
+        assert spec["num_speculative_tokens_per_batch_size"] == [[1, 8, 4]]
+        assert spec["speculator_options"] == {"adaptive_k": {}}
+        assert spec["index_share_for_mtp_iteration"] is True
+        assert "VLLM_RDNA_MTP_INDEX_SHARE" not in res.stdout
+
+    bad = plan(tmp_path, "flashnext-w8a8-mtp4", "MTP_DYNAMIC_MODE=bogus")
+    assert bad.returncode != 0
+    assert "MTP_DYNAMIC_MODE" in bad.stderr
+
+    bad_idx = plan(tmp_path, "flashnext-w8a8-mtp4", "VLLM_RDNA_MTP_INDEX_SHARE=2")
+    assert bad_idx.returncode != 0
+    assert "VLLM_RDNA_MTP_INDEX_SHARE" in bad_idx.stderr
