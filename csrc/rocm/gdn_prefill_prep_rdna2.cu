@@ -348,10 +348,10 @@ __global__ void __launch_bounds__(PREP_THREADS)
 // uint4 operations, and performs race-free conv_state writeback in chunk i_t=0.
 // ============================================================================
 
-__device__ __forceinline__ uint4 gdn_load_state_u4(
-    const __half* __restrict__ conv_state, int slot, int c0, int tap_t,
-    int64_t stride_seq, int64_t stride_dim, int64_t stride_tok,
-    bool vec_state) {
+__device__ __forceinline__ uint4
+gdn_load_state_u4(const __half* __restrict__ conv_state, int slot, int c0,
+                  int tap_t, int64_t stride_seq, int64_t stride_dim,
+                  int64_t stride_tok, bool vec_state) {
   const __half* p = conv_state + (int64_t)slot * stride_seq +
                     (int64_t)tap_t * stride_tok + (int64_t)c0 * stride_dim;
   if (vec_state) {
@@ -386,19 +386,19 @@ __device__ __forceinline__ void gdn_store_state_u4(
 template <typename AT, typename DT>
 __global__ void __launch_bounds__(PREP_THREADS)
     gdn_prefill_conv_prep_rdna2_kernel(
-        const __half* __restrict__ x,          // [L, qkv_dim] fp16
-        const __half* __restrict__ conv_w,     // [qkv_dim, 4] fp16
-        const __half* __restrict__ conv_b,     // [qkv_dim] fp16 or nullptr
-        __half* __restrict__ conv_state,       // [slots, qkv_dim, state_len]
-        const __half* __restrict__ a,          // [L, HV] fp16
-        const __half* __restrict__ b,          // [L, HV] fp16
-        const AT* __restrict__ A_log,          // [HV]
-        const DT* __restrict__ dt_bias,        // [HV]
-        __half* __restrict__ q,                // [L, H, 128]
-        __half* __restrict__ k_out,            // [L, H, 128]
-        __half* __restrict__ v,                // [L, HV, 128]
-        float* __restrict__ g_cumsum,          // [L, HV]
-        float* __restrict__ beta,              // [L, HV]
+        const __half* __restrict__ x,       // [L, qkv_dim] fp16
+        const __half* __restrict__ conv_w,  // [qkv_dim, 4] fp16
+        const __half* __restrict__ conv_b,  // [qkv_dim] fp16 or nullptr
+        __half* __restrict__ conv_state,    // [slots, qkv_dim, state_len]
+        const __half* __restrict__ a,       // [L, HV] fp16
+        const __half* __restrict__ b,       // [L, HV] fp16
+        const AT* __restrict__ A_log,       // [HV]
+        const DT* __restrict__ dt_bias,     // [HV]
+        __half* __restrict__ q,             // [L, H, 128]
+        __half* __restrict__ k_out,         // [L, H, 128]
+        __half* __restrict__ v,             // [L, HV, 128]
+        float* __restrict__ g_cumsum,       // [L, HV]
+        float* __restrict__ beta,           // [L, HV]
         int64_t stride_x_tok, int64_t stride_a_tok, int64_t stride_b_tok,
         int64_t stride_q_tok, int64_t stride_k_tok, int64_t stride_v_tok,
         int64_t stride_istate_seq, int64_t stride_istate_dim,
@@ -766,8 +766,7 @@ void gdn_prefill_conv_prep_rdna2(
     bool silu_activation, int64_t null_block_id, int64_t pad_slot_id) {
   TORCH_CHECK(x.dim() == 2 && x.stride(1) == 1 && x.scalar_type() == at::kHalf,
               "x must be fp16 [L, qkv_dim] contiguous in last dim");
-  TORCH_CHECK((x.stride(0) & 7) == 0 &&
-                  (((uintptr_t)x.data_ptr()) & 15) == 0,
+  TORCH_CHECK((x.stride(0) & 7) == 0 && (((uintptr_t)x.data_ptr()) & 15) == 0,
               "x must be 16-byte aligned with stride(0) % 8 == 0");
   TORCH_CHECK(conv_weight.dim() == 2 && conv_weight.is_contiguous() &&
                   conv_weight.scalar_type() == at::kHalf &&
@@ -806,9 +805,9 @@ void gdn_prefill_conv_prep_rdna2(
   TORCH_CHECK(chunk_indices.dim() == 2 && chunk_indices.size(1) == 2 &&
                   chunk_indices.scalar_type() == at::kInt,
               "chunk_indices must be int32 [NT, 2]");
-  TORCH_CHECK(cache_indices.dim() == 1 &&
-                  cache_indices.scalar_type() == at::kInt,
-              "cache_indices must be int32 [N]");
+  TORCH_CHECK(
+      cache_indices.dim() == 1 && cache_indices.scalar_type() == at::kInt,
+      "cache_indices must be int32 [N]");
 
   const long L = x.size(0);
   const long qkv_dim = x.size(1);
@@ -816,8 +815,7 @@ void gdn_prefill_conv_prep_rdna2(
   const long H = q.size(1);
   TORCH_CHECK(q.size(2) == 128 && k_out.size(2) == 128 && v.size(2) == 128,
               "gdn_prefill_conv_prep_rdna2 requires K=V=128");
-  TORCH_CHECK(qkv_dim == (2 * H + HV) * 128 &&
-                  conv_weight.size(0) == qkv_dim &&
+  TORCH_CHECK(qkv_dim == (2 * H + HV) * 128 && conv_weight.size(0) == qkv_dim &&
                   conv_state.size(1) == qkv_dim,
               "qkv_dim shape mismatch");
   TORCH_CHECK(b.size(0) == L && b.size(1) == HV && a.size(0) == L &&
@@ -831,11 +829,10 @@ void gdn_prefill_conv_prep_rdna2(
 
   const __half* conv_b_ptr = nullptr;
   torch::Tensor conv_b_c;
-  if (conv_bias.has_value() && conv_bias->defined() &&
-      conv_bias->numel() > 0) {
-    TORCH_CHECK(conv_bias->scalar_type() == at::kHalf &&
-                    conv_bias->numel() == qkv_dim,
-                "conv_bias must be fp16 [qkv_dim]");
+  if (conv_bias.has_value() && conv_bias->defined() && conv_bias->numel() > 0) {
+    TORCH_CHECK(
+        conv_bias->scalar_type() == at::kHalf && conv_bias->numel() == qkv_dim,
+        "conv_bias must be fp16 [qkv_dim]");
     conv_b_c = conv_bias->contiguous();
     conv_b_ptr = reinterpret_cast<const __half*>(conv_b_c.data_ptr());
   }
@@ -862,24 +859,24 @@ void gdn_prefill_conv_prep_rdna2(
   auto stream = at::cuda::getCurrentCUDAStream();
   dim3 grid((unsigned int)(H + HV), (unsigned int)NT);
 
-#define CONV_PREP_LAUNCH(AT, DT, APTR, DPTR)                                  \
-  gdn_prefill_conv_prep_rdna2_kernel<AT, DT>                                  \
-      <<<grid, PREP_THREADS, 0, stream>>>(                                    \
-          reinterpret_cast<const __half*>(x.data_ptr()),                      \
-          reinterpret_cast<const __half*>(conv_weight.data_ptr()),            \
-          conv_b_ptr, reinterpret_cast<__half*>(conv_state.data_ptr()),       \
-          reinterpret_cast<const __half*>(a.data_ptr()),                      \
-          reinterpret_cast<const __half*>(b.data_ptr()), APTR, DPTR,          \
-          reinterpret_cast<__half*>(q.data_ptr()),                            \
-          reinterpret_cast<__half*>(k_out.data_ptr()),                        \
-          reinterpret_cast<__half*>(v.data_ptr()), g_cumsum.data_ptr<float>(),\
-          beta.data_ptr<float>(), x.stride(0), a.stride(0), b.stride(0),      \
-          q.stride(0), k_out.stride(0), v.stride(0), stride_istate_seq,       \
-          stride_istate_dim, stride_istate_tok, cache_indices.stride(0),      \
-          static_cast<int>(conv_state.size(0)), H, HV,                        \
-          cu_seqlens.data_ptr<int>(), chunk_indices.data_ptr<int>(),          \
-          cache_indices.data_ptr<int32_t>(), has_init_ptr, silu_activation,   \
-          static_cast<int>(null_block_id), static_cast<int>(pad_slot_id),     \
+#define CONV_PREP_LAUNCH(AT, DT, APTR, DPTR)                                   \
+  gdn_prefill_conv_prep_rdna2_kernel<AT, DT>                                   \
+      <<<grid, PREP_THREADS, 0, stream>>>(                                     \
+          reinterpret_cast<const __half*>(x.data_ptr()),                       \
+          reinterpret_cast<const __half*>(conv_weight.data_ptr()), conv_b_ptr, \
+          reinterpret_cast<__half*>(conv_state.data_ptr()),                    \
+          reinterpret_cast<const __half*>(a.data_ptr()),                       \
+          reinterpret_cast<const __half*>(b.data_ptr()), APTR, DPTR,           \
+          reinterpret_cast<__half*>(q.data_ptr()),                             \
+          reinterpret_cast<__half*>(k_out.data_ptr()),                         \
+          reinterpret_cast<__half*>(v.data_ptr()), g_cumsum.data_ptr<float>(), \
+          beta.data_ptr<float>(), x.stride(0), a.stride(0), b.stride(0),       \
+          q.stride(0), k_out.stride(0), v.stride(0), stride_istate_seq,        \
+          stride_istate_dim, stride_istate_tok, cache_indices.stride(0),       \
+          static_cast<int>(conv_state.size(0)), H, HV,                         \
+          cu_seqlens.data_ptr<int>(), chunk_indices.data_ptr<int>(),           \
+          cache_indices.data_ptr<int32_t>(), has_init_ptr, silu_activation,    \
+          static_cast<int>(null_block_id), static_cast<int>(pad_slot_id),      \
           has_null_block, vec_state)
 
   if (a_ty == at::kFloat && d_ty == at::kFloat) {

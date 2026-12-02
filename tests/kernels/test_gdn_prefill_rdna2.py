@@ -202,9 +202,7 @@ def test_gdn_prefill_delta_h_inplace_matches_gather_scatter(
 
     num_slots = 12
     if padded_stride:
-        raw_pool = torch.randn(
-            num_slots, H + 1, V, K, dtype=state_dtype, device="cuda"
-        )
+        raw_pool = torch.randn(num_slots, H + 1, V, K, dtype=state_dtype, device="cuda")
         ssm_ref = raw_pool[:, :H].clone()
         # Simulate padded stride(0) by slicing a larger flat backing buffer
         backing = torch.randn(
@@ -217,9 +215,9 @@ def test_gdn_prefill_delta_h_inplace_matches_gather_scatter(
             (num_slots, H, V, K), (H * V * K + 64, V * K, K, 1)
         )
     else:
-        ssm_ref = torch.randn(
-            num_slots, H, V, K, dtype=state_dtype, device="cuda"
-        ) * 0.1
+        ssm_ref = (
+            torch.randn(num_slots, H, V, K, dtype=state_dtype, device="cuda") * 0.1
+        )
         ssm_inp = ssm_ref.clone()
 
     state_indices = torch.tensor([5, 1, 9], dtype=torch.int32, device="cuda")

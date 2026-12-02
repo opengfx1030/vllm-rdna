@@ -893,7 +893,9 @@ def _rdna_hc_combine_mix(
         ):
             wu, su, cu, up_rot = rdna_rot.select(up_key, w_up_i8, s_up, w_up_colsum)
             assert wu is not None and su is not None
-            inj = torch.empty((n, inj_cols), dtype=residual.dtype, device=residual.device)
+            inj = torch.empty(
+                (n, inj_cols), dtype=residual.dtype, device=residual.device
+            )
             block_input = ops.rdna_hc_down_up_mix_prefill_i8(
                 y_i8,
                 y_sc,

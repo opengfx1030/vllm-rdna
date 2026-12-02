@@ -3324,9 +3324,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                                 prefill_state_indices if use_inplace_state else None
                             ),
                             has_initial_state=(
-                                prefill_has_initial_state
-                                if use_inplace_state
-                                else None
+                                prefill_has_initial_state if use_inplace_state else None
                             ),
                         )
                         prefill_in_place = prefill_out is not None

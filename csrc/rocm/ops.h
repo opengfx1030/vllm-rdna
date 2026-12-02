@@ -742,10 +742,11 @@ void gdn_prefill_solve_wy_rdna2(
     torch::Tensor chunk_indices);  // [NT, 2] int32
 
 // Fused KKT + solve_tril + recompute_w_u (keeps A and A_inv strictly in LDS).
-void gdn_prefill_kkt_solve_wy_rdna2(
-    torch::Tensor k, torch::Tensor v, torch::Tensor beta, torch::Tensor g,
-    torch::Tensor w, torch::Tensor u, torch::Tensor cu_seqlens,
-    torch::Tensor chunk_indices);
+void gdn_prefill_kkt_solve_wy_rdna2(torch::Tensor k, torch::Tensor v,
+                                    torch::Tensor beta, torch::Tensor g,
+                                    torch::Tensor w, torch::Tensor u,
+                                    torch::Tensor cu_seqlens,
+                                    torch::Tensor chunk_indices);
 
 // chunk_gated_delta_rule_fwd_h (serial inter-chunk recurrence). Reuses
 // Stage-1 decode layout (256 threads = 32 v-rows x 8 k-slices, h [32,128]
@@ -769,9 +770,8 @@ void gdn_prefill_delta_h_rdna2(
 void gdn_prefill_delta_h_inplace_rdna2(
     torch::Tensor k, torch::Tensor u, torch::Tensor w, torch::Tensor g,
     torch::Tensor h, torch::Tensor v_new, torch::Tensor ssm_state,
-    torch::Tensor state_indices,
-    c10::optional<torch::Tensor> has_initial_state, torch::Tensor cu_seqlens,
-    torch::Tensor chunk_offsets, int64_t chunk_size);
+    torch::Tensor state_indices, c10::optional<torch::Tensor> has_initial_state,
+    torch::Tensor cu_seqlens, torch::Tensor chunk_offsets, int64_t chunk_size);
 
 // chunk_fwd_o. q.A (intra-chunk) + q.h (state) with V_DOT2_F32_F16 and the
 // inclusive `>=` causal mask. h: 5D non-varlen or 4D varlen, fp16 or fp32.

@@ -874,9 +874,8 @@ void gdn_prefill_delta_h_rdna2(torch::Tensor k, torch::Tensor u,
 void gdn_prefill_delta_h_inplace_rdna2(
     torch::Tensor k, torch::Tensor u, torch::Tensor w, torch::Tensor g,
     torch::Tensor h, torch::Tensor v_new, torch::Tensor ssm_state,
-    torch::Tensor state_indices,
-    c10::optional<torch::Tensor> has_initial_state, torch::Tensor cu_seqlens,
-    torch::Tensor chunk_offsets, int64_t chunk_size) {
+    torch::Tensor state_indices, c10::optional<torch::Tensor> has_initial_state,
+    torch::Tensor cu_seqlens, torch::Tensor chunk_offsets, int64_t chunk_size) {
   TORCH_CHECK(chunk_size == GDN_BT,
               "gdn_prefill_delta_h_inplace_rdna2 requires chunk_size == 64");
   TORCH_CHECK(k.scalar_type() == at::kHalf && u.scalar_type() == at::kHalf &&
@@ -967,33 +966,31 @@ void gdn_prefill_delta_h_inplace_rdna2(
       variant = 0;
     }
   }
-#define GDN_INPLACE_ARGS(SPTR)                                               \
-  reinterpret_cast<const __half*>(k.data_ptr()),                             \
-      reinterpret_cast<const __half*>(u.data_ptr()),                         \
-      reinterpret_cast<const __half*>(w.data_ptr()), g.data_ptr<float>(),    \
-      SPTR, reinterpret_cast<__half*>(h.data_ptr()), SPTR,                   \
-      reinterpret_cast<__half*>(v_new.data_ptr()),                           \
-      cu_seqlens.data_ptr<int>(), chunk_offsets.data_ptr<int>(), T, H, Hg,   \
-      N, B, NT_total, 1, idx_i32.data_ptr<int32_t>(), init_ptr,              \
-      state_stride_0, num_state_slots
-#define GDN_INPLACE_PIPE(ST, BVN, KP, SPTR)           \
-  gdn_prefill_delta_h_pipe_kernel<ST, BVN, KP, true>  \
-      <<<dim3(V / BVN, N * H), BVN * 8, 0, stream>>>( \
-          GDN_INPLACE_ARGS(SPTR))
-#define GDN_INPLACE_LAUNCH(ST, SPTR)         \
-  do {                                       \
-    if (variant == 4) {                      \
-      GDN_INPLACE_PIPE(ST, 64, true, SPTR);  \
-    } else if (variant == 3) {               \
-      GDN_INPLACE_PIPE(ST, 32, true, SPTR);  \
-    } else if (variant == 2) {               \
-      GDN_INPLACE_PIPE(ST, 64, false, SPTR); \
-    } else if (variant == 1) {               \
-      GDN_INPLACE_PIPE(ST, 32, false, SPTR); \
-    } else {                                 \
-      gdn_prefill_delta_h_packed_kernel<ST, true> \
+#define GDN_INPLACE_ARGS(SPTR)                                                 \
+  reinterpret_cast<const __half*>(k.data_ptr()),                               \
+      reinterpret_cast<const __half*>(u.data_ptr()),                           \
+      reinterpret_cast<const __half*>(w.data_ptr()), g.data_ptr<float>(),      \
+      SPTR, reinterpret_cast<__half*>(h.data_ptr()), SPTR,                     \
+      reinterpret_cast<__half*>(v_new.data_ptr()), cu_seqlens.data_ptr<int>(), \
+      chunk_offsets.data_ptr<int>(), T, H, Hg, N, B, NT_total, 1,              \
+      idx_i32.data_ptr<int32_t>(), init_ptr, state_stride_0, num_state_slots
+#define GDN_INPLACE_PIPE(ST, BVN, KP, SPTR)          \
+  gdn_prefill_delta_h_pipe_kernel<ST, BVN, KP, true> \
+      <<<dim3(V / BVN, N * H), BVN * 8, 0, stream>>>(GDN_INPLACE_ARGS(SPTR))
+#define GDN_INPLACE_LAUNCH(ST, SPTR)                                      \
+  do {                                                                    \
+    if (variant == 4) {                                                   \
+      GDN_INPLACE_PIPE(ST, 64, true, SPTR);                               \
+    } else if (variant == 3) {                                            \
+      GDN_INPLACE_PIPE(ST, 32, true, SPTR);                               \
+    } else if (variant == 2) {                                            \
+      GDN_INPLACE_PIPE(ST, 64, false, SPTR);                              \
+    } else if (variant == 1) {                                            \
+      GDN_INPLACE_PIPE(ST, 32, false, SPTR);                              \
+    } else {                                                              \
+      gdn_prefill_delta_h_packed_kernel<ST, true>                         \
           <<<grid, GDN_THREADS, kSmem, stream>>>(GDN_INPLACE_ARGS(SPTR)); \
-    }                                        \
+    }                                                                     \
   } while (0)
   if (state_ty == at::kHalf) {
     __half* sp = reinterpret_cast<__half*>(ssm_state.data_ptr());

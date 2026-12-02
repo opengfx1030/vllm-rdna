@@ -477,9 +477,9 @@ __device__ __forceinline__ unsigned kkt_ld2(const __half* p) {
 
 __device__ __forceinline__ unsigned kkt_scale2(float beta, unsigned raw) {
   const __half2 h = *reinterpret_cast<const __half2*>(&raw);
-  const __half2 out = __halves2half2(
-      __float2half_rn(beta * __half2float(__low2half(h))),
-      __float2half_rn(beta * __half2float(__high2half(h))));
+  const __half2 out =
+      __halves2half2(__float2half_rn(beta * __half2float(__low2half(h))),
+                     __float2half_rn(beta * __half2float(__high2half(h))));
   return *reinterpret_cast<const unsigned*>(&out);
 }
 
@@ -692,8 +692,7 @@ __global__ void __launch_bounds__(GDN_THREADS)
     const int lc = c & 15;
     if (bc <= br) {
       s_Ai[gdn_ai_id(br, bc) * (GDN_AI_STRIDE * GDN_AI_STRIDE) +
-           lr * GDN_AI_STRIDE + lc] =
-          (br == bc && lr > lc) ? -s_A[idx] : 0.0f;
+           lr * GDN_AI_STRIDE + lc] = (br == bc && lr > lc) ? -s_A[idx] : 0.0f;
     }
   }
   __syncthreads();
@@ -707,8 +706,7 @@ __global__ void __launch_bounds__(GDN_THREADS)
       const int lk = lane & 1;
       const int row_end = min(GDN_BLOCK, rows - wb * GDN_BLOCK);
       const int base = wb * GDN_BLOCK;
-      const int ai_base =
-          (wb * (wb + 3) / 2) * (GDN_AI_STRIDE * GDN_AI_STRIDE);
+      const int ai_base = (wb * (wb + 3) / 2) * (GDN_AI_STRIDE * GDN_AI_STRIDE);
 
       for (int i = 2; i < row_end; ++i) {
         const float* arow = s_A + (base + i) * GDN_BT + base;
@@ -809,9 +807,8 @@ __global__ void __launch_bounds__(GDN_THREADS)
       const int r = rhs_r0 + 2 * it;
       __half val = __float2half_rn(0.0f);
       if (r < rows) {
-        const __half rv =
-            (pass == 0) ? v[((t0 + r) * H + i_h) * GDN_V + rhs_c]
-                        : k[((t0 + r) * Hg + hg) * GDN_K + rhs_c];
+        const __half rv = (pass == 0) ? v[((t0 + r) * H + i_h) * GDN_V + rhs_c]
+                                      : k[((t0 + r) * Hg + hg) * GDN_K + rhs_c];
         float x = __half2float(rv) * s_beta[r];
         if (pass == 1) x *= s_eg[r];
         val = __float2half_rn(x);
@@ -1038,10 +1035,10 @@ void gdn_prefill_kkt_solve_wy_rdna2(torch::Tensor k, torch::Tensor v,
   auto u_ptr = reinterpret_cast<__half*>(u.data_ptr());
   if (is_varlen) {
     gdn_prefill_kkt_solve_wy_rdna2_kernel<true>
-        <<<grid, GDN_THREADS, 0, stream>>>(
-            k_ptr, v_ptr, beta_ptr, g_ptr, w_ptr, u_ptr,
-            cu_seqlens.data_ptr<int>(), chunk_indices.data_ptr<int>(), T, H,
-            Hg);
+        <<<grid, GDN_THREADS, 0, stream>>>(k_ptr, v_ptr, beta_ptr, g_ptr, w_ptr,
+                                           u_ptr, cu_seqlens.data_ptr<int>(),
+                                           chunk_indices.data_ptr<int>(), T, H,
+                                           Hg);
   } else {
     gdn_prefill_kkt_solve_wy_rdna2_kernel<false>
         <<<grid, GDN_THREADS, 0, stream>>>(k_ptr, v_ptr, beta_ptr, g_ptr, w_ptr,
