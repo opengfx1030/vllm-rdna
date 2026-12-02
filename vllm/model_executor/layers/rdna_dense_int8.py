@@ -76,12 +76,18 @@ def is_released(weight: torch.Tensor) -> bool:
     return weight.numel() == 0
 
 
-_SCRATCH: dict[torch.device, torch.Tensor] = {}
+_SCRATCH: dict[tuple[torch.device, int, int], torch.Tensor] = {}
+_MAX_NEED: dict[torch.device, int] = {}
+_CAPTURED_KEYS: set[tuple[torch.device, int, int]] = set()
+_PINNED_SCRATCH: list[torch.Tensor] = []
 
 
 def clear_scratch() -> None:
     """Release persistent per-device FP16 dequant scratch buffers."""
     _SCRATCH.clear()
+    _MAX_NEED.clear()
+    _CAPTURED_KEYS.clear()
+    _PINNED_SCRATCH.clear()
 
 
 _DEQUANT_HIP: bool | None = None
@@ -133,26 +139,57 @@ def _dequant_hip_ok(weight_i8: torch.Tensor, scale: torch.Tensor) -> bool:
     )
 
 
-def dequant(weight_i8: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+def dequant(
+    weight_i8: torch.Tensor, scale: torch.Tensor, *, slot: int = 0
+) -> torch.Tensor:
     """fp16 [N, K] view of the per-channel int8 shadow, in a persistent scratch.
 
-    One buffer per (rows, K, device) is allocated on first use and reused for
-    every later call of that shape, so prefill never churns short-lived
-    N*K*2-byte temporaries through the caching allocator (that churn fragmented
-    it and OOMed a full-vocab logits allocation at 96 %). The handful of shapes
-    (GDN in/out, QSA qkv/o, shared expert, hc, one lm_head block) costs
-    ~100 MB/rank, allocated during the profile run and therefore inside vLLM's
-    budget. Callers must consume the result before the next dequant of the same
-    shape.
+    One flat buffer per `(device, stream, slot)` is allocated and grown on
+    demand so prefill never churns short-lived N*K*2-byte temporaries through
+    the caching allocator (that churn fragmented it and OOMed a full-vocab
+    logits allocation at 96 %) and concurrent auxiliary streams (e.g.
+    `SharedExpertsRunner`) never race with the main stream. Sequential callers
+    on the same stream share `slot=0` and must consume the result before the
+    next dequant on the same `(stream, slot)`; callers that keep two
+    dequantised weights live concurrently must pass distinct `slot` values.
+    Buffers observed during HIP/CUDA graph capture are retained in
+    `_PINNED_SCRATCH` if later resized eagerly, and graph capture never stores
+    capture-pool allocations in `_SCRATCH`.
     """
     n, k = weight_i8.shape
     need = n * k
     dev = weight_i8.device
-    flat = _SCRATCH.get(dev)
-    if flat is None or flat.numel() < need:
-        flat = torch.empty(need, dtype=torch.float16, device=dev)
-        _SCRATCH[dev] = flat
-    buf = flat.narrow(0, 0, need).view(n, k)
+    if weight_i8.is_cuda:
+        cur_stream = torch.cuda.current_stream(dev)
+        stream_id = int(cur_stream.cuda_stream)
+        is_default_stream = stream_id == int(torch.cuda.default_stream(dev).cuda_stream)
+        capturing = torch.cuda.is_current_stream_capturing()
+    else:
+        stream_id = 0
+        is_default_stream = True
+        capturing = False
+    key = (dev, stream_id, slot)
+    flat = _SCRATCH.get(key)
+    if capturing:
+        if flat is not None and flat.numel() >= need:
+            _CAPTURED_KEYS.add(key)
+            buf = flat.narrow(0, 0, need).view(n, k)
+        else:
+            # Never cache a graph-private capture-pool tensor in global _SCRATCH.
+            buf = torch.empty((n, k), dtype=torch.float16, device=dev)
+    else:
+        if flat is None or flat.numel() < need:
+            if flat is not None and key in _CAPTURED_KEYS:
+                _PINNED_SCRATCH.append(flat)
+                _CAPTURED_KEYS.discard(key)
+            alloc = (
+                max(need, _MAX_NEED.get(dev, 0))
+                if (slot == 0 and is_default_stream)
+                else need
+            )
+            flat = torch.empty(alloc, dtype=torch.float16, device=dev)
+            _SCRATCH[key] = flat
+        buf = flat.narrow(0, 0, need).view(n, k)
     if _dequant_hip_ok(weight_i8, scale):
         torch.ops._rocm_C.dequant_i8_f16_rdna2(weight_i8, scale, buf)
     else:
@@ -187,11 +224,15 @@ def linear_released(
 
 
 def weight_for_gemm(
-    weight: torch.Tensor, weight_i8: torch.Tensor | None, scale: torch.Tensor | None
+    weight: torch.Tensor,
+    weight_i8: torch.Tensor | None,
+    scale: torch.Tensor | None,
+    *,
+    slot: int = 0,
 ) -> torch.Tensor:
     """fp16 weight for a prefill-shaped GEMM: the real one or a dequantised shadow."""
     if weight_i8 is not None and is_released(weight):
-        return dequant(weight_i8, scale)
+        return dequant(weight_i8, scale, slot=slot)
     return weight
 
 
@@ -222,6 +263,9 @@ def make_shadow(layer: torch.nn.Module) -> None:
     prefix = getattr(layer, "prefix", "")
     if _is_excluded(prefix):
         return
+    # Cap rows at 8192 (linear_released default block_rows) so lm_head
+    # reserves one 42 MB block up front rather than 318 MB.
+    _MAX_NEED[w.device] = max(_MAX_NEED.get(w.device, 0), min(n, 8192) * k)
     # Row chunks with the same per-element math: the whole-matrix fp16/fp32
     # temporaries peaked at ~6 GiB for a vocab-sized weight (2.4 GiB for one
     # fp32 copy), more than a full TP1 x PP3 stage has left.
