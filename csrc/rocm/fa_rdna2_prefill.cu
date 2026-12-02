@@ -12,9 +12,18 @@ namespace {
 
 using vllm::fa_rdna2::Bf16Paged5DTraits;
 using vllm::fa_rdna2::Bf16SlotInnermostVTraits;
+using vllm::fa_rdna2::Bf16SymmetricX8Traits;
 using vllm::fa_rdna2::Fp16Paged5DTraits;
 using vllm::fa_rdna2::Fp16SlotInnermostVTraits;
+using vllm::fa_rdna2::Fp16SymmetricX8Traits;
 using vllm::fa_rdna2::make_paged_5d_params;
+
+bool is_u4_16b_aligned(const torch::Tensor& t, int innermost_dim) {
+  return t.stride(innermost_dim) == 1 &&
+         (reinterpret_cast<uintptr_t>(t.data_ptr()) & 15) == 0 &&
+         ((t.stride(0) | t.stride(1) | t.stride(2)) & 7) == 0 &&
+         (innermost_dim == 4 ? (t.stride(3) & 7) == 0 : (t.stride(4) & 7) == 0);
+}
 
 template <int HEAD_DIM, int HEADS_PER_CTA, int BR_STEP, typename Traits>
 void launch_prefill_gqa(const torch::Tensor& Q, const torch::Tensor& key_cache,
@@ -141,9 +150,11 @@ void fa_rdna2_prefill_paged_varlen_gqa(
               "cu_query_lens must be at least [num_seqs+1]");
 
   const int x_dim = key_cache.size(4);
-  const bool slot_innermost_v = (key_cache.stride(4) == 1) &&
-                                (value_cache.stride(3) == 1) && (x_dim == 8) &&
-                                ((block_size & 7) == 0);
+  const bool k_u4 = (x_dim == 8) && is_u4_16b_aligned(key_cache, 4);
+  const bool slot_innermost_v =
+      k_u4 && ((block_size & 7) == 0) && is_u4_16b_aligned(value_cache, 3);
+  const bool symmetric_x8 =
+      k_u4 && !slot_innermost_v && is_u4_16b_aligned(value_cache, 4);
   const bool bf16 = Q.scalar_type() == torch::kBFloat16;
   const int D = Q.size(2);
 
@@ -153,6 +164,10 @@ void fa_rdna2_prefill_paged_varlen_gqa(
         dispatch_gqa_heads<128, Bf16SlotInnermostVTraits>(
             Q, key_cache, value_cache, block_table, cu_query_lens, seq_lens,
             block_size, causal, sliding_window, scale, out);
+      } else if (symmetric_x8) {
+        dispatch_gqa_heads<128, Bf16SymmetricX8Traits>(
+            Q, key_cache, value_cache, block_table, cu_query_lens, seq_lens,
+            block_size, causal, sliding_window, scale, out);
       } else {
         dispatch_gqa_heads<128, Bf16Paged5DTraits>(
             Q, key_cache, value_cache, block_table, cu_query_lens, seq_lens,
@@ -160,6 +175,10 @@ void fa_rdna2_prefill_paged_varlen_gqa(
       }
     } else if (slot_innermost_v) {
       dispatch_gqa_heads<128, Fp16SlotInnermostVTraits>(
+          Q, key_cache, value_cache, block_table, cu_query_lens, seq_lens,
+          block_size, causal, sliding_window, scale, out);
+    } else if (symmetric_x8) {
+      dispatch_gqa_heads<128, Fp16SymmetricX8Traits>(
           Q, key_cache, value_cache, block_table, cu_query_lens, seq_lens,
           block_size, causal, sliding_window, scale, out);
     } else {
@@ -173,6 +192,10 @@ void fa_rdna2_prefill_paged_varlen_gqa(
         dispatch_gqa_heads<256, Bf16SlotInnermostVTraits>(
             Q, key_cache, value_cache, block_table, cu_query_lens, seq_lens,
             block_size, causal, sliding_window, scale, out);
+      } else if (symmetric_x8) {
+        dispatch_gqa_heads<256, Bf16SymmetricX8Traits>(
+            Q, key_cache, value_cache, block_table, cu_query_lens, seq_lens,
+            block_size, causal, sliding_window, scale, out);
       } else {
         dispatch_gqa_heads<256, Bf16Paged5DTraits>(
             Q, key_cache, value_cache, block_table, cu_query_lens, seq_lens,
@@ -180,6 +203,10 @@ void fa_rdna2_prefill_paged_varlen_gqa(
       }
     } else if (slot_innermost_v) {
       dispatch_gqa_heads<256, Fp16SlotInnermostVTraits>(
+          Q, key_cache, value_cache, block_table, cu_query_lens, seq_lens,
+          block_size, causal, sliding_window, scale, out);
+    } else if (symmetric_x8) {
+      dispatch_gqa_heads<256, Fp16SymmetricX8Traits>(
           Q, key_cache, value_cache, block_table, cu_query_lens, seq_lens,
           block_size, causal, sliding_window, scale, out);
     } else {

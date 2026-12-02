@@ -97,19 +97,26 @@ __device__ __forceinline__ uint4 raw_u4_to_fp16_u4(const uint4& raw) {
   }
 }
 
-// Generic base for 5D K/V caches (`T` is `half` or `__hip_bfloat16`).
-// When `SLOT_INN_V` is true, V is slot-innermost (`stride_vc3 == 1`, `x_dim ==
-// 8`,
-// `(block_size & 7) == 0`, `stride_kc4 == 1`), enabling 16B K-along-D and
-// 16B V-along-slot loads at compile time with dead-code elimination of the
-// alternate path.
-template <typename T, bool SLOT_INN_V>
+// Layout policies for 5D K/V caches (`T` is `half` or `__hip_bfloat16`):
+//   - kSlotInnermostV : 5D x-packed K (`stride_kc4 == 1`) + 4D-derived V
+//                       (`stride_vc3 == 1`, `x_dim == 8`, `(block_size & 7) ==
+//                       0`), enabling 16B K-along-D and 16B V-along-slot loads.
+//   - kSymmetricX8    : symmetric 5D x-packed K and V (`stride_kc4 == 1`,
+//                       `stride_vc4 == 1`, `x_dim == 8`), enabling 16B
+//                       `uint4` loads for both K and V along D.
+//   - kGeneric        : arbitrary strides / `x_dim`, using compact
+//                       non-unrolled gather loops (zero register spill).
+enum class Paged5DLayout { kSlotInnermostV, kSymmetricX8, kGeneric };
+
+template <typename T, Paged5DLayout LAYOUT>
 struct Paged5DKVTraits {
   using ElemT = T;
   using IoT = T;
   using Params = Paged5DParams;
 
-  static constexpr bool kSlotInnermostV = SLOT_INN_V;
+  static constexpr bool kSlotInnermostV =
+      (LAYOUT == Paged5DLayout::kSlotInnermostV);
+  static constexpr bool kSymmetricX8 = (LAYOUT == Paged5DLayout::kSymmetricX8);
   static constexpr bool kNeedsQTransform = false;
 
   template <int BC_LOC>
@@ -132,7 +139,7 @@ struct Paged5DKVTraits {
   __device__ __forceinline__ static uint4 load_k8(const ElemT* key_cache,
                                                   int h_kv, int blk, int slot,
                                                   int d8_idx, const Params& p) {
-    if constexpr (SLOT_INN_V) {
+    if constexpr (kSlotInnermostV || kSymmetricX8) {
       const ElemT* kp = key_cache + static_cast<int64_t>(blk) * p.stride_kc0 +
                         static_cast<int64_t>(h_kv) * p.stride_kc1 +
                         static_cast<int64_t>(d8_idx) * p.stride_kc2 +
@@ -162,22 +169,30 @@ struct Paged5DKVTraits {
   __device__ __forceinline__ static uint4 load_v8(const ElemT* value_cache,
                                                   int h_kv, int blk, int slot,
                                                   int d8_idx, const Params& p) {
-    uint32_t out_w[4];
-    half* hp = reinterpret_cast<half*>(out_w);
-    const ElemT* vp_base = value_cache +
-                           static_cast<int64_t>(blk) * p.stride_vc0 +
-                           static_cast<int64_t>(h_kv) * p.stride_vc1 +
-                           static_cast<int64_t>(slot) * p.stride_vc3;
+    if constexpr (kSymmetricX8) {
+      const ElemT* vp = value_cache + static_cast<int64_t>(blk) * p.stride_vc0 +
+                        static_cast<int64_t>(h_kv) * p.stride_vc1 +
+                        static_cast<int64_t>(d8_idx) * p.stride_vc2 +
+                        static_cast<int64_t>(slot) * p.stride_vc3;
+      return raw_u4_to_fp16_u4<ElemT>(*reinterpret_cast<const uint4*>(vp));
+    } else {
+      uint32_t out_w[4];
+      half* hp = reinterpret_cast<half*>(out_w);
+      const ElemT* vp_base = value_cache +
+                             static_cast<int64_t>(blk) * p.stride_vc0 +
+                             static_cast<int64_t>(h_kv) * p.stride_vc1 +
+                             static_cast<int64_t>(slot) * p.stride_vc3;
 #pragma nounroll
-    for (int j = 0; j < 8; ++j) {
-      const int d = d8_idx * 8 + j;
-      const int d_sub = d / p.x_dim;
-      const int x_idx = d % p.x_dim;
-      const ElemT* vp = vp_base + static_cast<int64_t>(d_sub) * p.stride_vc2 +
-                        static_cast<int64_t>(x_idx) * p.stride_vc4;
-      hp[j] = to_fp16_elem(*vp);
+      for (int j = 0; j < 8; ++j) {
+        const int d = d8_idx * 8 + j;
+        const int d_sub = d / p.x_dim;
+        const int x_idx = d % p.x_dim;
+        const ElemT* vp = vp_base + static_cast<int64_t>(d_sub) * p.stride_vc2 +
+                          static_cast<int64_t>(x_idx) * p.stride_vc4;
+        hp[j] = to_fp16_elem(*vp);
+      }
+      return make_uint4(out_w[0], out_w[1], out_w[2], out_w[3]);
     }
-    return make_uint4(out_w[0], out_w[1], out_w[2], out_w[3]);
   }
 
   // Fetch 8 consecutive slots for one V channel `vd_ch` (slot-innermost fast
@@ -241,7 +256,7 @@ struct Paged5DKVTraits {
       half* sK, half* sV, const ElemT* key_cache, const ElemT* value_cache,
       int h_kv, const DecodeTileMeta<BC_TM>& tm, int blk_size, const Params& p,
       int t) {
-    if constexpr (SLOT_INN_V) {
+    if constexpr (kSlotInnermostV) {
       // K is x-packed: 8 consecutive d contiguous per (slot, d_sub).
       constexpr int NX = HEAD_DIM / 8;
       for (int i = t; i < BC_LOC * NX; i += THREADS) {
@@ -326,10 +341,17 @@ struct Paged5DKVTraits {
   }
 };
 
-using Fp16SlotInnermostVTraits = Paged5DKVTraits<half, true>;
-using Fp16Paged5DTraits = Paged5DKVTraits<half, false>;
-using Bf16SlotInnermostVTraits = Paged5DKVTraits<__hip_bfloat16, true>;
-using Bf16Paged5DTraits = Paged5DKVTraits<__hip_bfloat16, false>;
+using Fp16SlotInnermostVTraits =
+    Paged5DKVTraits<half, Paged5DLayout::kSlotInnermostV>;
+using Fp16SymmetricX8Traits =
+    Paged5DKVTraits<half, Paged5DLayout::kSymmetricX8>;
+using Fp16Paged5DTraits = Paged5DKVTraits<half, Paged5DLayout::kGeneric>;
+using Bf16SlotInnermostVTraits =
+    Paged5DKVTraits<__hip_bfloat16, Paged5DLayout::kSlotInnermostV>;
+using Bf16SymmetricX8Traits =
+    Paged5DKVTraits<__hip_bfloat16, Paged5DLayout::kSymmetricX8>;
+using Bf16Paged5DTraits =
+    Paged5DKVTraits<__hip_bfloat16, Paged5DLayout::kGeneric>;
 
 struct Int4Params {
   vllm::int4_kv::Int4KvLayout int4;
