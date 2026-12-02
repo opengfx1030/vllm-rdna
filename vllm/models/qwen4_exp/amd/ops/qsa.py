@@ -884,8 +884,10 @@ def qsa_select_paged_tokens(
     blocks_buffer = torch.empty(
         (chunk_rows, block_topk), dtype=torch.int32, device=q.device
     )
-    topk_workspace = torch.empty(
-        (_TOPK_WORKSPACE_BYTES,), dtype=torch.uint8, device=q.device
+    topk_workspace = (
+        torch.empty((_TOPK_WORKSPACE_BYTES,), dtype=torch.uint8, device=q.device)
+        if current_platform.is_cuda()
+        else None
     )
     for row_start in range(0, rows, rows_per_chunk):
         row_end = min(row_start + rows_per_chunk, rows)
@@ -909,6 +911,7 @@ def qsa_select_paged_tokens(
             and not current_platform.is_device_capability_family(120)
         )
         if use_cooperative_topk:
+            assert topk_workspace is not None
             torch.ops._C.cooperative_topk(
                 logits,
                 visible_blocks,
@@ -918,6 +921,7 @@ def qsa_select_paged_tokens(
                 columns,
             )
         elif current_platform.is_cuda():
+            assert topk_workspace is not None
             torch.ops._C.persistent_topk(
                 logits,
                 visible_blocks,

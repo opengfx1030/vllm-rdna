@@ -667,8 +667,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             torch.float16,
             torch.bfloat16,
         )
-        # T46: the fused Triton qk-norm+rope+gate kernel has no CUDA-only
-        # pieces; on gfx1030 it replaces ~20 eager kernels per QSA layer.
+        # T46: the fused qk-norm+rope+gate kernel (native HIP on gfx1030,
+        # Triton elsewhere) replaces ~20 eager kernels per QSA layer and
+        # handles both 1D RoPE and interleaved 2D MRoPE.
         self.use_fused_qk_norm_rope_gate = (
             self.attn_output_gate
             and getattr(self.rotary_emb, "is_neox_style", False)
@@ -1161,6 +1162,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             t2r_sub,
             attn_out_sub,
             int4_scales=((layout.k_scale, layout.v_scale) if layout.is_int4 else None),
+            int8_scales=((layout.k_scale, layout.v_scale) if layout.is_int8 else None),
         )
         flat_sub = attn_out_sub.view(k_keep, -1)
         gate_sub = (

@@ -124,3 +124,40 @@ def test_unknown_recipe_lists_the_folder(tmp_path):
     assert 'unknown recipe "no-such-recipe"' in result.stderr
     for name in NAMES:
         assert f"  - {name}\n" in result.stderr
+
+
+def test_flashnext_w8a8_mtp4_emits_dynamic_schedule_and_split_cg_sizes(tmp_path):
+    import json
+    import shlex
+
+    result = plan(tmp_path, "flashnext-w8a8-mtp4")
+    assert result.returncode == 0, result.stderr
+    cmd_line = [
+        line for line in result.stdout.splitlines() if "'--speculative-config'" in line
+    ][-1]
+    tokens = shlex.split(cmd_line)
+    spec = json.loads(tokens[tokens.index("--speculative-config") + 1])
+    comp = json.loads(tokens[tokens.index("--compilation-config") + 1])
+
+    assert spec["method"] == "mtp"
+    assert spec["num_speculative_tokens"] == 4
+    assert spec["num_speculative_tokens_per_batch_size"] == [
+        [1, 2, 4],
+        [3, 4, 3],
+        [5, 8, 2],
+    ]
+    assert comp["decode_cudagraph_capture_request_sizes"] == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert comp["prefill_cudagraph_capture_token_sizes"] == [
+        4,
+        8,
+        12,
+        16,
+        24,
+        32,
+        192,
+        256,
+        320,
+        448,
+        576,
+    ]
+    assert "cudagraph_capture_sizes" not in comp

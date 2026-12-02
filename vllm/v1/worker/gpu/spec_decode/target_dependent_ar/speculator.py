@@ -377,12 +377,13 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         sample_src_positions = positions + 1
         idx_mapping = self.idx_mapping[:num_reqs]
 
+        # FULL capture calls _prefill with NONE, so FULL decode graphs capture
+        # the pruned path too (pruning MoE/QSA/O-proj from M to num_reqs rows).
         if (
             _MTP_PREFILL_PRUNE
             and attn_metadata is not None
             and cudagraph_runtime_mode != CUDAGraphMode.FULL
             and self.pcp_manager is None
-            and num_tokens > 32
             and num_tokens > num_reqs
             and hasattr(self.model, "supports_prefill_prune")
             and self.model.supports_prefill_prune()

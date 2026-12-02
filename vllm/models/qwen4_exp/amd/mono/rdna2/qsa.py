@@ -301,18 +301,19 @@ def epilogue(
     # 1-D positions (text-only, also under MRoPE) rotate every section by the
     # same position
     mrope_section = getattr(rotary_emb, "mrope_section", None)
-    if positions.ndim == 1:
-        sec_h = sec_w = 0
-    elif not (
-        mrope_section
-        and len(mrope_section) == 3
-        and getattr(rotary_emb, "mrope_interleaved", False)
-        and positions.ndim == 2
-        and positions.shape[0] == 3
-    ):
-        return None
-    else:
+    if positions.ndim == 2:
+        if not (
+            mrope_section
+            and len(mrope_section) == 3
+            and getattr(rotary_emb, "mrope_interleaved", False)
+            and positions.shape[0] == 3
+        ):
+            return None
         sec_h, sec_w = int(mrope_section[1]), int(mrope_section[2])
+    elif positions.ndim == 1:
+        sec_h = sec_w = 0
+    else:
+        return None
     cache = rotary_emb._match_cos_sin_cache_dtype(qk)  # noqa: SLF001
     if (
         not getattr(rotary_emb, "is_neox_style", False)
