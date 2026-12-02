@@ -1210,13 +1210,35 @@ def test_qsa_sparse_topk_fetches_selected_blocks_only(
         num_layers=2,
         host_num_blocks=24,
         stage_num_blocks=10,
-        hot_num_blocks=6,
+        hot_num_blocks=5,
         max_model_len=64,
         is_qsa=True,
     )
     try:
         group = streamer.groups[0]
-        # 5 logical blocks (tokens 0..39): host IDs [10, 11, 12, 13, 14].
+        assert group.hot_cap == 4
+        # Short context <= hot_cap (3 blocks = 24 tokens <= 4): takes zero-sync
+        # dense hot fast path rather than sparse_qsa.
+        block_tables.append_block_ids(0, ([15, 16, 17],), overwrite=True)
+        streamer.prepare_step(
+            dummy_run=False,
+            num_reqs=1,
+            idx_mapping_np=np.asarray([0], dtype=np.int32),
+            num_computed_tokens_np=np.asarray([23], dtype=np.int32),
+            seq_lens_np=np.asarray([24], dtype=np.int32),
+            query_start_loc_np=np.asarray([0, 1], dtype=np.int32),
+            positions=torch.tensor([23], dtype=torch.int64, device=device),
+            num_tokens_padded=1,
+            block_tables=block_tables,
+            num_reqs_padded=1,
+        )
+        assert group.step_mode == "hot"
+        for lname in layer_names:
+            streamer.before_layer(lname)
+            streamer.after_layer(lname)
+        streamer.finish_step()
+
+        # 5 logical blocks (tokens 0..39) exceed hot_cap=4: host IDs [10..14].
         for hid in range(10, 15):
             for hv in group.host_byte_views:
                 hv[hid].fill_(hid)

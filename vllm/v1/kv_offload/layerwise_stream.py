@@ -1742,11 +1742,17 @@ class LayerwiseKVStreamer:
         self._step_block_tables = block_tables
 
         for gid, group in self.groups.items():
+            est_active_blocks = sum(
+                cdiv(int(seq_lens_np[b]), group.block_size)
+                for b in range(num_reqs)
+                if int(seq_lens_np[b]) > 0
+            )
             if (
                 group.is_qsa_sparse_group
                 and actual_tokens <= 32
                 and self._qsa_sparse_enabled
                 and group.hot_cap > 0
+                and est_active_blocks > group.hot_cap
             ):
                 group.plan_sparse_qsa_step(
                     idx_mapping_np=idx_mapping_np,
