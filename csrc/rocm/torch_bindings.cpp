@@ -1125,6 +1125,54 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
   rocm_ops.impl("qsa_sparse_paged_attention_int8_rdna2", torch::kCUDA,
                 &qsa_sparse_paged_attention_int8_rdna2);
 
+  // Host-authoritative QSA KV streaming (csrc/rocm/qsa_kvstream_rdna2.cu).
+  rocm_ops.def(
+      "alloc_mapped_host_kv_rdna2(int nbytes, int headroom_bytes) -> Tensor");
+  rocm_ops.impl("alloc_mapped_host_kv_rdna2", &alloc_mapped_host_kv_rdna2);
+
+  rocm_ops.def(
+      "map_fd_host_kv_rdna2(int fd, int nbytes, int headroom_bytes, "
+      "bool zero_init) -> Tensor");
+  rocm_ops.impl("map_fd_host_kv_rdna2", &map_fd_host_kv_rdna2);
+
+  rocm_ops.def(
+      "qsa_kv_store_streamed_int4_rdna2(Tensor key, Tensor value, "
+      "Tensor(a!) host_mirror, Tensor(b!) vram_cache, Tensor slot_mapping, "
+      "Tensor map_table, int page_size, int mode, bool use_rht=True) -> ()");
+  rocm_ops.impl("qsa_kv_store_streamed_int4_rdna2", torch::kCUDA,
+                &qsa_kv_store_streamed_int4_rdna2);
+
+  rocm_ops.def(
+      "qsa_kv_store_streamed_fp16_rdna2(Tensor key, Tensor value, "
+      "Tensor(a!) host_mirror, Tensor(b!) vram_cache, Tensor slot_mapping, "
+      "Tensor map_table, int page_size, int mode) -> ()");
+  rocm_ops.impl("qsa_kv_store_streamed_fp16_rdna2", torch::kCUDA,
+                &qsa_kv_store_streamed_fp16_rdna2);
+
+  rocm_ops.def(
+      "qsa_kv_resolve_raw_rdna2(Tensor(a!) sel, Tensor nsel, Tensor(b!) res, "
+      "Tensor(c!) slot_block, Tensor(d!) slot_state, Tensor(e!) ctl, "
+      "Tensor host_mirror, Tensor(f!) vram_ring, Tensor(g!) miss_block, "
+      "Tensor(h!) miss_slot) -> ()");
+  rocm_ops.impl("qsa_kv_resolve_raw_rdna2", torch::kCUDA,
+                &qsa_kv_resolve_raw_rdna2);
+
+  rocm_ops.def(
+      "qsa_kv_resolve_indices_rdna2(Tensor logical_indices, Tensor "
+      "block_table, "
+      "Tensor token_to_req, Tensor(a!) res, Tensor(b!) slot_block, "
+      "Tensor(c!) slot_state, Tensor(d!) ctl, Tensor host_mirror, "
+      "Tensor(e!) vram_ring, Tensor(f!) miss_block, Tensor(g!) miss_slot, "
+      "Tensor(h!) out_ring_indices, int page_size) -> ()");
+  rocm_ops.impl("qsa_kv_resolve_indices_rdna2", torch::kCUDA,
+                &qsa_kv_resolve_indices_rdna2);
+
+  rocm_ops.def(
+      "qsa_kv_stage_copy_rdna2(Tensor host_mirror, Tensor(a!) vram_stage, "
+      "Tensor active_hma_blocks, int num_active, int hma_block_bytes) -> ()");
+  rocm_ops.impl("qsa_kv_stage_copy_rdna2", torch::kCUDA,
+                &qsa_kv_stage_copy_rdna2);
+
   // QSA metadata builder (HIP port of common/qsa_cache.py's
   // _build_qsa_metadata_kernel); runs on gfx10x instead of the Triton builder.
   rocm_ops.def(

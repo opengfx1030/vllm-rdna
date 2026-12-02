@@ -1110,6 +1110,28 @@ class Platform:
 
         # Use minimum block size that satisfies both backend alignment and
         # mamba page size compatibility
+        if cls._enum == PlatformEnum.ROCM:
+            from vllm.models.qwen4_exp.amd.qsa_kvstream import qsa_kvstream_enabled
+
+            if qsa_kvstream_enabled(vllm_config):
+                # When QSA main K/V is streamed from mapped host RAM, VRAM holds
+                # only the QSA compressed indexer + GDN Mamba state. Keep Mamba
+                # unpadded and size the block to pack ~4 GDN layers cleanly (~4096
+                # tokens by default unless the operator set a larger --block-size).
+                target_bs = max(cache_config.block_size, 4096)
+                align_unit = lcm(kernel_block_alignment_size, backend_block_alignment)
+                target_bs = align_unit * cdiv(target_bs, align_unit)
+                if cache_config.block_size != target_bs:
+                    cache_config.block_size = target_bs
+                    logger.info(
+                        "QSA KV streaming: setting block size to %d tokens "
+                        "(unpadded Mamba state packing).",
+                        target_bs,
+                    )
+                if cache_config.mamba_cache_mode == "align":
+                    cache_config.mamba_block_size = cache_config.block_size
+                return
+
         attn_block_size = kernel_block_alignment_size * cdiv(
             mamba_page_size,
             kernel_block_alignment_size * attn_page_size_1_token,

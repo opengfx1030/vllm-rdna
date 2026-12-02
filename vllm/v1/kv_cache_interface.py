@@ -262,6 +262,11 @@ class KVCacheSpec:
         raise NotImplementedError
 
     @property
+    def device_page_size_bytes(self) -> int:
+        """VRAM bytes this layer occupies per block (0 for host-streamed KV)."""
+        return self.page_size_bytes
+
+    @property
     def num_states(self) -> int:
         return self.get_num_kernel_states(self.block_size)
 
@@ -588,6 +593,13 @@ class AttentionSpec(KVCacheSpec):
     """Tokens covered by one stored state. Ints > 1 compress multiple tokens
     into one state (DSv4 sparse MLA); fractions < 1 store multiple states per
     token (Whisper block pooling: ``Fraction(1, block_pool_size)``)."""
+    host_streamed: bool = False
+    """When True, full KV lives in a mapped host mirror with a fixed VRAM
+    ring/stage; per-block device VRAM cost is 0."""
+
+    @property
+    def device_page_size_bytes(self) -> int:
+        return 0 if self.host_streamed else self.page_size_bytes
 
     def __post_init__(self):
         super().__post_init__()
@@ -1692,7 +1704,8 @@ class KVCacheConfig:
         """Number of blocks addressable by the pool backing ``tensor``."""
         if not tensor.host_resident:
             return self.num_blocks
-        assert self.hisparse_host_num_blocks is not None
+        if self.hisparse_host_num_blocks is None:
+            return self.num_blocks
         return self.hisparse_host_num_blocks
 
     @property

@@ -435,6 +435,16 @@ def init_kv_cache(
                 kernel_block_sizes,
                 allocate=allocate,
             )
+            if any(t.host_resident for t in kv_cache_config.kv_cache_tensors):
+                from vllm.models.qwen4_exp.amd.qsa_kvstream import (
+                    init_qsa_kvstream_caches,
+                )
+
+                kv_caches.update(
+                    init_qsa_kvstream_caches(
+                        vllm_config, kv_cache_config, forward_context, device
+                    )
+                )
     return bind_kv_caches(
         kv_caches, forward_context, kv_cache_config, vllm_config, attn_groups
     )

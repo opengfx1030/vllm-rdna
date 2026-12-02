@@ -71,6 +71,7 @@ from ..common.qsa import Qwen4ExpQSAMetadata, Qwen4ExpQSAMetadataBuilder
 from ..common.qsa_indexer import QSAIndexerMetadata, qsa_kv_cache_dtype
 from . import model
 from .qsa_indexer import QSAIndexer
+from .qsa_kvstream import QsaKvStreamLayerState, qsa_kvstream_enabled
 
 
 class QsaMainKvLayout(NamedTuple):
@@ -698,13 +699,26 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             quant_config=quant_config,
             prefix=f"{prefix}.indexer",
         )
+        self._kvstream_enabled = qsa_kvstream_enabled(vllm_config)
+        if self._kvstream_enabled and self.kv_cache_dtype not in (
+            INT4_FP16_BLOCK,
+            "auto",
+            "float16",
+        ):
+            raise NotImplementedError(
+                "QSA KV streaming currently supports int4_fp16_block and "
+                f"float16, got {self.kv_cache_dtype!r} (int8_fp16_block "
+                "streaming is planned as a follow-up)."
+            )
+        self.kv_stream_state: QsaKvStreamLayerState | None = None
         # The fused prepare writes model-dtype or platform-fp8 K/V; an Octave
-        # cache is packed by do_kv_cache_update instead.
+        # cache or host-streamed QSA cache uses do_kv_cache_update instead.
         self.use_fused_qsa_prepare = (
             self.attn_output_gate
             and self.indexer.use_fused_pre_indexer
             and self.head_dim & (self.head_dim - 1) == 0
             and self.kv_cache_dtype not in _OCTAVE_CACHE_DTYPES
+            and not self._kvstream_enabled
         )
         max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         self.register_buffer(
@@ -737,6 +751,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             head_size_v=self.head_dim,
             dtype=self.kv_cache_torch_dtype,
             kv_quant_mode=get_kv_quant_mode(self.kv_cache_dtype),
+            host_streamed=self._kvstream_enabled,
         )
 
     def _run_qsa(
@@ -785,6 +800,79 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             self.indexer.output_width,
         ):
             raise RuntimeError("QSA indexer returned an invalid selection shape")
+        stream_state = self.kv_stream_state
+        if stream_state is not None:
+            assert key is not None and value is not None and query is not None
+            pool = stream_state.pool
+            staged = not pool.use_ring_pass(num_tokens, main_metadata.max_query_len)
+            output.zero_()
+            if num_tokens == 0:
+                return
+            token_to_req = indexer_metadata.token_to_req[:num_tokens]
+            from .ops.qsa import qsa_sparse_paged_attention
+
+            if staged:
+                if (
+                    stream_state.layer_idx == pool.first_trunk_idx
+                    or stream_state.is_draft
+                ):
+                    pool.begin_staged_pass(
+                        stream_state, main_metadata.block_table, token_to_req
+                    )
+                pool.wait_stage_layer(stream_state.layer_idx)
+                pool.store_kv(
+                    stream_state,
+                    key[:num_tokens],
+                    value[:num_tokens],
+                    main_metadata.slot_mapping[:num_tokens],
+                    staged=True,
+                )
+                assert pool._stage_block_table is not None
+                qsa_sparse_paged_attention(
+                    query[:num_tokens],
+                    pool.stage_k,
+                    pool.stage_v,
+                    selected,
+                    pool._stage_block_table,
+                    token_to_req,
+                    output[:num_tokens],
+                    int4_scales=(
+                        (pool.stage_ks, pool.stage_vs) if pool.is_int4 else None
+                    ),
+                    use_rht=(pool.use_rht if pool.is_int4 else None),
+                )
+                pool.prefetch_next_stage_layer(stream_state)
+            else:
+                pool.store_kv(
+                    stream_state,
+                    key[:num_tokens],
+                    value[:num_tokens],
+                    main_metadata.slot_mapping[:num_tokens],
+                    staged=False,
+                )
+                ring_indices = pool.resolve_ring(
+                    stream_state,
+                    selected,
+                    main_metadata.block_table,
+                    token_to_req,
+                )
+                qsa_sparse_paged_attention(
+                    query[:num_tokens],
+                    stream_state.ring_k,
+                    stream_state.ring_v,
+                    ring_indices,
+                    pool.identity_block_table,
+                    pool.zero_token_to_req[:num_tokens],
+                    output[:num_tokens],
+                    int4_scales=(
+                        (stream_state.ring_ks, stream_state.ring_vs)
+                        if pool.is_int4
+                        else None
+                    ),
+                    use_rht=(pool.use_rht if pool.is_int4 else None),
+                )
+            return
+
         impl = self.impl
         if main_outputs is None:
             assert key is not None and value is not None
