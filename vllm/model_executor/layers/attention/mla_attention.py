@@ -322,9 +322,21 @@ from vllm.v1.kv_cache_interface import (
 # Opt-in token-chunk ceiling for rocBLAS fp16 MLA bmm (both W_UK_T and W_UV
 # at chunk). Default 0 disables (no change to existing recipes).
 _RDNA_MLA_BMM_CHUNK = int(os.environ.get("VLLM_RDNA_MLA_BMM_CHUNK", "0") or 0)
+# Opt-in Wave32 v_dot2_f32_f16 batched GEMM for fp16 MLA bmm (W_UK_T and W_UV).
+_RDNA_MLA_BMM_HIP = os.environ.get("VLLM_RDNA_MLA_BMM_HIP", "0") == "1"
 
 
 def _bmm_out(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor, chunk: int) -> None:
+    if (
+        _RDNA_MLA_BMM_HIP
+        and a.dtype == torch.float16
+        and b.dtype == torch.float16
+        and out.dtype == torch.float16
+        and hasattr(torch.ops, "_rocm_C")
+        and hasattr(torch.ops._rocm_C, "hy4_mla_bmm_f16_rdna2")
+    ):
+        torch.ops._rocm_C.hy4_mla_bmm_f16_rdna2(a, b, out)
+        return
     if chunk > 0 and a.shape[1] > chunk:
         n_tok = a.shape[1]
         for s in range(0, n_tok, chunk):

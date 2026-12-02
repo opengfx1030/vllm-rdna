@@ -8378,6 +8378,10 @@ def hy4_linear_f32_rdna2(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     return torch.ops._rocm_C.hy4_linear_f32_rdna2(x, weight)
 
 
+def hy4_mla_bmm_f16_rdna2(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
+    torch.ops._rocm_C.hy4_mla_bmm_f16_rdna2(a, b, out)
+
+
 def gather_lookback_rdna2(
     lookback: torch.Tensor,
     idx_mapping: torch.Tensor,
@@ -8781,6 +8785,14 @@ if current_platform.is_rocm() and hasattr(torch.ops, "_rocm_C"):
             x: torch.Tensor, weight: torch.Tensor
         ) -> torch.Tensor:
             return x.new_empty((x.shape[0], weight.shape[0]), dtype=torch.float32)
+
+    if hasattr(torch.ops._rocm_C, "hy4_mla_bmm_f16_rdna2"):
+
+        @register_fake("_rocm_C::hy4_mla_bmm_f16_rdna2")
+        def _hy4_mla_bmm_f16_rdna2_fake(
+            a: torch.Tensor, b: torch.Tensor, out: torch.Tensor
+        ) -> None:
+            return
 
     if hasattr(torch.ops._rocm_C, "gather_lookback_rdna2"):
 
