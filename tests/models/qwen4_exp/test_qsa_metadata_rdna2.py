@@ -313,7 +313,7 @@ def test_build_qsa_metadata_on_device_cudagraph_replay() -> None:
     qsl.copy_(torch.arange(num_reqs + 1, dtype=torch.int32, device=DEVICE))
     seq_lens.copy_(torch.full((num_reqs,), 12, dtype=torch.int32, device=DEVICE))
     launch()
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
 
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -329,7 +329,7 @@ def test_build_qsa_metadata_on_device_cudagraph_replay() -> None:
         block_table.copy_(ref_common.block_table_tensor)
 
         graph.replay()
-        torch.cuda.synchronize()
+        torch.accelerator.synchronize()
 
         exp_out, exp_k_work = _run_raw_hip(
             ref_common,

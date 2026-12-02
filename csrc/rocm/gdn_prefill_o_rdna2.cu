@@ -652,21 +652,24 @@ void gdn_prefill_o_rdna2(
                      ((stride_h_chunk & 7) == 0);
 
 // GDN_LDS_TOTAL_BYTES (25600) fits cleanly in dynamic LDS; opt in explicitly.
-#define GDN_O_LAUNCH(HT)                                                     \
-  hipFuncSetAttribute(                                                       \
-      reinterpret_cast<const void*>(gdn_prefill_o_rdna2_kernel<HT>),         \
-      hipFuncAttributeMaxDynamicSharedMemorySize, (int)smem_bytes);          \
-  gdn_prefill_o_rdna2_kernel<HT><<<grid, GDN_THREADS, smem_bytes, stream>>>( \
-      reinterpret_cast<const __half*>(q.data_ptr()),                         \
-      reinterpret_cast<const __half*>(k.data_ptr()),                         \
-      reinterpret_cast<const __half*>(v.data_ptr()),                         \
-      reinterpret_cast<const HT*>(h.data_ptr()), g.data_ptr<float>(),        \
-      reinterpret_cast<__half*>(o.data_ptr()),                               \
-      is_varlen ? cu_seqlens.data_ptr<int>() : nullptr,                      \
-      is_varlen ? chunk_offsets.data_ptr<int>() : nullptr, N_seqs,           \
-      (float)scale, q.stride(1), k.stride(1), v.stride(1), o.stride(1),      \
-      g.stride(1), stride_h_chunk, H, Hg, V, T, NT, is_varlen, vec_q, vec_k, \
-      vec_v, vec_h)
+#define GDN_O_LAUNCH(HT)                                                       \
+  do {                                                                         \
+    hipFuncSetAttribute(                                                       \
+        reinterpret_cast<const void*>(gdn_prefill_o_rdna2_kernel<HT>),         \
+        hipFuncAttributeMaxDynamicSharedMemorySize, (int)smem_bytes);          \
+    gdn_prefill_o_rdna2_kernel<HT><<<grid, GDN_THREADS, smem_bytes, stream>>>( \
+        reinterpret_cast<const __half*>(q.data_ptr()),                         \
+        reinterpret_cast<const __half*>(k.data_ptr()),                         \
+        reinterpret_cast<const __half*>(v.data_ptr()),                         \
+        reinterpret_cast<const HT*>(h.data_ptr()), g.data_ptr<float>(),        \
+        reinterpret_cast<__half*>(o.data_ptr()),                               \
+        is_varlen ? cu_seqlens.data_ptr<int>() : nullptr,                      \
+        is_varlen ? chunk_offsets.data_ptr<int>() : nullptr, N_seqs,           \
+        (float)scale, q.stride(1), k.stride(1), v.stride(1), o.stride(1),      \
+        g.stride(1), stride_h_chunk, H, Hg, V, T, NT, is_varlen, vec_q, vec_k, \
+        vec_v, vec_h);                                                         \
+    C10_CUDA_KERNEL_LAUNCH_CHECK();                                            \
+  } while (0)
 
   if (h_ty == at::kFloat) {
     GDN_O_LAUNCH(float);

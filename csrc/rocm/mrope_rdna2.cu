@@ -455,6 +455,7 @@ void fused_qk_rmsnorm_rope_gate_rdna2(
             (int32_t)num_q_heads, (int32_t)head_dim, (int32_t)rotary_dim,
             (float)eps, (float)norm_beta, has_mrope, (int32_t)mrope_section_h,
             (int32_t)mrope_section_w);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
   };
 
   if (q_gate.scalar_type() == at::kHalf) {
@@ -476,5 +477,4 @@ void fused_qk_rmsnorm_rope_gate_rdna2(
       launch(__hip_bfloat16{}, int64_t{});
     }
   }
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

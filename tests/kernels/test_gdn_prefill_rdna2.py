@@ -468,5 +468,5 @@ def test_gdn_gated_rms_norm_quant_and_out_proj(
         xb.copy_(x)
         zb_back.copy_(z_backing)
         g.replay()
-        torch.cuda.synchronize()
+        torch.accelerator.synchronize()
         assert torch.equal(ob, out_fused)

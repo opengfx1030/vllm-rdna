@@ -348,7 +348,9 @@ def test_hc_w8a16_mix_prefill_i8_matches_reference(m):
     dai = (xn.float() @ wd_i8.float().T) * sd.float()
     ref_inj = dai[:, r:]
     ref_lora = F.silu(dai[:, :r] / hc).half()
-    gate = torch.sigmoid(((ref_lora.float() @ wu_i8.float().T) * su.float()).half().float())
+    gate = torch.sigmoid(
+        ((ref_lora.float() @ wu_i8.float().T) * su.float()).half().float()
+    )
     ref_out = (gate.unflatten(-1, (hc, h)) * xn.float().unflatten(-1, (hc, h))).mean(-2)
     torch.testing.assert_close(inj.float(), ref_inj, atol=2e-2, rtol=1e-2)
     torch.testing.assert_close(out.float(), ref_out, atol=2e-2, rtol=1e-2)
