@@ -109,8 +109,18 @@ def test_gemv_i8_rdna2_m8_lm_head_and_row_invariance():
     ),
     reason="Requires gfx10x with rdna_gemm_w8a16_smallm",
 )
-@pytest.mark.parametrize("M", [1, 10, 13, 20, 30, 32, 33, 40, 48, 64])
-@pytest.mark.parametrize("N, K", [(512, 2560), (300, 1024), (2560, 1024), (4096, 2560)])
+@pytest.mark.parametrize("M", [1, 5, 8, 10, 12, 15, 16, 18, 21, 24, 30, 40, 48, 64])
+@pytest.mark.parametrize(
+    "N, K",
+    [
+        (512, 2560),
+        (300, 1024),
+        (2560, 2048),
+        (3072, 2560),
+        (1600, 192),
+        (1540, 2560),
+    ],
+)
 @pytest.mark.parametrize("with_bias", [False, True])
 def test_rdna_gemm_w8a16_smallm_matches_linear(M, N, K, with_bias):
     torch.manual_seed(100 + M + N)
@@ -134,7 +144,7 @@ def test_rdna_gemm_w8a16_smallm_matches_linear(M, N, K, with_bias):
     ),
     reason="Requires gfx10x with rdna_gemm_w8a16_smallm",
 )
-@pytest.mark.parametrize("M", [30, 40])
+@pytest.mark.parametrize("M", [8, 12, 16, 18, 21, 24, 30, 40])
 def test_rdna_gemm_w8a16_smallm_lm_head_and_cudagraph(M):
     torch.manual_seed(77 + M)
     N, K = 62080, 2560

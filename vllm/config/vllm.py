@@ -3431,9 +3431,28 @@ class VllmConfig:
 
     def _validate_batch_sharded_sampling(self) -> None:
         """Validate `enable_batch_sharded_sampling` against the rest of the config."""
-        if not self.parallel_config.enable_batch_sharded_sampling:
-            # Default to False if not set.
-            self.parallel_config.enable_batch_sharded_sampling = False
+        requested = self.parallel_config.enable_batch_sharded_sampling
+        if requested is False:
+            return
+        if requested is None:
+            from vllm.platforms.rdna import on_rdna2_hip
+
+            tp_size = self.parallel_config.tensor_parallel_size
+            auto_rdna2 = (
+                on_rdna2_hip()
+                and os.environ.get("VLLM_RDNA_BATCH_SHARD_SAMPLE", "1") != "0"
+                and os.environ.get("VLLM_RDNA_HEAD_ALLREDUCE") != "1"
+                and tp_size > 1
+                and self.scheduler_config.max_num_seqs >= tp_size
+                and (
+                    self.model_config is None
+                    or (
+                        self.model_config.max_logprobs >= 0
+                        and not self.model_config.return_sampling_mask
+                    )
+                )
+            )
+            self.parallel_config.enable_batch_sharded_sampling = auto_rdna2
             return
 
         blockers: list[str] = []

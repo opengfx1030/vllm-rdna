@@ -940,6 +940,260 @@ inline void check_device(const torch::Tensor& t, const char* name) {
   TORCH_CHECK(t.is_cuda(), name, ": tensor must be on HIP");
 }
 
+// ---------------------------------------------------------------------------
+// Batch-sharded sampling kernels (HIP ports of
+// v1/worker/gpu/sample/batch_shard.py)
+// ---------------------------------------------------------------------------
+
+__global__ void build_shard_plan_kernel(
+    const int32_t* __restrict__ idx_mapping,
+    const int32_t* __restrict__ cu_num_logits,
+    const int32_t* __restrict__ query_start_loc,
+    const int32_t* __restrict__ seq_lens,
+    int64_t* __restrict__ sorted_logits_indices,
+    int64_t* __restrict__ gathered_src_indices,
+    int32_t* __restrict__ local_idx_mapping,
+    int32_t* __restrict__ local_cu_num_logits,
+    int64_t* __restrict__ local_logits_indices,
+    int32_t* __restrict__ local_expanded_idx_mapping,
+    int32_t* __restrict__ local_expanded_local_pos,
+    int32_t* __restrict__ local_seq_lens, const int32_t* __restrict__ owners,
+    const int32_t num_reqs, const int32_t local_logits_start,
+    const int32_t max_num_reqs_per_rank, const int32_t tp_size,
+    const int32_t tp_rank) {
+  const int32_t req_idx = (int32_t)blockIdx.x;
+  const int32_t tid = (int32_t)threadIdx.x;
+  const int32_t lane = tid & 31;
+  const int32_t warp = tid >> 5;
+  constexpr int kWarps = kThreads / 32;
+
+  const int32_t req_state_idx = idx_mapping[req_idx];
+  const int32_t num_logits =
+      cu_num_logits[req_idx + 1] - cu_num_logits[req_idx];
+  const int32_t owner =
+      owners != nullptr ? owners[req_state_idx] : (req_idx % tp_size);
+
+  int32_t lower_sum = 0;
+  int32_t earlier_sum = 0;
+  int32_t earlier_cnt = 0;
+  for (int32_t r = tid; r < num_reqs; r += kThreads) {
+    const int32_t r_owner =
+        owners != nullptr ? owners[idx_mapping[r]] : (r % tp_size);
+    const int32_t r_logits = cu_num_logits[r + 1] - cu_num_logits[r];
+    if (r_owner < owner) {
+      lower_sum += r_logits;
+    } else if (r_owner == owner && r < req_idx) {
+      earlier_sum += r_logits;
+      earlier_cnt += 1;
+    }
+  }
+
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    lower_sum += __shfl_xor_sync(0xffffffffffffffffULL, lower_sum, off);
+    earlier_sum += __shfl_xor_sync(0xffffffffffffffffULL, earlier_sum, off);
+    earlier_cnt += __shfl_xor_sync(0xffffffffffffffffULL, earlier_cnt, off);
+  }
+
+  __shared__ int32_t s_lower[kWarps];
+  __shared__ int32_t s_earlier[kWarps];
+  __shared__ int32_t s_cnt[kWarps];
+  if (lane == 0) {
+    s_lower[warp] = lower_sum;
+    s_earlier[warp] = earlier_sum;
+    s_cnt[warp] = earlier_cnt;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    int32_t a = lane < kWarps ? s_lower[lane] : 0;
+    int32_t b = lane < kWarps ? s_earlier[lane] : 0;
+    int32_t c = lane < kWarps ? s_cnt[lane] : 0;
+#pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+      a += __shfl_xor_sync(0xffffffffffffffffULL, a, off);
+      b += __shfl_xor_sync(0xffffffffffffffffULL, b, off);
+      c += __shfl_xor_sync(0xffffffffffffffffULL, c, off);
+    }
+    if (lane == 0) {
+      s_lower[0] = a;
+      s_earlier[0] = b;
+      s_cnt[0] = c;
+    }
+  }
+  __syncthreads();
+
+  const int32_t req_logits_start = s_lower[0] + s_earlier[0];
+  const int32_t local_req_idx = s_cnt[0];
+  const int32_t query_start = query_start_loc[req_idx + 1] - num_logits;
+  const bool is_local = (owner == tp_rank);
+  const int32_t local_start = req_logits_start - local_logits_start;
+
+  for (int32_t j = tid; j < num_logits; j += kThreads) {
+    const int64_t li = (int64_t)(query_start + j);
+    sorted_logits_indices[req_logits_start + j] = li;
+    if (is_local) {
+      local_logits_indices[local_start + j] = li;
+      local_expanded_idx_mapping[local_start + j] = req_state_idx;
+      local_expanded_local_pos[local_start + j] = j;
+    }
+  }
+
+  if (tid == 0) {
+    gathered_src_indices[req_idx] =
+        (int64_t)owner * (int64_t)max_num_reqs_per_rank +
+        (int64_t)local_req_idx;
+    if (req_idx == 0) {
+      local_cu_num_logits[0] = 0;
+    }
+    if (is_local) {
+      local_idx_mapping[local_req_idx] = req_state_idx;
+      local_cu_num_logits[local_req_idx + 1] = local_start + num_logits;
+      local_seq_lens[local_req_idx] = seq_lens[req_idx];
+    }
+  }
+}
+
+template <typename SampleT>
+__global__ void pack_sampler_output_kernel(
+    int64_t* __restrict__ packed, const int64_t packed_stride,
+    const SampleT* __restrict__ sampled_token_ids,
+    const int64_t sampled_token_ids_stride,
+    const int32_t* __restrict__ num_sampled,
+    const int32_t* __restrict__ num_rejected,
+    const int32_t* __restrict__ num_nans,
+    const int32_t* __restrict__ local_cu_num_logits,
+    const int64_t max_num_logits_per_req, const int64_t num_src_cols) {
+  const int64_t req_idx = blockIdx.x;
+  const int32_t tid = (int32_t)threadIdx.x;
+  int64_t* __restrict__ row = packed + req_idx * packed_stride;
+  const SampleT* __restrict__ src =
+      sampled_token_ids + req_idx * sampled_token_ids_stride;
+
+  for (int64_t col = tid; col < max_num_logits_per_req; col += kSampleThreads) {
+    row[col] = col < num_src_cols ? (int64_t)src[col] : (int64_t)0;
+  }
+  if (tid == 0) {
+    row[max_num_logits_per_req] = (int64_t)num_sampled[req_idx];
+    row[max_num_logits_per_req + 1] = (int64_t)num_rejected[req_idx];
+  }
+  if (num_nans != nullptr) {
+    const int32_t start = local_cu_num_logits[req_idx];
+    const int32_t n = local_cu_num_logits[req_idx + 1] - start;
+    int64_t sum = 0;
+    for (int32_t i = tid; i < n; i += kSampleThreads) {
+      sum += (int64_t)num_nans[start + i];
+    }
+    const int32_t lane = tid & 31;
+    const int32_t warp = tid >> 5;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      sum += __shfl_xor_sync(0xffffffffffffffffULL, sum, off);
+    }
+    __shared__ int64_t s_sum[kSampleThreads / 32];
+    if (lane == 0) s_sum[warp] = sum;
+    __syncthreads();
+    if (tid == 0) {
+      int64_t total = 0;
+#pragma unroll
+      for (int w = 0; w < kSampleThreads / 32; ++w) total += s_sum[w];
+      row[max_num_logits_per_req + 2] = total;
+    }
+  }
+}
+
+__global__ void unpack_gathered_output_kernel(
+    const int64_t* __restrict__ gathered, const int64_t gathered_stride,
+    const int64_t* __restrict__ gathered_src_indices,
+    int64_t* __restrict__ sampled_token_ids, int32_t* __restrict__ num_sampled,
+    int32_t* __restrict__ num_rejected, int32_t* __restrict__ num_nans,
+    const int64_t max_num_logits_per_req) {
+  const int64_t req_idx = blockIdx.x;
+  const int32_t tid = (int32_t)threadIdx.x;
+  const int64_t src = gathered_src_indices[req_idx];
+  const int64_t* __restrict__ row = gathered + src * gathered_stride;
+  int64_t* __restrict__ dst =
+      sampled_token_ids + req_idx * max_num_logits_per_req;
+
+  for (int64_t col = tid; col < max_num_logits_per_req; col += kSampleThreads) {
+    dst[col] = row[col];
+  }
+  if (tid == 0) {
+    num_sampled[req_idx] = (int32_t)row[max_num_logits_per_req];
+    num_rejected[req_idx] = (int32_t)row[max_num_logits_per_req + 1];
+    if (num_nans != nullptr) {
+      num_nans[req_idx] = (int32_t)row[max_num_logits_per_req + 2];
+    }
+  }
+}
+
+template <typename IdT, typename LpT, typename RankT>
+__global__ void pack_logprobs_kernel(
+    int64_t* __restrict__ send_ids_ranks, const int64_t send_ids_stride,
+    float* __restrict__ send_logprobs, const int64_t send_logprobs_stride,
+    const IdT* __restrict__ src_ids, const int64_t src_ids_stride,
+    const LpT* __restrict__ src_logprobs, const int64_t src_logprobs_stride,
+    const RankT* __restrict__ selected_token_ranks,
+    const int32_t* __restrict__ local_cu_num_logits,
+    const int64_t max_num_logits_per_req, const int64_t num_logprob_cols,
+    const int64_t num_src_cols) {
+  const int64_t req_idx = blockIdx.x;
+  const int64_t pos = blockIdx.y;
+  const int32_t start = local_cu_num_logits[req_idx];
+  if (pos >= (int64_t)(local_cu_num_logits[req_idx + 1] - start)) return;
+
+  const int32_t tid = (int32_t)threadIdx.x;
+  const int64_t src = (int64_t)start + pos;
+  const int64_t dst = req_idx * max_num_logits_per_req + pos;
+  int64_t* __restrict__ ids_row = send_ids_ranks + dst * send_ids_stride;
+  float* __restrict__ lp_row = send_logprobs + dst * send_logprobs_stride;
+  const IdT* __restrict__ src_ids_row = src_ids + src * src_ids_stride;
+  const LpT* __restrict__ src_lp_row = src_logprobs + src * src_logprobs_stride;
+
+  for (int64_t col = tid; col < num_logprob_cols; col += kSampleThreads) {
+    ids_row[col] = col < num_src_cols ? (int64_t)src_ids_row[col] : (int64_t)0;
+    lp_row[col] = col < num_src_cols ? (float)src_lp_row[col] : -INFINITY;
+  }
+  if (tid == 0) {
+    ids_row[num_logprob_cols] = (int64_t)selected_token_ranks[src];
+  }
+}
+
+__global__ void unpack_logprobs_kernel(
+    const int64_t* __restrict__ gathered_ids_ranks,
+    const int64_t gathered_ids_stride,
+    const float* __restrict__ gathered_logprobs,
+    const int64_t gathered_logprobs_stride,
+    const int64_t* __restrict__ gathered_src_indices,
+    const int32_t* __restrict__ cu_num_logits,
+    int64_t* __restrict__ logprob_token_ids, float* __restrict__ logprobs,
+    int64_t* __restrict__ selected_token_ranks,
+    const int64_t max_num_logits_per_req, const int64_t num_logprob_cols) {
+  const int64_t req_idx = blockIdx.x;
+  const int64_t pos = blockIdx.y;
+  const int32_t start = cu_num_logits[req_idx];
+  if (pos >= (int64_t)(cu_num_logits[req_idx + 1] - start)) return;
+
+  const int32_t tid = (int32_t)threadIdx.x;
+  const int64_t src =
+      gathered_src_indices[req_idx] * max_num_logits_per_req + pos;
+  const int64_t dst = (int64_t)start + pos;
+  const int64_t* __restrict__ src_ids_row =
+      gathered_ids_ranks + src * gathered_ids_stride;
+  const float* __restrict__ src_lp_row =
+      gathered_logprobs + src * gathered_logprobs_stride;
+  int64_t* __restrict__ dst_ids_row =
+      logprob_token_ids + dst * num_logprob_cols;
+  float* __restrict__ dst_lp_row = logprobs + dst * num_logprob_cols;
+
+  for (int64_t col = tid; col < num_logprob_cols; col += kSampleThreads) {
+    dst_ids_row[col] = src_ids_row[col];
+    dst_lp_row[col] = src_lp_row[col];
+  }
+  if (tid == 0) {
+    selected_token_ranks[dst] = src_ids_row[num_logprob_cols];
+  }
+}
+
 }  // namespace rdna2_sample
 }  // namespace vllm
 
@@ -1336,5 +1590,252 @@ void prompt_logprobs_token_ids_rdna2(torch::Tensor prompt_logprobs_token_ids,
       reinterpret_cast<const int32_t*>(num_computed_tokens.data_ptr()),
       reinterpret_cast<const int32_t*>(all_token_ids.data_ptr()),
       all_token_ids_stride);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void build_shard_plan_rdna2(
+    torch::Tensor idx_mapping, torch::Tensor cu_num_logits,
+    torch::Tensor query_start_loc, torch::Tensor seq_lens,
+    torch::Tensor sorted_logits_indices, torch::Tensor gathered_src_indices,
+    torch::Tensor local_idx_mapping, torch::Tensor local_cu_num_logits,
+    torch::Tensor local_logits_indices,
+    torch::Tensor local_expanded_idx_mapping,
+    torch::Tensor local_expanded_local_pos, torch::Tensor local_seq_lens,
+    const std::optional<torch::Tensor>& owners, int64_t num_reqs,
+    int64_t local_logits_start, int64_t max_num_reqs_per_rank, int64_t tp_size,
+    int64_t tp_rank) {
+  using namespace vllm::rdna2_sample;
+  check_device(idx_mapping, "build_shard_plan_rdna2");
+  TORCH_CHECK(idx_mapping.scalar_type() == at::kInt &&
+                  cu_num_logits.scalar_type() == at::kInt &&
+                  query_start_loc.scalar_type() == at::kInt &&
+                  seq_lens.scalar_type() == at::kInt &&
+                  local_idx_mapping.scalar_type() == at::kInt &&
+                  local_cu_num_logits.scalar_type() == at::kInt &&
+                  local_expanded_idx_mapping.scalar_type() == at::kInt &&
+                  local_expanded_local_pos.scalar_type() == at::kInt &&
+                  local_seq_lens.scalar_type() == at::kInt,
+              "build_shard_plan_rdna2: int32 index tensors required");
+  TORCH_CHECK(sorted_logits_indices.scalar_type() == at::kLong &&
+                  gathered_src_indices.scalar_type() == at::kLong &&
+                  local_logits_indices.scalar_type() == at::kLong,
+              "build_shard_plan_rdna2: int64 logit index tensors required");
+  const int32_t* owners_ptr = nullptr;
+  if (owners.has_value() && owners->defined()) {
+    TORCH_CHECK(owners->scalar_type() == at::kInt,
+                "build_shard_plan_rdna2: owners must be int32");
+    owners_ptr = reinterpret_cast<const int32_t*>(owners->data_ptr());
+  }
+  if (num_reqs <= 0) return;
+  TORCH_CHECK(tp_size > 0, "build_shard_plan_rdna2: tp_size must be positive");
+  const at::cuda::OptionalCUDAGuard guard(device_of(idx_mapping));
+  auto stream = at::cuda::getCurrentCUDAStream();
+  build_shard_plan_kernel<<<(unsigned)num_reqs, kThreads, 0, stream.stream()>>>(
+      reinterpret_cast<const int32_t*>(idx_mapping.data_ptr()),
+      reinterpret_cast<const int32_t*>(cu_num_logits.data_ptr()),
+      reinterpret_cast<const int32_t*>(query_start_loc.data_ptr()),
+      reinterpret_cast<const int32_t*>(seq_lens.data_ptr()),
+      reinterpret_cast<int64_t*>(sorted_logits_indices.data_ptr()),
+      reinterpret_cast<int64_t*>(gathered_src_indices.data_ptr()),
+      reinterpret_cast<int32_t*>(local_idx_mapping.data_ptr()),
+      reinterpret_cast<int32_t*>(local_cu_num_logits.data_ptr()),
+      reinterpret_cast<int64_t*>(local_logits_indices.data_ptr()),
+      reinterpret_cast<int32_t*>(local_expanded_idx_mapping.data_ptr()),
+      reinterpret_cast<int32_t*>(local_expanded_local_pos.data_ptr()),
+      reinterpret_cast<int32_t*>(local_seq_lens.data_ptr()), owners_ptr,
+      (int32_t)num_reqs, (int32_t)local_logits_start,
+      (int32_t)max_num_reqs_per_rank, (int32_t)tp_size, (int32_t)tp_rank);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void pack_sampler_output_rdna2(
+    torch::Tensor packed, torch::Tensor sampled_token_ids,
+    torch::Tensor num_sampled, torch::Tensor num_rejected,
+    const std::optional<torch::Tensor>& num_nans,
+    const std::optional<torch::Tensor>& local_cu_num_logits,
+    int64_t num_local_reqs, int64_t max_num_logits_per_req,
+    int64_t num_src_cols) {
+  using namespace vllm::rdna2_sample;
+  check_device(packed, "pack_sampler_output_rdna2");
+  TORCH_CHECK(packed.scalar_type() == at::kLong && packed.dim() == 2,
+              "pack_sampler_output_rdna2: packed must be 2D int64");
+  TORCH_CHECK(sampled_token_ids.dim() == 2 &&
+                  (sampled_token_ids.scalar_type() == at::kLong ||
+                   sampled_token_ids.scalar_type() == at::kInt),
+              "pack_sampler_output_rdna2: sampled_token_ids must be 2D "
+              "int64/int32");
+  TORCH_CHECK(num_sampled.scalar_type() == at::kInt &&
+                  num_rejected.scalar_type() == at::kInt,
+              "pack_sampler_output_rdna2: counts must be int32");
+  const int32_t* nans_ptr = nullptr;
+  const int32_t* cu_ptr = nullptr;
+  if (num_nans.has_value() && num_nans->defined()) {
+    TORCH_CHECK(num_nans->scalar_type() == at::kInt,
+                "pack_sampler_output_rdna2: num_nans must be int32");
+    TORCH_CHECK(local_cu_num_logits.has_value() &&
+                    local_cu_num_logits->defined() &&
+                    local_cu_num_logits->scalar_type() == at::kInt,
+                "pack_sampler_output_rdna2: local_cu_num_logits required with "
+                "num_nans");
+    nans_ptr = reinterpret_cast<const int32_t*>(num_nans->data_ptr());
+    cu_ptr = reinterpret_cast<const int32_t*>(local_cu_num_logits->data_ptr());
+  }
+  if (num_local_reqs <= 0) return;
+  const at::cuda::OptionalCUDAGuard guard(device_of(packed));
+  auto stream = at::cuda::getCurrentCUDAStream();
+  auto* packed_ptr = reinterpret_cast<int64_t*>(packed.data_ptr());
+  const int64_t packed_stride = packed.stride(0);
+  const int64_t src_stride = sampled_token_ids.stride(0);
+  auto* sampled_ptr = reinterpret_cast<const int32_t*>(num_sampled.data_ptr());
+  auto* rejected_ptr =
+      reinterpret_cast<const int32_t*>(num_rejected.data_ptr());
+  if (sampled_token_ids.scalar_type() == at::kLong) {
+    pack_sampler_output_kernel<int64_t>
+        <<<(unsigned)num_local_reqs, kSampleThreads, 0, stream.stream()>>>(
+            packed_ptr, packed_stride,
+            reinterpret_cast<const int64_t*>(sampled_token_ids.data_ptr()),
+            src_stride, sampled_ptr, rejected_ptr, nans_ptr, cu_ptr,
+            max_num_logits_per_req, num_src_cols);
+  } else {
+    pack_sampler_output_kernel<int32_t>
+        <<<(unsigned)num_local_reqs, kSampleThreads, 0, stream.stream()>>>(
+            packed_ptr, packed_stride,
+            reinterpret_cast<const int32_t*>(sampled_token_ids.data_ptr()),
+            src_stride, sampled_ptr, rejected_ptr, nans_ptr, cu_ptr,
+            max_num_logits_per_req, num_src_cols);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void unpack_gathered_output_rdna2(torch::Tensor gathered,
+                                  torch::Tensor gathered_src_indices,
+                                  torch::Tensor sampled_token_ids,
+                                  torch::Tensor num_sampled,
+                                  torch::Tensor num_rejected,
+                                  const std::optional<torch::Tensor>& num_nans,
+                                  int64_t max_num_logits_per_req) {
+  using namespace vllm::rdna2_sample;
+  check_device(gathered, "unpack_gathered_output_rdna2");
+  TORCH_CHECK(gathered.scalar_type() == at::kLong && gathered.dim() == 2 &&
+                  gathered_src_indices.scalar_type() == at::kLong &&
+                  sampled_token_ids.scalar_type() == at::kLong,
+              "unpack_gathered_output_rdna2: gathered/indices/tokens must be "
+              "int64");
+  TORCH_CHECK(num_sampled.scalar_type() == at::kInt &&
+                  num_rejected.scalar_type() == at::kInt,
+              "unpack_gathered_output_rdna2: counts must be int32");
+  int32_t* nans_ptr = nullptr;
+  if (num_nans.has_value() && num_nans->defined()) {
+    TORCH_CHECK(num_nans->scalar_type() == at::kInt,
+                "unpack_gathered_output_rdna2: num_nans must be int32");
+    nans_ptr = reinterpret_cast<int32_t*>(num_nans->data_ptr());
+  }
+  const int64_t num_reqs = gathered_src_indices.numel();
+  if (num_reqs <= 0) return;
+  const at::cuda::OptionalCUDAGuard guard(device_of(gathered));
+  auto stream = at::cuda::getCurrentCUDAStream();
+  unpack_gathered_output_kernel<<<(unsigned)num_reqs, kSampleThreads, 0,
+                                  stream.stream()>>>(
+      reinterpret_cast<const int64_t*>(gathered.data_ptr()), gathered.stride(0),
+      reinterpret_cast<const int64_t*>(gathered_src_indices.data_ptr()),
+      reinterpret_cast<int64_t*>(sampled_token_ids.data_ptr()),
+      reinterpret_cast<int32_t*>(num_sampled.data_ptr()),
+      reinterpret_cast<int32_t*>(num_rejected.data_ptr()), nans_ptr,
+      max_num_logits_per_req);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void pack_logprobs_rdna2(torch::Tensor send_ids_ranks,
+                         torch::Tensor send_logprobs, torch::Tensor src_ids,
+                         torch::Tensor src_logprobs,
+                         torch::Tensor selected_token_ranks,
+                         torch::Tensor local_cu_num_logits,
+                         int64_t num_local_reqs, int64_t max_num_logits_per_req,
+                         int64_t num_logprob_cols) {
+  using namespace vllm::rdna2_sample;
+  check_device(send_ids_ranks, "pack_logprobs_rdna2");
+  TORCH_CHECK(send_ids_ranks.scalar_type() == at::kLong &&
+                  send_logprobs.scalar_type() == at::kFloat &&
+                  local_cu_num_logits.scalar_type() == at::kInt,
+              "pack_logprobs_rdna2: invalid destination/cu dtypes");
+  TORCH_CHECK(
+      src_ids.scalar_type() == at::kLong || src_ids.scalar_type() == at::kInt,
+      "pack_logprobs_rdna2: src_ids must be int64/int32");
+  TORCH_CHECK(selected_token_ranks.scalar_type() == at::kLong ||
+                  selected_token_ranks.scalar_type() == at::kInt,
+              "pack_logprobs_rdna2: selected_token_ranks must be int64/int32");
+  TORCH_CHECK(supported_logits_dtype(src_logprobs),
+              "pack_logprobs_rdna2: src_logprobs must be fp32/fp16/bf16");
+  if (num_local_reqs <= 0 || max_num_logits_per_req <= 0) return;
+  const int64_t num_src_cols = src_ids.size(1);
+  const at::cuda::OptionalCUDAGuard guard(device_of(send_ids_ranks));
+  auto stream = at::cuda::getCurrentCUDAStream();
+  const dim3 grid((unsigned)num_local_reqs, (unsigned)max_num_logits_per_req);
+  auto* dst_ids = reinterpret_cast<int64_t*>(send_ids_ranks.data_ptr());
+  auto* dst_lp = reinterpret_cast<float*>(send_logprobs.data_ptr());
+  auto* cu_ptr =
+      reinterpret_cast<const int32_t*>(local_cu_num_logits.data_ptr());
+  const int64_t dst_ids_s = send_ids_ranks.stride(0);
+  const int64_t dst_lp_s = send_logprobs.stride(0);
+  const int64_t src_ids_s = src_ids.stride(0);
+  const int64_t src_lp_s = src_logprobs.stride(0);
+
+  auto launch = [&]<typename IdT, typename RankT>() {
+    dispatch_logits_dtype(src_logprobs, [&]<typename LpT>() {
+      pack_logprobs_kernel<IdT, LpT, RankT>
+          <<<grid, kSampleThreads, 0, stream.stream()>>>(
+              dst_ids, dst_ids_s, dst_lp, dst_lp_s,
+              reinterpret_cast<const IdT*>(src_ids.data_ptr()), src_ids_s,
+              reinterpret_cast<const LpT*>(src_logprobs.data_ptr()), src_lp_s,
+              reinterpret_cast<const RankT*>(selected_token_ranks.data_ptr()),
+              cu_ptr, max_num_logits_per_req, num_logprob_cols, num_src_cols);
+    });
+  };
+  if (src_ids.scalar_type() == at::kLong) {
+    if (selected_token_ranks.scalar_type() == at::kLong)
+      launch.template operator()<int64_t, int64_t>();
+    else
+      launch.template operator()<int64_t, int32_t>();
+  } else {
+    if (selected_token_ranks.scalar_type() == at::kLong)
+      launch.template operator()<int32_t, int64_t>();
+    else
+      launch.template operator()<int32_t, int32_t>();
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void unpack_logprobs_rdna2(
+    torch::Tensor gathered_ids_ranks, torch::Tensor gathered_logprobs,
+    torch::Tensor gathered_src_indices, torch::Tensor cu_num_logits,
+    torch::Tensor logprob_token_ids, torch::Tensor logprobs,
+    torch::Tensor selected_token_ranks, int64_t max_num_logits_per_req,
+    int64_t num_logprob_cols) {
+  using namespace vllm::rdna2_sample;
+  check_device(gathered_ids_ranks, "unpack_logprobs_rdna2");
+  TORCH_CHECK(gathered_ids_ranks.scalar_type() == at::kLong &&
+                  gathered_logprobs.scalar_type() == at::kFloat &&
+                  gathered_src_indices.scalar_type() == at::kLong &&
+                  cu_num_logits.scalar_type() == at::kInt &&
+                  logprob_token_ids.scalar_type() == at::kLong &&
+                  logprobs.scalar_type() == at::kFloat &&
+                  selected_token_ranks.scalar_type() == at::kLong,
+              "unpack_logprobs_rdna2: invalid tensor dtypes");
+  const int64_t num_reqs = gathered_src_indices.numel();
+  if (num_reqs <= 0 || max_num_logits_per_req <= 0) return;
+  const at::cuda::OptionalCUDAGuard guard(device_of(gathered_ids_ranks));
+  auto stream = at::cuda::getCurrentCUDAStream();
+  const dim3 grid((unsigned)num_reqs, (unsigned)max_num_logits_per_req);
+  unpack_logprobs_kernel<<<grid, kSampleThreads, 0, stream.stream()>>>(
+      reinterpret_cast<const int64_t*>(gathered_ids_ranks.data_ptr()),
+      gathered_ids_ranks.stride(0),
+      reinterpret_cast<const float*>(gathered_logprobs.data_ptr()),
+      gathered_logprobs.stride(0),
+      reinterpret_cast<const int64_t*>(gathered_src_indices.data_ptr()),
+      reinterpret_cast<const int32_t*>(cu_num_logits.data_ptr()),
+      reinterpret_cast<int64_t*>(logprob_token_ids.data_ptr()),
+      reinterpret_cast<float*>(logprobs.data_ptr()),
+      reinterpret_cast<int64_t*>(selected_token_ranks.data_ptr()),
+      max_num_logits_per_req, num_logprob_cols);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

@@ -1768,6 +1768,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # before computing the partial-vocab logits, so that the all-to-all
             # produces full-vocab logits for just the locally-owned requests.
             sample_hidden_states = hidden_states[sorted_logits_indices]
+            if phase_timer is not None:
+                phase_timer.mark("pre_logits")
             local_logits = self.model.compute_logits_local(sample_hidden_states)
             logits = all_to_all_vocab_shards(
                 local_logits,

@@ -933,6 +933,49 @@ void prompt_logprobs_token_ids_rdna2(torch::Tensor prompt_logprobs_token_ids,
                                      torch::Tensor all_token_ids,
                                      int64_t all_token_ids_stride);
 
+void build_shard_plan_rdna2(
+    torch::Tensor idx_mapping, torch::Tensor cu_num_logits,
+    torch::Tensor query_start_loc, torch::Tensor seq_lens,
+    torch::Tensor sorted_logits_indices, torch::Tensor gathered_src_indices,
+    torch::Tensor local_idx_mapping, torch::Tensor local_cu_num_logits,
+    torch::Tensor local_logits_indices,
+    torch::Tensor local_expanded_idx_mapping,
+    torch::Tensor local_expanded_local_pos, torch::Tensor local_seq_lens,
+    const std::optional<torch::Tensor>& owners, int64_t num_reqs,
+    int64_t local_logits_start, int64_t max_num_reqs_per_rank, int64_t tp_size,
+    int64_t tp_rank);
+
+void pack_sampler_output_rdna2(
+    torch::Tensor packed, torch::Tensor sampled_token_ids,
+    torch::Tensor num_sampled, torch::Tensor num_rejected,
+    const std::optional<torch::Tensor>& num_nans,
+    const std::optional<torch::Tensor>& local_cu_num_logits,
+    int64_t num_local_reqs, int64_t max_num_logits_per_req,
+    int64_t num_src_cols);
+
+void unpack_gathered_output_rdna2(torch::Tensor gathered,
+                                  torch::Tensor gathered_src_indices,
+                                  torch::Tensor sampled_token_ids,
+                                  torch::Tensor num_sampled,
+                                  torch::Tensor num_rejected,
+                                  const std::optional<torch::Tensor>& num_nans,
+                                  int64_t max_num_logits_per_req);
+
+void pack_logprobs_rdna2(torch::Tensor send_ids_ranks,
+                         torch::Tensor send_logprobs, torch::Tensor src_ids,
+                         torch::Tensor src_logprobs,
+                         torch::Tensor selected_token_ranks,
+                         torch::Tensor local_cu_num_logits,
+                         int64_t num_local_reqs, int64_t max_num_logits_per_req,
+                         int64_t num_logprob_cols);
+
+void unpack_logprobs_rdna2(
+    torch::Tensor gathered_ids_ranks, torch::Tensor gathered_logprobs,
+    torch::Tensor gathered_src_indices, torch::Tensor cu_num_logits,
+    torch::Tensor logprob_token_ids, torch::Tensor logprobs,
+    torch::Tensor selected_token_ranks, int64_t max_num_logits_per_req,
+    int64_t num_logprob_cols);
+
 void moe_w8a16_gemm_rdna2(torch::Tensor a, torch::Tensor c,
                           torch::Tensor b_q_weight, torch::Tensor b_scales,
                           torch::Tensor b_qzeros, torch::Tensor topk_weights,

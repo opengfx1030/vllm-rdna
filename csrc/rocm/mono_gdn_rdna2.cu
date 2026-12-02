@@ -84,7 +84,7 @@ struct Args {
   const int* qsl;     // spec or null
   const half* normw;  // [V]
   float scale, eps;
-  int sig, H, HV, CD, slots, tmax;
+  int sig, H, HV, CD, slots, tmax, M, N;
   float* ssq;       // [kCapRows, HV, kV/kBV] per-tile FP32 squared sums
   int* cnt;         // [kCapRows, HV] norm arrivals (zero between calls)
   int* cntqk;       // [kCapRows, H] q|k state arrivals (zero between calls)
@@ -207,13 +207,22 @@ __global__ void __launch_bounds__(kThreads) gdn_fused_k(const Args a) {
   const int tid = threadIdx.x, v_local = tid >> 3, ks = tid & 7;
   const int o_v = tile * kBV + v_local;
   const bool spec = a.nacc != nullptr;
+  const int VD = a.HV * kV;
+  // In padded FULL-CG spec verify (qsl[N] < M), zero the unmapped tail rows so
+  // every row of y[0..M-1] is deterministically written with torch.empty.
+  if (spec && seq == a.N - 1 && tile == 0) {
+    const int tail_start = min(max(a.qsl[a.N], 0), a.M);
+    for (int tok = tail_start; tok < a.M; tok++)
+      for (int i = tid; i < kV; i += kThreads)
+        a.y[(long)tok * VD + hv * kV + i] = __float2half(0.f);
+  }
   const long bos = spec ? a.qsl[seq] : seq;
+  const int row_end = spec ? min(a.qsl[seq + 1], a.M) : seq + 1;
   // a verify row never exceeds the state-index width (LDS is sized by it)
-  const int T = spec ? min(a.qsl[seq + 1] - (int)bos, a.tmax) : 1;
+  const int T = spec ? min(row_end - (int)bos, a.tmax) : 1;
   if (T <= 0) return;
   const int* srow = a.sidx + (long)seq * a.sidx_seq;
   const long cslot = srow[0];
-  const int VD = a.HV * kV;
   // Padded sequences may carry nacc=0. Never read their accepted-state index.
   if (cslot <= 0 || cslot >= a.slots) {
     if (tile == 0)
@@ -610,6 +619,8 @@ void mono_gdn_impl(const torch::Tensor& qkvz, const torch::Tensor& ba,
   a.CD = CD;
   a.slots = (int)std::min(conv_state.size(0), ssm_state.size(0));
   a.tmax = tmax;
+  a.M = M;
+  a.N = N;
   a.ssq = reinterpret_cast<float*>(sp);
   a.cnt = reinterpret_cast<int*>(sp + (int64_t)kCapRows * HV * 16);
   a.cntqk = reinterpret_cast<int*>(sp + (int64_t)kCapRows * HV * 20);

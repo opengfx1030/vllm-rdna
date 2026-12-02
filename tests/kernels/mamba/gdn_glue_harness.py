@@ -206,6 +206,8 @@ def make_layer(
     layer.gqa_interleaved_layout = False
     layer.disable_tp_for_ba_proj = False
     layer._mono_gdn_op = None
+    layer._ba_stream = None
+    layer._fused_gdn_gated_rms_norm = None
     layer._lq_layout = None
     layer._rdna_opaque_forward = True
     layer._rdna_strided_decode_inputs = True  # HI2: rdna2 decode, strided env on
@@ -214,8 +216,8 @@ def make_layer(
     layer._conv_state_arena = None
     layer._ssm_state_arena = None
     layer._rdna_decode_inplace = inplace
-    layer.get_state_shape = (
-        lambda: MambaStateShapeCalculator.gated_delta_net_state_shape(
+    layer.get_state_shape = lambda: (
+        MambaStateShapeCalculator.gated_delta_net_state_shape(
             1, H, HV, K, V, CONV_WIDTH, 0
         )
     )

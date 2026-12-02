@@ -1891,6 +1891,51 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
   rocm_ops.impl("prompt_logprobs_token_ids_rdna2", torch::kCUDA,
                 &prompt_logprobs_token_ids_rdna2);
 
+  rocm_ops.def(
+      "build_shard_plan_rdna2(Tensor idx_mapping, Tensor cu_num_logits, "
+      "Tensor query_start_loc, Tensor seq_lens, "
+      "Tensor(a!) sorted_logits_indices, Tensor(b!) gathered_src_indices, "
+      "Tensor(c!) local_idx_mapping, Tensor(d!) local_cu_num_logits, "
+      "Tensor(e!) local_logits_indices, "
+      "Tensor(f!) local_expanded_idx_mapping, "
+      "Tensor(g!) local_expanded_local_pos, Tensor(h!) local_seq_lens, "
+      "Tensor? owners, int num_reqs, int local_logits_start, "
+      "int max_num_reqs_per_rank, int tp_size, int tp_rank) -> ()");
+  rocm_ops.impl("build_shard_plan_rdna2", torch::kCUDA,
+                &build_shard_plan_rdna2);
+
+  rocm_ops.def(
+      "pack_sampler_output_rdna2(Tensor(a!) packed, Tensor sampled_token_ids, "
+      "Tensor num_sampled, Tensor num_rejected, Tensor? num_nans, "
+      "Tensor? local_cu_num_logits, int num_local_reqs, "
+      "int max_num_logits_per_req, int num_src_cols) -> ()");
+  rocm_ops.impl("pack_sampler_output_rdna2", torch::kCUDA,
+                &pack_sampler_output_rdna2);
+
+  rocm_ops.def(
+      "unpack_gathered_output_rdna2(Tensor gathered, "
+      "Tensor gathered_src_indices, Tensor(a!) sampled_token_ids, "
+      "Tensor(b!) num_sampled, Tensor(c!) num_rejected, Tensor(d!)? num_nans, "
+      "int max_num_logits_per_req) -> ()");
+  rocm_ops.impl("unpack_gathered_output_rdna2", torch::kCUDA,
+                &unpack_gathered_output_rdna2);
+
+  rocm_ops.def(
+      "pack_logprobs_rdna2(Tensor(a!) send_ids_ranks, "
+      "Tensor(b!) send_logprobs, Tensor src_ids, Tensor src_logprobs, "
+      "Tensor selected_token_ranks, Tensor local_cu_num_logits, "
+      "int num_local_reqs, int max_num_logits_per_req, "
+      "int num_logprob_cols) -> ()");
+  rocm_ops.impl("pack_logprobs_rdna2", torch::kCUDA, &pack_logprobs_rdna2);
+
+  rocm_ops.def(
+      "unpack_logprobs_rdna2(Tensor gathered_ids_ranks, "
+      "Tensor gathered_logprobs, Tensor gathered_src_indices, "
+      "Tensor cu_num_logits, Tensor(a!) logprob_token_ids, "
+      "Tensor(b!) logprobs, Tensor(c!) selected_token_ranks, "
+      "int max_num_logits_per_req, int num_logprob_cols) -> ()");
+  rocm_ops.impl("unpack_logprobs_rdna2", torch::kCUDA, &unpack_logprobs_rdna2);
+
   // v1 worker Mamba + M-RoPE + structured-output kernels (HIP ports of
   // model_states/mamba_hybrid.py, mamba_utils.py, gpu/mm/rope.py and
   // gpu/structured_outputs.py Triton kernels).
