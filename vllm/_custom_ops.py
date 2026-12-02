@@ -2747,6 +2747,28 @@ if hasattr(torch.ops, "_rocm_C") and hasattr(
 
 
 if hasattr(torch.ops, "_rocm_C") and hasattr(
+    torch.ops._rocm_C, "gdn_gated_rms_norm_quant_rdna2"
+):
+
+    @register_fake("_rocm_C::gdn_gated_rms_norm_quant_rdna2")
+    def _gdn_gated_rms_norm_quant_rdna2_fake(
+        x: torch.Tensor,
+        z: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        act_is_sigmoid: int = 0,
+        asym: bool = False,
+        shift: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        m, hv, v = x.shape
+        return (
+            x.new_empty((m, hv * v), dtype=torch.int8),
+            x.new_empty((m,), dtype=torch.float32),
+            x.new_empty((m,), dtype=torch.float32),
+        )
+
+
+if hasattr(torch.ops, "_rocm_C") and hasattr(
     torch.ops._rocm_C, "rdna_hc_down_up_mix_prefill_i8"
 ):
 
@@ -6423,6 +6445,21 @@ def w8a8_quant_act_rdna2(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """gfx1030 per-token int8 activation quantization for W8A8 prefill."""
     return torch.ops._rocm_C.w8a8_quant_act_rdna2(x, asym, shift)
+
+
+def gdn_gated_rms_norm_quant_rdna2(
+    x: torch.Tensor,
+    z: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    act_is_sigmoid: int = 0,
+    asym: bool = False,
+    shift: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """gfx1030 fused GDN gated RMSNorm + per-token int8 quant."""
+    return torch.ops._rocm_C.gdn_gated_rms_norm_quant_rdna2(
+        x, z, weight, eps, act_is_sigmoid, asym, shift
+    )
 
 
 def rdna_hc_down_up_mix_prefill_i8(

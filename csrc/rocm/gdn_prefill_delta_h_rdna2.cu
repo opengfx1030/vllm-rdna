@@ -95,7 +95,7 @@ __device__ __forceinline__ __half2 gdn_load_f16x2(const __half* p) {
 // multi-sequence batch can be resident: +16..17 % vs Triton at N=2 instead of
 // -19 %. The unroll factor below is what keeps the allocation inside that
 // budget (193 -> 113 VGPRs, no spill).
-template <typename ST>
+template <typename ST, bool INPLACE = false>
 __global__ void __launch_bounds__(GDN_THREADS)
     __attribute__((amdgpu_waves_per_eu(4, 8)))
     gdn_prefill_delta_h_packed_kernel(
@@ -103,13 +103,16 @@ __global__ void __launch_bounds__(GDN_THREADS)
         const __half* __restrict__ u,  // [B*T, H, V]
         const __half* __restrict__ w,  // [B*T, H, K]
         const float* __restrict__ g,   // [B*T, H] g_cumsum, fp32
-        const ST* __restrict__ h0,     // [N, H, V, K] state dtype, nullable
+        const ST* h0,                  // [N, H, V, K] or ssm_state pool
         __half* __restrict__ h,        // [B, NT, H, V, K] fp16 out (5D always)
-        ST* __restrict__ ht,           // [N, H, V, K] state dtype, nullable
+        ST* ht,                        // [N, H, V, K] or ssm_state pool
         __half* __restrict__ v_new,    // [B*T, H, V] fp16 out
         const int* __restrict__ cu_seqlens,     // [N+1] varlen, or nullptr
         const int* __restrict__ chunk_offsets,  // [N+1] varlen, or nullptr
-        int T, int H, int Hg, int N, int B, int NT, int store_final_state) {
+        int T, int H, int Hg, int N, int B, int NT, int store_final_state,
+        const int32_t* __restrict__ state_indices = nullptr,
+        const bool* __restrict__ has_initial_state = nullptr,
+        long state_stride_0 = 0, int num_state_slots = 0) {
   const int i_v = blockIdx.x;
   const int i_nh = blockIdx.y;
   const int i_n = i_nh / H;
@@ -144,7 +147,9 @@ __global__ void __launch_bounds__(GDN_THREADS)
     T_seq = T;
   }
   const int NT_seq = (T_seq + GDN_BT - 1) / GDN_BT;
-  if (NT_seq <= 0) return;
+  if constexpr (!INPLACE) {
+    if (NT_seq <= 0) return;
+  }
 
   // Per-batch base offset into 5D h. The 5D layout is [B, NT, H, V, K].
   // For non-varlen: h[i_b, i_t, i_h, ...] -> flat = (i_b*NT + i_t)*H*V*K + ...
@@ -157,11 +162,25 @@ __global__ void __launch_bounds__(GDN_THREADS)
     h_base_t = (long)i_n * NT_seq;
   }
 
-  // h tile h[o_v, k0 : k0+16] -> registers (16 fp32). Either from h0 or
-  // zeros (the wrapper normalizes h0=None to == zeros up front if it
-  // wants, but we also handle it here for convenience).
+  // h tile h[o_v, k0 : k0+16] -> registers (16 fp32).
+  int slot = -1;
+  bool valid_slot = false;
   float hreg[16];
-  if (h0 != nullptr) {
+  if constexpr (INPLACE) {
+    slot = state_indices[i_n];
+    valid_slot = (slot >= 0 && slot < num_state_slots);
+    const bool load_init =
+        valid_slot && (has_initial_state == nullptr || has_initial_state[i_n]);
+    if (load_init) {
+      const ST* p_h0 = h0 + (long)slot * state_stride_0 +
+                       (long)i_h * GDN_V * GDN_K + (long)o_v * GDN_K + k0;
+#pragma unroll
+      for (int j = 0; j < 16; ++j) hreg[j] = v_ok ? gdn_to_f32(p_h0[j]) : 0.0f;
+    } else {
+#pragma unroll
+      for (int j = 0; j < 16; ++j) hreg[j] = 0.0f;
+    }
+  } else if (h0 != nullptr) {
     const ST* p_h0 = h0 + (long)i_nh * GDN_V * GDN_K + (long)o_v * GDN_K + k0;
 #pragma unroll
     for (int j = 0; j < 16; ++j) hreg[j] = v_ok ? gdn_to_f32(p_h0[j]) : 0.0f;
@@ -325,7 +344,14 @@ __global__ void __launch_bounds__(GDN_THREADS)
 
   // Epilogue: persist the post-final h register state to the state slot
   // (fp32 keeps the full precision, fp16 rounds to nearest even).
-  if (store_final_state && v_ok) {
+  if constexpr (INPLACE) {
+    if (valid_slot && v_ok) {
+      ST* p_ht = ht + (long)slot * state_stride_0 + (long)i_h * GDN_V * GDN_K +
+                 (long)o_v * GDN_K + k0;
+#pragma unroll
+      for (int j = 0; j < 16; ++j) p_ht[j] = gdn_to_st<ST>(hreg[j]);
+    }
+  } else if (store_final_state && v_ok) {
     ST* p_ht = ht + (long)i_nh * GDN_V * GDN_K + (long)o_v * GDN_K + k0;
 #pragma unroll
     for (int j = 0; j < 16; ++j) p_ht[j] = gdn_to_st<ST>(hreg[j]);
@@ -377,20 +403,23 @@ __device__ __forceinline__ float gdn_ksum_dpp(float x) {
 //    operands instead of packing 16 half2 per token pair with v_perm. The two
 //    tokens of a pair sit 16 lanes apart in the same wave and trade halves of
 //    their 16-byte pieces with __shfl_xor while the chunk is staged.
-template <typename ST, int BV, bool KPAIR>
+template <typename ST, int BV, bool KPAIR, bool INPLACE = false>
 __global__ void __launch_bounds__(BV * 8)
     __attribute__((amdgpu_waves_per_eu(4, 8))) gdn_prefill_delta_h_pipe_kernel(
         const __half* __restrict__ k,  // [B*T, Hg, K]
         const __half* __restrict__ u,  // [B*T, H, V]
         const __half* __restrict__ w,  // [B*T, H, K]
         const float* __restrict__ g,   // [B*T, H] g_cumsum, fp32
-        const ST* __restrict__ h0,     // [N, H, V, K] state dtype, nullable
+        const ST* h0,                  // [N, H, V, K] or ssm_state pool
         __half* __restrict__ h,        // [B, NT, H, V, K] fp16 out (5D always)
-        ST* __restrict__ ht,           // [N, H, V, K] state dtype, nullable
+        ST* ht,                        // [N, H, V, K] or ssm_state pool
         __half* __restrict__ v_new,    // [B*T, H, V] fp16 out
         const int* __restrict__ cu_seqlens,     // [N+1] varlen, or nullptr
         const int* __restrict__ chunk_offsets,  // [N+1] varlen, or nullptr
-        int T, int H, int Hg, int N, int B, int NT, int store_final_state) {
+        int T, int H, int Hg, int N, int B, int NT, int store_final_state,
+        const int32_t* __restrict__ state_indices = nullptr,
+        const bool* __restrict__ has_initial_state = nullptr,
+        long state_stride_0 = 0, int num_state_slots = 0) {
   constexpr int THREADS = BV * 8;
   constexpr int KW_TOK = THREADS / 16;        // k/w tokens staged per pass
   constexpr int KW_PASSES = GDN_BT / KW_TOK;  // passes over the 64 tokens
@@ -429,7 +458,9 @@ __global__ void __launch_bounds__(BV * 8)
     T_seq = T;
   }
   const int NT_seq = (T_seq + GDN_BT - 1) / GDN_BT;
-  if (NT_seq <= 0) return;
+  if constexpr (!INPLACE) {
+    if (NT_seq <= 0) return;
+  }
 
   long h_base_t;
   if (cu_seqlens != nullptr) {
@@ -438,8 +469,24 @@ __global__ void __launch_bounds__(BV * 8)
     h_base_t = (long)i_n * NT_seq;
   }
 
+  int slot = -1;
+  bool valid_slot = false;
   float hreg[16];
-  if (h0 != nullptr) {
+  if constexpr (INPLACE) {
+    slot = state_indices[i_n];
+    valid_slot = (slot >= 0 && slot < num_state_slots);
+    const bool load_init =
+        valid_slot && (has_initial_state == nullptr || has_initial_state[i_n]);
+    if (load_init) {
+      const ST* p_h0 = h0 + (long)slot * state_stride_0 +
+                       (long)i_h * GDN_V * GDN_K + (long)o_v * GDN_K + k0;
+#pragma unroll
+      for (int j = 0; j < 16; ++j) hreg[j] = gdn_to_f32(p_h0[j]);
+    } else {
+#pragma unroll
+      for (int j = 0; j < 16; ++j) hreg[j] = 0.0f;
+    }
+  } else if (h0 != nullptr) {
     const ST* p_h0 = h0 + (long)i_nh * GDN_V * GDN_K + (long)o_v * GDN_K + k0;
 #pragma unroll
     for (int j = 0; j < 16; ++j) hreg[j] = gdn_to_f32(p_h0[j]);
@@ -492,7 +539,9 @@ __global__ void __launch_bounds__(BV * 8)
     pg = g_ok ? gv : 0.0f;
     pgl = p_g[(long)(chunk_start + last) * H];
   };
-  fetch(0, T_seq < GDN_BT ? T_seq : GDN_BT);
+  if (NT_seq > 0) {
+    fetch(0, T_seq < GDN_BT ? T_seq : GDN_BT);
+  }
 
   for (int i_t = 0; i_t < NT_seq; ++i_t) {
     const int chunk_start = i_t * GDN_BT;
@@ -622,7 +671,14 @@ __global__ void __launch_bounds__(BV * 8)
     p_h += stride_h;
   }
 
-  if (store_final_state) {
+  if constexpr (INPLACE) {
+    if (valid_slot) {
+      ST* p_ht = ht + (long)slot * state_stride_0 + (long)i_h * GDN_V * GDN_K +
+                 (long)o_v * GDN_K + k0;
+#pragma unroll
+      for (int j = 0; j < 16; ++j) p_ht[j] = gdn_to_st<ST>(hreg[j]);
+    }
+  } else if (store_final_state) {
     ST* p_ht = ht + (long)i_nh * GDN_V * GDN_K + (long)o_v * GDN_K + k0;
 #pragma unroll
     for (int j = 0; j < 16; ++j) p_ht[j] = gdn_to_st<ST>(hreg[j]);
@@ -810,6 +866,144 @@ void gdn_prefill_delta_h_rdna2(torch::Tensor k, torch::Tensor u,
     GDN_PREFILL_LAUNCH(float, h0p, htp);
   }
 #undef GDN_PREFILL_LAUNCH
+#undef GDN_PREFILL_PIPE
 #undef GDN_PREFILL_ARGS
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void gdn_prefill_delta_h_inplace_rdna2(
+    torch::Tensor k, torch::Tensor u, torch::Tensor w, torch::Tensor g,
+    torch::Tensor h, torch::Tensor v_new, torch::Tensor ssm_state,
+    torch::Tensor state_indices,
+    c10::optional<torch::Tensor> has_initial_state, torch::Tensor cu_seqlens,
+    torch::Tensor chunk_offsets, int64_t chunk_size) {
+  TORCH_CHECK(chunk_size == GDN_BT,
+              "gdn_prefill_delta_h_inplace_rdna2 requires chunk_size == 64");
+  TORCH_CHECK(k.scalar_type() == at::kHalf && u.scalar_type() == at::kHalf &&
+                  w.scalar_type() == at::kHalf,
+              "gdn_prefill_delta_h_inplace_rdna2 is fp16-only (gfx1030)");
+  TORCH_CHECK(g.scalar_type() == at::kFloat, "g must be fp32 [1, T, H]");
+  TORCH_CHECK(h.scalar_type() == at::kHalf, "h must be fp16 [1, NT, H, V, K]");
+  TORCH_CHECK(v_new.scalar_type() == at::kHalf, "v_new must be fp16");
+  TORCH_CHECK(k.dim() == 4 && k.stride(-1) == 1 && k.size(0) == 1,
+              "k must be [1, T, Hg, K] contiguous in last dim");
+  TORCH_CHECK(u.dim() == 4 && u.stride(-1) == 1 && u.size(0) == 1,
+              "u must be [1, T, H, V] contiguous in last dim");
+  TORCH_CHECK(w.dim() == 4 && w.stride(-1) == 1 && w.size(0) == 1,
+              "w must be [1, T, H, K] contiguous in last dim");
+  TORCH_CHECK(g.dim() == 3 && g.stride(-1) == 1 && g.size(0) == 1,
+              "g must be [1, T, H] contiguous in last dim");
+
+  const int B = 1;
+  const int T = k.size(1);
+  const int Hg = k.size(2);
+  const int K = k.size(3);
+  const int H = u.size(2);
+  const int V = u.size(3);
+  TORCH_CHECK(K == GDN_K && V == GDN_V && H % Hg == 0,
+              "gdn_prefill_delta_h_inplace_rdna2: require K=V=128 and H%Hg==0");
+  TORCH_CHECK(u.size(1) == T && w.size(1) == T && g.size(1) == T,
+              "k/u/w/g length mismatch");
+
+  TORCH_CHECK(cu_seqlens.dim() == 1 && cu_seqlens.scalar_type() == at::kInt,
+              "cu_seqlens must be int32 [N+1]");
+  TORCH_CHECK(
+      chunk_offsets.dim() == 1 && chunk_offsets.scalar_type() == at::kInt,
+      "chunk_offsets must be int32 [N+1]");
+  const int N = cu_seqlens.size(0) - 1;
+  TORCH_CHECK(N >= 1, "need at least one sequence");
+
+  const auto state_ty = ssm_state.scalar_type();
+  TORCH_CHECK((state_ty == at::kFloat || state_ty == at::kHalf) &&
+                  ssm_state.dim() == 4 && ssm_state.size(1) == H &&
+                  ssm_state.size(2) == V && ssm_state.size(3) == K &&
+                  ssm_state.stride(3) == 1 && ssm_state.stride(2) == K &&
+                  ssm_state.stride(1) == V * K,
+              "ssm_state must be fp32/fp16 [num_slots, H, V, K] with dense "
+              "per-slot rows");
+  TORCH_CHECK(state_indices.dim() == 1 && state_indices.size(0) == N &&
+                  (state_indices.scalar_type() == at::kInt ||
+                   state_indices.scalar_type() == at::kLong),
+              "state_indices must be int32/int64 [N]");
+  torch::Tensor idx_i32 = (state_indices.scalar_type() == at::kInt)
+                              ? state_indices.contiguous()
+                              : state_indices.to(at::kInt).contiguous();
+  const bool has_init_flag =
+      has_initial_state.has_value() && has_initial_state->defined();
+  torch::Tensor init_c;
+  const bool* init_ptr = nullptr;
+  if (has_init_flag) {
+    TORCH_CHECK(has_initial_state->dim() == 1 &&
+                    has_initial_state->size(0) == N &&
+                    has_initial_state->scalar_type() == at::kBool,
+                "has_initial_state must be bool [N]");
+    init_c = has_initial_state->contiguous();
+    init_ptr = init_c.data_ptr<bool>();
+  }
+
+  if (N == 0) return;
+
+  const int NT_total = h.size(1);
+  const long state_stride_0 = ssm_state.stride(0);
+  const int num_state_slots = static_cast<int>(ssm_state.size(0));
+
+  const at::cuda::OptionalCUDAGuard guard(k.device());
+  auto stream = at::cuda::getCurrentCUDAStream();
+  dim3 grid((V + GDN_BV - 1) / GDN_BV, N * H);
+  constexpr int kSmem =
+      (2 * GDN_BT * GDN_K + GDN_BT * GDN_BV) * (int)sizeof(__half) +
+      GDN_BT * (int)sizeof(float);
+
+  int variant = 1;
+  {
+    const char* e = ::getenv("VLLM_RDNA_GDN_DH_PIPE");
+    if (e != nullptr && e[0] >= '0' && e[0] <= '4' && e[1] == '\0') {
+      variant = e[0] - '0';
+    }
+    if (variant > 0 &&
+        (((uintptr_t)k.data_ptr() | (uintptr_t)u.data_ptr() |
+          (uintptr_t)w.data_ptr() | (uintptr_t)v_new.data_ptr()) &
+         15) != 0) {
+      variant = 0;
+    }
+  }
+#define GDN_INPLACE_ARGS(SPTR)                                               \
+  reinterpret_cast<const __half*>(k.data_ptr()),                             \
+      reinterpret_cast<const __half*>(u.data_ptr()),                         \
+      reinterpret_cast<const __half*>(w.data_ptr()), g.data_ptr<float>(),    \
+      SPTR, reinterpret_cast<__half*>(h.data_ptr()), SPTR,                   \
+      reinterpret_cast<__half*>(v_new.data_ptr()),                           \
+      cu_seqlens.data_ptr<int>(), chunk_offsets.data_ptr<int>(), T, H, Hg,   \
+      N, B, NT_total, 1, idx_i32.data_ptr<int32_t>(), init_ptr,              \
+      state_stride_0, num_state_slots
+#define GDN_INPLACE_PIPE(ST, BVN, KP, SPTR)           \
+  gdn_prefill_delta_h_pipe_kernel<ST, BVN, KP, true>  \
+      <<<dim3(V / BVN, N * H), BVN * 8, 0, stream>>>( \
+          GDN_INPLACE_ARGS(SPTR))
+#define GDN_INPLACE_LAUNCH(ST, SPTR)         \
+  do {                                       \
+    if (variant == 4) {                      \
+      GDN_INPLACE_PIPE(ST, 64, true, SPTR);  \
+    } else if (variant == 3) {               \
+      GDN_INPLACE_PIPE(ST, 32, true, SPTR);  \
+    } else if (variant == 2) {               \
+      GDN_INPLACE_PIPE(ST, 64, false, SPTR); \
+    } else if (variant == 1) {               \
+      GDN_INPLACE_PIPE(ST, 32, false, SPTR); \
+    } else {                                 \
+      gdn_prefill_delta_h_packed_kernel<ST, true> \
+          <<<grid, GDN_THREADS, kSmem, stream>>>(GDN_INPLACE_ARGS(SPTR)); \
+    }                                        \
+  } while (0)
+  if (state_ty == at::kHalf) {
+    __half* sp = reinterpret_cast<__half*>(ssm_state.data_ptr());
+    GDN_INPLACE_LAUNCH(__half, sp);
+  } else {
+    float* sp = ssm_state.data_ptr<float>();
+    GDN_INPLACE_LAUNCH(float, sp);
+  }
+#undef GDN_INPLACE_LAUNCH
+#undef GDN_INPLACE_PIPE
+#undef GDN_INPLACE_ARGS
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
