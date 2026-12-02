@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <limits>
 
+#include "fa_rdna2_common.cuh"
 #include "int8_kv_layout_common.cuh"
 #include "rdna2_scratch.cuh"
 
@@ -41,7 +42,6 @@ using vllm::int8_kv::pack_u8x4_from_lanes;
 using vllm::int8_kv::sdot4;
 using vllm::int8_kv::unpack_scale_zero;
 
-constexpr int kMaxSplits = 16;
 constexpr int kWritePrefillThreads = 128;
 
 // ---------------------------------------------------------------------------
@@ -117,47 +117,6 @@ __device__ __forceinline__ void quantize_q_group(float qf, int& q_i,
   const float inv_scale = (absmax > 0.0f) ? (127.0f / absmax) : 0.0f;
   q_i = min(127, max(-127, static_cast<int>(rintf(qf * inv_scale))));
   q_fsum = fsum;
-}
-
-__device__ __forceinline__ bool int8_fa_masked(int q, int k, int causal,
-                                               int sliding_window) {
-  return (causal && k > q) ||
-         (sliding_window > 0 &&
-          (q - k >= sliding_window || (!causal && k - q >= sliding_window)));
-}
-
-__device__ __forceinline__ void int8_fa_clip_kv_walk(int& lo, int& hi,
-                                                     int q_first, int rows,
-                                                     int causal,
-                                                     int sliding_window,
-                                                     int tile) {
-  if (causal) hi = min(hi, q_first + rows);
-  if (sliding_window > 0) {
-    if (!causal) hi = min(hi, q_first + rows - 1 + sliding_window);
-    const int first = q_first - sliding_window + 1;
-    if (first > lo) lo += (first - lo) / tile * tile;
-  }
-}
-
-__device__ __forceinline__ int int8_fa_decode_token_seq(
-    const int* cu_query_lens, int num_seqs, int tok, const int* seq_lens,
-    int& kv_len) {
-  if (cu_query_lens == nullptr) {
-    kv_len = seq_lens[tok];
-    return tok;
-  }
-  int lo = 0, hi = num_seqs;
-  while (hi - lo > 1) {
-    const int mid = (lo + hi) >> 1;
-    if (cu_query_lens[mid] <= tok) {
-      lo = mid;
-    } else {
-      hi = mid;
-    }
-  }
-  const int end = cu_query_lens[lo + 1];
-  kv_len = tok < end ? seq_lens[lo] - (end - 1 - tok) : 0;
-  return lo;
 }
 
 // ---------------------------------------------------------------------------
@@ -286,8 +245,8 @@ __global__ __launch_bounds__(128)
   if (token_idx >= num_tokens || h_q >= H_q || split >= kv_splits) return;
 
   int seq_len;
-  const int seq = int8_fa_decode_token_seq(cu_query_lens, num_seqs, token_idx,
-                                           seq_lens, seq_len);
+  const int seq = fa_decode_token_seq(cu_query_lens, num_seqs, token_idx,
+                                      seq_lens, seq_len);
   const int64_t partial_base =
       (static_cast<int64_t>(token_idx) * H_q + h_q) * kv_splits + split;
   if (seq_len <= 0) {
@@ -575,58 +534,9 @@ __global__ __launch_bounds__(128)
     O_partial[partial_base * HEAD_DIM + d] = sum;
   }
   if (t == 0) {
-    M_partial[partial_base] = m_i;
+    M_partial[partial_base] =
+        (m_i == -INFINITY) ? -INFINITY : (m_i * 0.6931471805599453f);
     L_partial[partial_base] = l_i;
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Decode Stage 2: combine split-K partials
-// ---------------------------------------------------------------------------
-
-__global__ __launch_bounds__(256) void int8_decode_combine_kernel(
-    const float* __restrict__ O_partial, const float* __restrict__ M_partial,
-    const float* __restrict__ L_partial, half* __restrict__ O, const int B,
-    const int H_q, const int kv_splits, const int D) {
-  const int b = blockIdx.x;
-  const int h_q = blockIdx.y;
-  const int t = threadIdx.x;
-  if (b >= B || h_q >= H_q) return;
-
-  __shared__ float sM[kMaxSplits];
-  __shared__ float sL[kMaxSplits];
-  __shared__ float sWg[kMaxSplits + 1];
-
-  const int64_t head_base = (static_cast<int64_t>(b) * H_q + h_q) * kv_splits;
-  if (t < kv_splits) {
-    sM[t] = M_partial[head_base + t];
-    sL[t] = L_partial[head_base + t];
-  }
-  __syncthreads();
-
-  if (t == 0) {
-    float m_global = -INFINITY;
-    for (int s = 0; s < kv_splits; ++s) {
-      m_global = fmaxf(m_global, sM[s]);
-    }
-    float den = 0.0f;
-    for (int s = 0; s < kv_splits; ++s) {
-      const float w = (sM[s] == -INFINITY) ? 0.0f : exp2f(sM[s] - m_global);
-      sWg[s] = w;
-      den += w * sL[s];
-    }
-    sWg[kv_splits] = den;
-  }
-  __syncthreads();
-
-  if (t < D) {
-    float num = 0.0f;
-    for (int s = 0; s < kv_splits; ++s) {
-      num += sWg[s] * O_partial[(head_base + s) * D + t];
-    }
-    const float den = sWg[kv_splits];
-    O[(static_cast<int64_t>(b) * H_q + h_q) * D + t] =
-        __float2half_rn(den > 0.0f ? num / den : 0.0f);
   }
 }
 
@@ -820,8 +730,8 @@ __global__ __launch_bounds__(256)
   };
 
   int kv_lo = 0, kv_hi = seq_len;
-  int8_fa_clip_kv_walk(kv_lo, kv_hi, q_base_local, br_size, causal,
-                       sliding_window, BC);
+  fa_clip_kv_walk(kv_lo, kv_hi, q_base_local, br_size, causal, sliding_window,
+                  BC);
 
   const int64_t k_ds0 = layout.data_stride[0][0];
   const int64_t k_h_off = static_cast<int64_t>(h_kv) * layout.data_stride[0][1];
@@ -1050,11 +960,9 @@ __global__ __launch_bounds__(256)
         const bool rv = (qr < br_size);
         const int q_pos = q_base_local + qr;
         const bool vis0 =
-            rv && k0_in &&
-            !int8_fa_masked(q_pos, k_idx0, causal, sliding_window);
+            rv && k0_in && !fa_masked(q_pos, k_idx0, causal, sliding_window);
         const bool vis1 =
-            rv && k1_in &&
-            !int8_fa_masked(q_pos, k_idx1, causal, sliding_window);
+            rv && k1_in && !fa_masked(q_pos, k_idx1, causal, sliding_window);
         const float s0 = vis0 ? (sacc[ri][0] * scale_log2) : -INFINITY;
         const float s1 = vis1 ? (sacc[ri][1] * scale_log2) : -INFINITY;
         float tmax = fmaxf(s0, s1);
@@ -1337,7 +1245,7 @@ void fa_rdna2_paged_int8_fp16_block(
   TORCH_CHECK(D64 == 128 || D64 == 256, "INT8 FA requires D=128 or 256");
   TORCH_CHECK(block_size > 0 && block_size <= INT32_MAX,
               "block_size must fit positive int32");
-  TORCH_CHECK(kv_splits >= 1 && kv_splits <= kMaxSplits,
+  TORCH_CHECK(kv_splits >= 1 && kv_splits <= MAX_SPLITS,
               "kv_splits must be in [1, 16]");
   TORCH_CHECK(sliding_window >= 0 && sliding_window <= INT32_MAX,
               "sliding_window must fit nonnegative int32");
@@ -1439,10 +1347,9 @@ void fa_rdna2_paged_int8_fp16_block(
           groups, fscale, win, cu, ns, layout);
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    int8_decode_combine_kernel<<<dim3(nt, hq), d, 0, stream.stream()>>>(
-        op.data_ptr<float>(), mp.data_ptr<float>(), lp.data_ptr<float>(), o, nt,
-        hq, splits, d);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    fa_rdna2_launch_decode_combine(op.data_ptr<float>(), mp.data_ptr<float>(),
+                                   lp.data_ptr<float>(), o, nt, hq, splits, d,
+                                   stream.stream());
     return;
   }
 
