@@ -653,6 +653,15 @@ class RdnaAttentionImpl(AttentionImpl):
             out.copy_(dst)
         return output
 
+    def _forward_int4_fp16(
+        self,
+        query: torch.Tensor,
+        kv_cache: torch.Tensor,
+        metadata: RdnaAttentionMetadata,
+        output: torch.Tensor,
+    ) -> torch.Tensor:
+        return self._forward_packed_fp16(query, kv_cache, metadata, output)
+
     def _forward_packed_fp16(
         self,
         query: torch.Tensor,
