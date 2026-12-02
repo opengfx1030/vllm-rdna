@@ -134,7 +134,7 @@ def run_cells(tmp_path: Path, **env: str) -> list[str]:
         "QUIET_POLL": "1",
         **env,
     }
-    (tmp_path / "quiet").mkdir()
+    (tmp_path / "quiet").mkdir(exist_ok=True)
     res = subprocess.run(
         ["bash", str(port_dir / "serve_validate.sh")],
         capture_output=True,
@@ -225,3 +225,29 @@ def test_stall_probe_gets_a_fresh_window_when_the_cells_aged_it(tmp_path):
         "STALL PROBE",
         "quiet window closed",
     ]
+
+
+@pytest.mark.skipif(shutil.which("perl") is None, reason="needs setsid or perl")
+def test_window_yields_immediately_when_a_booter_is_waiting(tmp_path):
+    quiet_dir = tmp_path / "quiet"
+    quiet_dir.mkdir(exist_ok=True)
+    # Pre-create a waiter marker from another booter; quiet_recent() must ignore
+    # it (so our own boot proceeds), and quiet_renew() must yield between cells.
+    (quiet_dir / ".boot-waiting.999").write_text("")
+    lines = run_cells(tmp_path, QUIET_WIN_MAX="600", QUIET_GAP="1")
+    assert events(lines) == [
+        "quiet window open",
+        "bench bench-",
+        "quiet window closed",
+        "quiet gap",
+        "quiet window open",
+        "bench bench-",
+        "quiet window closed",
+        "quiet gap",
+        "quiet window open",
+        "bench bench-",
+        "quiet window closed",
+    ]
+    assert any(
+        "1 s without a window between cells (booter waiting)" in line for line in lines
+    )

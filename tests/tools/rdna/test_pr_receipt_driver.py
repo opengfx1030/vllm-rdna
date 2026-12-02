@@ -335,7 +335,7 @@ def test_ab_run_writes_the_receipt(harness):
         assert b["args"][:3] == ["VLLM_SERVER_DEV_MODE=1", "SEQS=4"] + b["args"][2:3]
         assert b["env"]["RESET_PREFIX_CACHE"] == "1"
         assert b["env"]["HIP_VISIBLE_DEVICES"] == "2,3,4,5"
-        assert b["env"]["QUIET_OWN"] == "tester" and b["env"]["QUIET_WIN_MAX"] == "240"
+        assert b["env"]["QUIET_OWN"] == "tester" and b["env"]["QUIET_WIN_MAX"] == "480"
     assert xa["env"]["SERVE_TREE"] == str(h.base) == a1["env"]["SERVE_TREE"]
     assert xb["env"]["SERVE_TREE"] == str(h.head) == b1["env"]["SERVE_TREE"]
     receipt = h.receipt()
