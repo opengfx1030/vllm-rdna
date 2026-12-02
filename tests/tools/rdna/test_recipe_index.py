@@ -158,12 +158,16 @@ def test_flashnext_w8a8_mtp4_emits_dynamic_schedule_and_split_cg_sizes(tmp_path)
         320,
         448,
         576,
+        1056,
     ]
+    assert tokens[tokens.index("--decode-stall-budget-ms") + 1] == "285"
+    assert tokens[tokens.index("--decode-time-share") + 1] == "0.20"
     assert "cudagraph_capture_sizes" not in comp
     assert "index_share_for_mtp_iteration" not in spec
+    assert "VLLM_RDNA2_W4A8_MOE_MIN_TOKENS" not in result.stdout
 
 
-def test_flashnext_w8a8_mtp4_adaptive_and_index_share_toggles(tmp_path):
+def test_flashnext_w8a8_mtp4_dynamic_mode_toggles(tmp_path):
     import json
     import shlex
 
@@ -188,28 +192,15 @@ def test_flashnext_w8a8_mtp4_adaptive_and_index_share_toggles(tmp_path):
     assert "speculator_options" not in static_spec
     assert "index_share_for_mtp_iteration" not in static_spec
 
-    # Opt-in index_share works via trailing KEY=val and env var without exporting
-    # VLLM_RDNA_MTP_INDEX_SHARE into the child vLLM environment.
-    for res in (
-        plan(tmp_path, "flashnext-w8a8-mtp4", "VLLM_RDNA_MTP_INDEX_SHARE=1"),
-        plan(
-            tmp_path,
-            "flashnext-w8a8-mtp4",
-            extra_env={"VLLM_RDNA_MTP_INDEX_SHARE": "1"},
-        ),
-    ):
-        spec = _parse_spec(res)
-        assert spec["method"] == "mtp"
-        assert spec["num_speculative_tokens"] == 4
-        assert spec["num_speculative_tokens_per_batch_size"] == [[1, 8, 4]]
-        assert spec["speculator_options"] == {"adaptive_k": {}}
-        assert spec["index_share_for_mtp_iteration"] is True
-        assert "VLLM_RDNA_MTP_INDEX_SHARE" not in res.stdout
+    # MTP_ADAPTIVE_OPTIONS forwards overrides into adaptive_k.
+    opts_res = plan(
+        tmp_path,
+        "flashnext-w8a8-mtp4",
+        'MTP_ADAPTIVE_OPTIONS={"min_tokens":2}',
+    )
+    opts_spec = _parse_spec(opts_res)
+    assert opts_spec["speculator_options"] == {"adaptive_k": {"min_tokens": 2}}
 
     bad = plan(tmp_path, "flashnext-w8a8-mtp4", "MTP_DYNAMIC_MODE=bogus")
     assert bad.returncode != 0
     assert "MTP_DYNAMIC_MODE" in bad.stderr
-
-    bad_idx = plan(tmp_path, "flashnext-w8a8-mtp4", "VLLM_RDNA_MTP_INDEX_SHARE=2")
-    assert bad_idx.returncode != 0
-    assert "VLLM_RDNA_MTP_INDEX_SHARE" in bad_idx.stderr

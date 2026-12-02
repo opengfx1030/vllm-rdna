@@ -497,7 +497,7 @@ def test_rdna_dense_gemm_w8a16_tile_dispatch_cutoff(
     expect_tile: bool,
 ):
     """_rdna_dense_gemm dispatches M >= 8 to rdna_gemm_w8a16_smallm and
-    M <= 7 to gemv_i8_rdna2 (and falls back when _W8A16_TILE_EN is False)."""
+    M <= 7 to gemv_i8_rdna2."""
     from vllm import _custom_ops as ops
     from vllm.model_executor.layers import rdna_ops
 
@@ -529,9 +529,3 @@ def test_rdna_dense_gemm_w8a16_tile_dispatch_cutoff(
     assert calls == ["tile" if expect_tile else "gemv"]
     ref = torch.nn.functional.linear(x.float(), (w_i8.float() * scale.float()[:, None]))
     torch.testing.assert_close(out.float(), ref, atol=5e-2, rtol=2e-2)
-
-    if expect_tile:
-        calls.clear()
-        monkeypatch.setattr(rdna_ops, "_W8A16_TILE_EN", False)
-        rdna_ops._rdna_dense_gemm(x, dummy_w, w_i8, scale, None)
-        assert calls == ["gemv"]

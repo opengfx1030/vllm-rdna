@@ -17,42 +17,41 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-# Calibrated to post-Phase-3 4x V620 (gfx1030, TP=4/EP=4, FULL_AND_PIECEWISE)
-# decode step wall times on Qwen3.8-Flash-Next-W4A16 + W8A8 + MTP=4
-# (c=1..8 at K=4,4,3,3,2,2,2,2: 22.29, 29.77, 32.91, 37.89, 37.43, 40.14,
-# 43.62, 47.60 ms).
+# Calibrated to 23 observed (c, K) pure-decode step wall medians on 4x V620
+# (gfx1030, TP=4/EP=4, FULL_AND_PIECEWISE) Qwen3.8-Flash-Next-W4A16 + W8A8 +
+# MTP=4 (c=1..8 x K=2..4; RMSE 0.65 ms, max |err| 1.41 ms).
 _V620_TP4_MTP_STEP_COST = StepCostModel(
     forward_ms=(
-        14.64,
-        15.49,
-        16.34,
-        17.19,
-        18.04,
-        19.46,
-        20.88,
-        22.30,
-        23.72,
-        25.14,
-        26.52,
-        27.88,
-        29.22,
-        30.54,
-        31.84,
-        33.12,
-        34.36,
-        35.58,
-        36.78,
-        37.95,
-        39.10,
-        40.22,
-        41.32,
-        42.40,
+        9.95,
+        11.77,
+        13.64,
+        15.60,
+        18.02,
+        20.20,
+        22.14,
+        23.95,
+        25.79,
+        26.76,
+        27.68,
+        28.76,
+        30.22,
+        31.88,
+        33.61,
+        35.25,
+        36.49,
+        37.58,
+        38.77,
+        39.87,
+        40.67,
+        41.86,
+        43.21,
+        44.49,
     ),
-    forward_row_ms=1.04,
+    forward_row_ms=0.98,
     base_ms=1.25,
     draft_ms=0.70,
     draft_token_ms=0.50,
-    draft_request_ms=0.30,
+    draft_request_ms=0.0,
     host_ms=0.30,
 )
 _DEFAULT_ADAPTIVE_MIN_TOKENS = 2

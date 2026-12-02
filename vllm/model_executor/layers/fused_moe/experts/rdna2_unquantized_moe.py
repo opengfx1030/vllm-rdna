@@ -28,6 +28,7 @@ import os
 
 import torch
 
+import vllm.envs as envs
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm import _custom_ops as ops
 from vllm.logger import init_logger
@@ -55,7 +56,7 @@ def _mtp_moe_quant_mode() -> str:
     on Flash-Next and accelerating MTP MoE by ~3.5x on gfx1030). Set
     ``VLLM_RDNA_MTP_MOE_QUANT=none`` to keep FP16 experts.
     """
-    return os.environ.get("VLLM_RDNA_MTP_MOE_QUANT", "w4a16").strip().lower()
+    return envs.VLLM_RDNA_MTP_MOE_QUANT.strip().lower()
 
 
 def _is_mtp_moe_layer(layer: torch.nn.Module) -> bool:

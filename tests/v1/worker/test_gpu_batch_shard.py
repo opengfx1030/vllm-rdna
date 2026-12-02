@@ -859,7 +859,8 @@ def test_batch_sharded_sampling_auto_enables_on_rdna2_and_respects_rollback(
     monkeypatch: pytest.MonkeyPatch,
 ):
     """On RDNA2 with TP > 1, unset enable_batch_sharded_sampling auto-enables
-    unless rolled back via VLLM_RDNA_BATCH_SHARD_SAMPLE=0 or P2P-less head AR."""
+    unless disabled via --no-enable-batch-sharded-sampling (False) or P2P-less
+    head AR."""
     from vllm.config.vllm import VllmConfig
     from vllm.platforms import rdna as rdna_plat
 
@@ -876,24 +877,13 @@ def test_batch_sharded_sampling_auto_enables_on_rdna2_and_respects_rollback(
             model_config=SimpleNamespace(max_logprobs=20, return_sampling_mask=False),
         )
 
-    monkeypatch.setenv("VLLM_RDNA_BATCH_SHARD_SAMPLE", "1")
     cfg = _make_cfg(None)
     VllmConfig._validate_batch_sharded_sampling(cfg)
     assert cfg.parallel_config.enable_batch_sharded_sampling is True
-
-    # Explicit rollback disables auto-enable and batch_sharded_sampling_enabled.
-    monkeypatch.setenv("VLLM_RDNA_BATCH_SHARD_SAMPLE", "0")
-    cfg_off = _make_cfg(None)
-    VllmConfig._validate_batch_sharded_sampling(cfg_off)
-    assert cfg_off.parallel_config.enable_batch_sharded_sampling is False
-    monkeypatch.setattr(batch_shard, "_ON_RDNA2", True)
     fake_model = SimpleNamespace(compute_logits_local=lambda x: x)
-    assert (
-        batch_shard.batch_sharded_sampling_enabled(_make_cfg(True), fake_model) is False
-    )
+    assert batch_shard.batch_sharded_sampling_enabled(cfg, fake_model) is True
 
     # P2P-less head-allreduce hosts or TP=1 or explicit False stay off.
-    monkeypatch.setenv("VLLM_RDNA_BATCH_SHARD_SAMPLE", "1")
     monkeypatch.setenv("VLLM_RDNA_HEAD_ALLREDUCE", "1")
     cfg_ar = _make_cfg(None)
     VllmConfig._validate_batch_sharded_sampling(cfg_ar)
@@ -907,6 +897,10 @@ def test_batch_sharded_sampling_auto_enables_on_rdna2_and_respects_rollback(
     cfg_explicit_off = _make_cfg(False)
     VllmConfig._validate_batch_sharded_sampling(cfg_explicit_off)
     assert cfg_explicit_off.parallel_config.enable_batch_sharded_sampling is False
+    assert (
+        batch_shard.batch_sharded_sampling_enabled(cfg_explicit_off, fake_model)
+        is False
+    )
 
 
 def test_all_to_all_vocab_shards_zero_rows_skips_collective(

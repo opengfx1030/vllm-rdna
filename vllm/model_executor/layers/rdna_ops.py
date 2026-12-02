@@ -34,9 +34,9 @@ _DECODE_I8_MAX = int(os.environ.get("VLLM_RDNA_DECODE_I8_MAX", "32") or 8)
 _HC_I8_MAX = int(os.environ.get("VLLM_RDNA_HC_I8_MAX", "16") or 8)
 # Native W8A16 (exact fp16 A x int8 W) tiled kernels for multi-request decode
 # batches (M = 8..64, e.g. Dynamic-K verify M=10, 12, 15, 16, 18, 21, 24, 30, 40):
-# beats gemv_i8_rdna2 on 100% of shapes for M >= 8 with zero activation quant loss.
-_W8A16_TILE_EN = os.environ.get("VLLM_RDNA_W8A16_TILE", "1") != "0"
-_W8A16_DENSE_MIN = int(os.environ.get("VLLM_RDNA_W8A16_DENSE_MIN", "8") or 8)
+# beats gemv_i8_rdna2 on 9/10 shapes at M=8 and 10/10 for M>=9 with zero
+# activation quant loss.
+_W8A16_DENSE_MIN = 8
 _W8A16_TILE_MAX = 64
 # Native W8A8 sdot4 dense prefill GEMM (csrc/rocm/gemm_w8a8_i8_rdna2.cu).
 # Opt-in via VLLM_RDNA_DENSE_W8A8_PREFILL=1 for M >= _W8A8_PREFILL_MIN.
@@ -171,8 +171,7 @@ def _rdna_dense_gemm(
     n = _ntok(x)
     key = rdna_rot.key_for(weight_i8, key)
     if (
-        _W8A16_TILE_EN
-        and _W8A16_DENSE_MIN <= n <= _W8A16_TILE_MAX
+        _W8A16_DENSE_MIN <= n <= _W8A16_TILE_MAX
         and (n < _W8A8_PREFILL_MIN or not _W8A8_PREFILL_EN or _w8a8_excluded(key))
         and x.dtype == torch.float16
         and weight_i8.dtype == torch.int8
@@ -486,8 +485,7 @@ def _rdna_hc_mix(
     _invalidate_prequant_cache(xn.device)
     down_key = rdna_rot.key_for(w_down_i8, down_key)
     use_hc_w8a16 = (
-        _W8A16_TILE_EN
-        and w_down_i8 is not None
+        w_down_i8 is not None
         and s_down is not None
         and w_up_i8 is not None
         and s_up is not None
@@ -798,8 +796,7 @@ def _rdna_shared_expert(
     """Per-rank partial of sigmoid(w_gate.x) * down(silu(gate)*up); caller reduces."""
     n = _ntok(x)
     use_se_w8a16 = (
-        _W8A16_TILE_EN
-        and w1_i8 is not None
+        w1_i8 is not None
         and s1 is not None
         and w2_i8 is not None
         and s2 is not None

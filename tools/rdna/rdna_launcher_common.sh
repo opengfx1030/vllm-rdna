@@ -159,7 +159,7 @@ rdna_select_attention() {
 # Sets spec_args and capture_sizes for the sourcing launcher.
 # shellcheck disable=SC2034
 rdna_mtp_args() {
-    local mtp=${1:-0} decode_width sizes mult spec_extra dyn_mode idx_share adaptive_schedule adaptive_opts
+    local mtp=${1:-0} decode_width sizes mult spec_extra dyn_mode adaptive_opts
     if [[ $mtp == 0 ]]; then
         spec_args=()
         capture_sizes=${CG_SIZES:-'[1,2,4,8]'}
@@ -173,21 +173,12 @@ rdna_mtp_args() {
                 fi
                 ;;
             adaptive)
-                adaptive_schedule=${MTP_ADAPTIVE_SCHEDULE:-"[[1,${SEQS:-8},$mtp]]"}
                 adaptive_opts=${MTP_ADAPTIVE_OPTIONS:-"{}"}
-                spec_extra+=",\"num_speculative_tokens_per_batch_size\":$adaptive_schedule"
+                spec_extra+=",\"num_speculative_tokens_per_batch_size\":[[1,${SEQS:-8},$mtp]]"
                 spec_extra+=",\"speculator_options\":{\"adaptive_k\":$adaptive_opts}"
                 ;;
             *)
                 rdna_die "MTP_DYNAMIC_MODE must be 'static' or 'adaptive' (got '$dyn_mode')."
-                ;;
-        esac
-        idx_share=${MTP_INDEX_SHARE:-${VLLM_RDNA_MTP_INDEX_SHARE:-0}}
-        case $idx_share in
-            0) ;;
-            1) spec_extra+=",\"index_share_for_mtp_iteration\":true" ;;
-            *)
-                rdna_die "VLLM_RDNA_MTP_INDEX_SHARE must be 0 or 1 (got '$idx_share')."
                 ;;
         esac
         spec_args=(--speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":$mtp,\"use_local_argmax_reduction\":true$spec_extra}")

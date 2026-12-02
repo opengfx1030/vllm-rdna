@@ -615,6 +615,9 @@ def test_compile_factors_ignore_decode_stall_knobs(monkeypatch):
     monkeypatch.delenv("VLLM_DECODE_STALL_MAX_OVERHEAD", raising=False)
     monkeypatch.delenv("VLLM_DECODE_STALL_FIT_ALL", raising=False)
     monkeypatch.delenv("VLLM_RDNA2_W4A8_MOE_MIN_TOKENS", raising=False)
+    monkeypatch.delenv("VLLM_RDNA_MTP_MOE_QUANT", raising=False)
+    assert envs.VLLM_RDNA2_W4A8_MOE_MIN_TOKENS == 384
+    assert envs.VLLM_RDNA_MTP_MOE_QUANT == "w4a16"
     env_base = envs.compile_factors()
 
     monkeypatch.setenv("VLLM_RDNA_DECODE_STALL_MS", "200")
@@ -622,6 +625,7 @@ def test_compile_factors_ignore_decode_stall_knobs(monkeypatch):
     monkeypatch.setenv("VLLM_DECODE_STALL_MAX_OVERHEAD", "0.5")
     monkeypatch.setenv("VLLM_DECODE_STALL_FIT_ALL", "1")
     monkeypatch.setenv("VLLM_RDNA2_W4A8_MOE_MIN_TOKENS", "256")
+    monkeypatch.setenv("VLLM_RDNA_MTP_MOE_QUANT", "none")
     assert envs.compile_factors() == env_base
 
 
