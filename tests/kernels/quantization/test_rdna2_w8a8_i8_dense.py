@@ -654,3 +654,82 @@ def test_se_prequant_export_and_cache_invalidation(monkeypatch) -> None:
         )
         assert torch.equal(ri, ri_ref)
         rdna_ops._invalidate_prequant_cache(xi.device)
+
+
+@pytest.mark.parametrize("m", [64, 128, 192, 320, 512])
+def test_hc_up_mix_prefill_bm64_matches_bm128(monkeypatch, m):
+    """BM64/K64 HC-up tile must be bit-identical to BM128/K32 across M."""
+    h, r = 512, 320
+    w_i8, ws, cs = _quant_weight(4 * h, r, seed=201 + m)
+    g = torch.Generator().manual_seed(301 + m)
+    dai = torch.randn(m, r + 16, generator=g, dtype=torch.float16).cuda() * 0.5
+    xn = torch.randn(m, 4 * h, generator=g, dtype=torch.float16).cuda() * 0.5
+    bias = torch.randn(4 * h, generator=g, dtype=torch.float32).cuda() * 0.05
+
+    monkeypatch.setenv("VLLM_RDNA_HC_UP_TILE", "1")
+    out_bm128 = torch.ops._rocm_C.rdna_hc_up_gate_mix_prefill_i8(
+        dai, w_i8, ws, xn, r, 4, cs, True, None, bias, 65, None
+    )
+    monkeypatch.setenv("VLLM_RDNA_HC_UP_TILE", "2")
+    out_bm64 = torch.ops._rocm_C.rdna_hc_up_gate_mix_prefill_i8(
+        dai, w_i8, ws, xn, r, 4, cs, True, None, bias, 65, None
+    )
+    assert torch.equal(out_bm128, out_bm64)
+
+
+@pytest.mark.parametrize(
+    "m,k", [(16, 1024), (128, 1024), (64, 2048), (64, 4096), (64, 5120)]
+)
+@pytest.mark.parametrize("asym", [False, True])
+@pytest.mark.parametrize("use_shift", [False, True])
+def test_qsa_gate_mul_quant_and_o_proj(monkeypatch, m, k, asym, use_shift):
+    """Native HIP QSA gate*sigmoid fp16, fused quant, and rdna_qsa_gate_o_proj."""
+    if not hasattr(torch.ops._rocm_C, "qsa_gate_mul_quant_rdna2"):
+        pytest.skip("qsa_gate_mul_quant_rdna2 not built")
+    from vllm.model_executor.layers import rdna_ops
+
+    g = torch.Generator().manual_seed(401 + m + k)
+    x = torch.randn(m, k, generator=g, dtype=torch.float16).cuda() * 0.5
+    gate = torch.randn(m, k, generator=g, dtype=torch.float16).cuda() * 1.5
+    shift = (
+        torch.randn(k, generator=g, dtype=torch.float32).cuda() * 0.1
+        if use_shift
+        else None
+    )
+
+    ref_f32 = x.float() * torch.sigmoid(gate.float())
+    got_f16 = torch.ops._rocm_C.qsa_gate_mul_f16_rdna2(x, gate)
+    assert (got_f16.float() - ref_f32.half().float()).abs().max().item() <= 2e-3
+
+    n = 256
+    w_i8, ws, cs = _quant_weight(n, k, seed=501 + k)
+    yi8, ysc, ybs = torch.ops._rocm_C.qsa_gate_mul_quant_rdna2(x, gate, asym, shift)
+    got_gemm = torch.ops._rocm_C.gemm_w8a8_i8_prequant_rdna2(
+        yi8, ysc, ybs, w_i8, ws, None, -1, cs if asym else None, asym
+    )
+    shifted = ref_f32 - shift[None, :] if shift is not None else ref_f32
+    ref_gemm = _ref_gemm(shifted.double(), w_i8, ws, cs, asym)
+    rel = (got_gemm.double() - ref_gemm).abs().amax(dim=1) / ref_gemm.abs().amax(
+        dim=1
+    ).clamp_min(1e-6)
+    assert rel.max().item() < ROW_RTOL
+    assert rel.mean().item() < MEAN_RTOL
+
+    if k == 1024 and asym and not use_shift:
+        monkeypatch.setattr(rdna_ops, "_W8A8_PREFILL_EN", True)
+        monkeypatch.setattr(rdna_ops, "_W8A8_ASYM", True)
+        dummy = torch.empty((1, 1), dtype=torch.float16, device="cuda")
+        out_op = torch.ops.vllm.rdna_qsa_gate_o_proj(
+            x, gate, dummy, w_i8, ws, None, cs, ""
+        )
+        assert out_op.shape == (m, n)
+        if m >= 64:
+            assert torch.equal(out_op, got_gemm)
+        else:
+            ref_dec = torch.nn.functional.linear(
+                got_f16, (w_i8.float() * ws.float()[:, None]).half()
+            )
+            rel_dec = (out_op.float() - ref_dec.float()).abs().max().item() / max(
+                ref_dec.float().abs().max().item(), 1e-6
+            )
+            assert rel_dec < 2e-2

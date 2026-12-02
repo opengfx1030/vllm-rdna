@@ -2485,6 +2485,37 @@ if hasattr(torch.ops, "_rocm_C") and hasattr(
 
 
 if hasattr(torch.ops, "_rocm_C") and hasattr(
+    torch.ops._rocm_C, "qsa_gate_mul_quant_rdna2"
+):
+
+    @register_fake("_rocm_C::qsa_gate_mul_quant_rdna2")
+    def _qsa_gate_mul_quant_rdna2_fake(
+        x: torch.Tensor,
+        gate: torch.Tensor,
+        asym: bool = False,
+        shift: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        m, k = x.shape
+        return (
+            x.new_empty((m, k), dtype=torch.int8),
+            x.new_empty((m,), dtype=torch.float32),
+            x.new_empty((m,), dtype=torch.float32),
+        )
+
+
+if hasattr(torch.ops, "_rocm_C") and hasattr(
+    torch.ops._rocm_C, "qsa_gate_mul_f16_rdna2"
+):
+
+    @register_fake("_rocm_C::qsa_gate_mul_f16_rdna2")
+    def _qsa_gate_mul_f16_rdna2_fake(
+        x: torch.Tensor,
+        gate: torch.Tensor,
+    ) -> torch.Tensor:
+        return x.new_empty(x.shape)
+
+
+if hasattr(torch.ops, "_rocm_C") and hasattr(
     torch.ops._rocm_C, "rdna_hc_down_up_mix_prefill_i8"
 ):
 
@@ -6112,6 +6143,24 @@ def gdn_gated_rms_norm_quant_rdna2(
     return torch.ops._rocm_C.gdn_gated_rms_norm_quant_rdna2(
         x, z, weight, eps, act_is_sigmoid, asym, shift
     )
+
+
+def qsa_gate_mul_quant_rdna2(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    asym: bool = False,
+    shift: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """gfx1030 fused QSA x * sigmoid(gate) + per-token int8 quant."""
+    return torch.ops._rocm_C.qsa_gate_mul_quant_rdna2(x, gate, asym, shift)
+
+
+def qsa_gate_mul_f16_rdna2(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+) -> torch.Tensor:
+    """gfx1030 native HIP QSA x * sigmoid(gate) -> fp16."""
+    return torch.ops._rocm_C.qsa_gate_mul_f16_rdna2(x, gate)
 
 
 def rdna_hc_down_up_mix_prefill_i8(

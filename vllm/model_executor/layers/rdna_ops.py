@@ -169,11 +169,7 @@ def _rdna_dense_gemm(
     if (
         _W8A16_TILE_EN
         and _W8A16_DENSE_MIN <= n <= _W8A16_TILE_MAX
-        and (
-            n < _W8A8_PREFILL_MIN
-            or not _W8A8_PREFILL_EN
-            or _w8a8_excluded(key)
-        )
+        and (n < _W8A8_PREFILL_MIN or not _W8A8_PREFILL_EN or _w8a8_excluded(key))
         and x.dtype == torch.float16
         and weight_i8.dtype == torch.int8
         and weight_i8.is_contiguous()
@@ -366,6 +362,83 @@ def _rdna_gdn_norm_out_proj_fake(
     norm_weight,
     eps,
     act_is_sigmoid,
+    weight,
+    weight_i8,
+    scale,
+    bias,
+    colsum=None,
+    key="",
+):
+    return x.new_empty((x.shape[0], weight_i8.shape[0]))
+
+
+def _rdna_qsa_gate_o_proj(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    weight: torch.Tensor,
+    weight_i8: torch.Tensor,
+    scale: torch.Tensor,
+    bias: torch.Tensor | None,
+    colsum: torch.Tensor | None = None,
+    key: str = "",
+) -> torch.Tensor:
+    """Fused QSA output gate (x * sigmoid(gate)) + o_proj.
+
+    Prefill (M >= _W8A8_PREFILL_MIN) quantizes x * sigmoid(gate) directly into
+    int8 for gemm_w8a8_i8_prequant_rdna2; decode / W8A8-excluded / calibration
+    capture runs native HIP fp16 mul_sigmoid + _rdna_dense_gemm (zero Triton).
+    """
+    m, k = x.shape
+    key = rdna_rot.key_for(weight_i8, key)
+    if (
+        m >= _W8A8_PREFILL_MIN
+        and _W8A8_PREFILL_EN
+        and _w8a8_op_available()
+        and not _w8a8_excluded(key)
+        and not calib.capture()
+        and x.dtype == torch.float16
+        and gate.dtype == torch.float16
+        and k % 64 == 0
+        and weight_i8.dtype == torch.int8
+        and hasattr(torch.ops._rocm_C, "qsa_gate_mul_quant_rdna2")
+    ):
+        from vllm import _custom_ops as ops
+
+        x_c = x.contiguous()
+        g_c = gate.contiguous()
+        asym = _W8A8_ASYM and colsum is not None
+        z_shift = calib.shift_for(key, weight_i8.device)
+        b = calib.bias_for(key, weight_i8, scale, bias, torch.float16)
+        y_i8, y_sc, y_base = ops.qsa_gate_mul_quant_rdna2(x_c, g_c, asym, z_shift)
+        return ops.gemm_w8a8_i8_prequant_rdna2(
+            y_i8,
+            y_sc,
+            y_base,
+            weight_i8,
+            scale,
+            b,
+            w_colsum=colsum,
+            asym=asym,
+        )
+
+    if (
+        x.dtype == torch.float16
+        and gate.dtype == torch.float16
+        and k % 8 == 0
+        and hasattr(torch.ops, "_rocm_C")
+        and hasattr(torch.ops._rocm_C, "qsa_gate_mul_f16_rdna2")
+    ):
+        from vllm import _custom_ops as ops
+
+        gated = ops.qsa_gate_mul_f16_rdna2(x.contiguous(), gate.contiguous())
+    else:
+        gated = x * torch.sigmoid(gate)
+    return _rdna_dense_gemm(gated, weight, weight_i8, scale, bias, colsum, key)
+
+
+def _rdna_qsa_gate_o_proj_fake(
+    x,
+    gate,
     weight,
     weight_i8,
     scale,
@@ -1173,4 +1246,10 @@ direct_register_custom_op(
     op_func=_rdna_gdn_norm_out_proj,
     mutates_args=[],
     fake_impl=_rdna_gdn_norm_out_proj_fake,
+)
+direct_register_custom_op(
+    op_name="rdna_qsa_gate_o_proj",
+    op_func=_rdna_qsa_gate_o_proj,
+    mutates_args=[],
+    fake_impl=_rdna_qsa_gate_o_proj_fake,
 )

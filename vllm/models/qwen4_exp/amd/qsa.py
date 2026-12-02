@@ -957,6 +957,48 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             token_to_req=indexer_metadata.token_to_req,
         )
 
+    def _gate_and_o_proj(
+        self,
+        flat_output: torch.Tensor,
+        gate: torch.Tensor | None,
+    ) -> torch.Tensor:
+        o_proj = self.o_proj
+        if (
+            gate is not None
+            and hasattr(o_proj, "weight_i8")
+            and getattr(o_proj, "input_is_parallel", False)
+            and not getattr(o_proj, "skip_bias_add", False)
+            and flat_output.dim() == 2
+            and flat_output.dtype == torch.float16
+            and gate.dtype == torch.float16
+            and gate.shape == flat_output.shape
+            and flat_output.size(-1) % 8 == 0
+            and hasattr(torch.ops, "_rocm_C")
+            and hasattr(torch.ops._rocm_C, "qsa_gate_mul_quant_rdna2")
+            and hasattr(torch.ops._rocm_C, "qsa_gate_mul_f16_rdna2")
+        ):
+            from vllm.distributed import tensor_model_parallel_all_reduce
+            from vllm.model_executor.layers import rdna_ops  # noqa: F401
+
+            bias_ = None if o_proj.tp_rank > 0 else o_proj.bias
+            output_parallel = torch.ops.vllm.rdna_qsa_gate_o_proj(
+                flat_output,
+                gate,
+                o_proj.weight,
+                o_proj.weight_i8,
+                o_proj.weight_i8_scale,
+                bias_,
+                getattr(o_proj, "weight_i8_colsum", None),
+                getattr(o_proj, "prefix", ""),
+            )
+            if o_proj.reduce_results and o_proj.tp_size > 1:
+                return tensor_model_parallel_all_reduce(output_parallel)
+            return output_parallel
+        if gate is not None:
+            flat_output = flat_output * torch.sigmoid(gate)
+        output, _ = o_proj(flat_output)
+        return output
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -988,9 +1030,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                     encoded_layer_name,
                 )
             flat_output = attn_output.view(num_tokens, -1)
-            flat_output = flat_output * torch.sigmoid(gate.view(num_tokens, -1))
-            output, _ = self.o_proj(flat_output)
-            return output
+            return self._gate_and_o_proj(flat_output, gate.view(num_tokens, -1))
 
         q, k, v, gate = self._project_qkv_gate(qkv, positions)
         query = q.view(num_tokens, self.num_heads, self.head_dim)
@@ -1018,10 +1058,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 encoded_layer_name,
             )
         flat_output = attn_output.view(num_tokens, -1)
-        if gate is not None:
-            flat_output = flat_output * torch.sigmoid(gate)
-        output, _ = self.o_proj(flat_output)
-        return output
+        return self._gate_and_o_proj(flat_output, gate)
 
     def forward_prefill_pruned(
         self,
@@ -1112,11 +1149,10 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             int4_scales=((layout.k_scale, layout.v_scale) if layout.is_int4 else None),
         )
         flat_sub = attn_out_sub.view(k_keep, -1)
-        if gate is not None:
-            gate_sub = gate.index_select(0, idx_l).view(k_keep, -1)
-            flat_sub = flat_sub * torch.sigmoid(gate_sub)
-        output_sub, _ = self.o_proj(flat_sub)
-        return output_sub
+        gate_sub = (
+            gate.index_select(0, idx_l).view(k_keep, -1) if gate is not None else None
+        )
+        return self._gate_and_o_proj(flat_sub, gate_sub)
 
 
 @eager_break_during_capture

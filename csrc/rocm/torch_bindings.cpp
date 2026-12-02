@@ -133,6 +133,14 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
   rocm_ops.impl("gdn_gated_rms_norm_quant_rdna2", torch::kCUDA,
                 &gdn_gated_rms_norm_quant_rdna2);
   rocm_ops.def(
+      "qsa_gate_mul_quant_rdna2(Tensor x, Tensor gate, bool asym=False, "
+      "Tensor? shift=None) -> (Tensor, Tensor, Tensor)");
+  rocm_ops.impl("qsa_gate_mul_quant_rdna2", torch::kCUDA,
+                &qsa_gate_mul_quant_rdna2);
+  rocm_ops.def("qsa_gate_mul_f16_rdna2(Tensor x, Tensor gate) -> Tensor");
+  rocm_ops.impl("qsa_gate_mul_f16_rdna2", torch::kCUDA,
+                &qsa_gate_mul_f16_rdna2);
+  rocm_ops.def(
       "rdna_hc_up_gate_mix_prefill_i8(Tensor dai, Tensor w_up_i8, "
       "Tensor w_up_scale, Tensor xn, int lora_rank, int hc_count, "
       "Tensor? w_colsum=None, bool asym=False, Tensor? shift=None, "

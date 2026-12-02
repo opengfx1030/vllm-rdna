@@ -1091,25 +1091,36 @@ __global__ void __launch_bounds__(NTHR) hc_silu_quant_k(
 }
 
 // Fused INT8 v_dot4 HC up-GEMM + sigmoid + gated mean.
-// TY=16, TM=8 -> BM=128; TX=16, HH=2 -> BH=32, BN=128; double-buffered kKT=32
-// (8 dwords/slab, 16.8 KiB LDS, A_LD=1, B_LD=1, 1 barrier/slab).
-// waves_per_eu(4, 8) + unroll 1 on kp keeps VGPRs <= 128 (2 WGs/CU vs 216).
+// Templated on <TM, kKT>:
+//   <8, 32>: BM=128, BN=128, kKT=32 (16.8 KiB LDS, A_LD=1, B_LD=1)
+//   <4, 64>: BM=64,  BN=128, kKT=64 (24.75 KiB LDS, A_LD=1, B_LD=2, half as
+//            many K-loop barriers, zero M-padding at M=192/320/448)
+// waves_per_eu(4, 8) + unroll 1 on kp keeps VGPRs <= 128 (2 WGs/CU).
+template <int TM, int kKT>
 __global__ void __launch_bounds__(256)
-    __attribute__((amdgpu_waves_per_eu(4, 8))) hc_up_mix_prefill_i8_k(
-    const int8_t* __restrict__ lora_i8, const float* __restrict__ lora_scale,
-    const float* __restrict__ lora_base, const int8_t* __restrict__ w_up_i8,
-    const int32_t* __restrict__ w_colsum,
-    const _Float16* __restrict__ w_up_scale, const float* __restrict__ bias,
-    const half* __restrict__ xn, half* __restrict__ out, int M, int H, int R) {
+    __attribute__((amdgpu_waves_per_eu(4, 8)))
+    hc_up_mix_prefill_i8_k(const int8_t* __restrict__ lora_i8,
+                           const float* __restrict__ lora_scale,
+                           const float* __restrict__ lora_base,
+                           const int8_t* __restrict__ w_up_i8,
+                           const int32_t* __restrict__ w_colsum,
+                           const _Float16* __restrict__ w_up_scale,
+                           const float* __restrict__ bias,
+                           const half* __restrict__ xn, half* __restrict__ out,
+                           int M, int H, int R) {
   constexpr int kHC = 4;
-  constexpr int TY = 16, TM = 8, HH = 2;
-  constexpr int BM = TY * TM;   // 128
-  constexpr int BH = 16 * HH;   // 32
-  constexpr int BN = kHC * BH;  // 128
-  constexpr int kKT = 32;       // 32 int8 elements per slab
-  constexpr int kKP = kKT / 4;  // 8 dwords per slab
-  constexpr int SA = BM + 4;    // 132 dwords (conflict-free b128)
-  constexpr int SB = BN + 2;    // 130 dwords (conflict-free)
+  constexpr int TY = 16, HH = 2;
+  constexpr int BM = TY * TM;           // 128 or 64
+  constexpr int BH = 16 * HH;           // 32
+  constexpr int BN = kHC * BH;          // 128
+  constexpr int kKP = kKT / 4;          // 8 or 16 dwords per slab
+  constexpr int SA = BM + 4;            // 132 or 68 dwords (conflict-free b128)
+  constexpr int SB = BN + 2;            // 130 dwords (conflict-free)
+  constexpr int kVecPerRow = kKT / 16;  // 2 or 4 uint4/row
+  constexpr int kRowsPerPass = 256 / kVecPerRow;  // 128 or 64
+  constexpr int kBPasses = BN / kRowsPerPass;     // 1 or 2
+  static_assert(BM == kRowsPerPass, "one A uint4 per thread");
+  static_assert(BN % kRowsPerPass == 0, "B passes must divide BN");
 
   __shared__ uint32_t As[2][kKP][SA];
   __shared__ uint32_t Bs[2][kKP][SB];
@@ -1120,30 +1131,46 @@ __global__ void __launch_bounds__(256)
   const int m0 = blockIdx.y * BM;
   const int HCH = kHC * H;
 
-  const int a_m = t >> 1;  // 0..127
-  const int a_j = t & 1;   // 0..1 (16 bytes each -> 32 bytes/row)
+  const int a_m = t / kVecPerRow;
+  const int a_j = t & (kVecPerRow - 1);
   const bool a_ok = (m0 + a_m) < M;
   const int8_t* a_src = lora_i8 + (size_t)(a_ok ? (m0 + a_m) : 0) * R + a_j * 16;
 
-  const int b_n = t >> 1;  // 0..127
-  const int b_j = t & 1;   // 0..1
-  const int b_c = b_n / BH, b_hh = b_n % BH;
-  const int8_t* b_src = w_up_i8 + (size_t)(b_c * H + h0 + b_hh) * R + b_j * 16;
+  const int b_n0 = t / kVecPerRow;
+  const int b_j = t & (kVecPerRow - 1);
+  const int8_t* b_src[kBPasses];
+  #pragma unroll
+  for (int p = 0; p < kBPasses; ++p) {
+    const int b_n = b_n0 + p * kRowsPerPass;
+    const int b_c = b_n / BH, b_hh = b_n % BH;
+    b_src[p] = w_up_i8 + (size_t)(b_c * H + h0 + b_hh) * R + b_j * 16;
+  }
 
-  uint4 ra, rb;
+  uint4 ra;
+  uint4 rb[kBPasses];
   auto fetch = [&](int k0) {
     ra = a_ok ? *reinterpret_cast<const uint4*>(a_src + k0)
               : make_uint4(0, 0, 0, 0);
-    rb = *reinterpret_cast<const uint4*>(b_src + k0);
+  #pragma unroll
+    for (int p = 0; p < kBPasses; ++p) {
+      rb[p] = *reinterpret_cast<const uint4*>(b_src[p] + k0);
+    }
   };
 
   auto stage = [&](int buf) {
     const uint32_t* av = reinterpret_cast<const uint32_t*>(&ra);
-    const uint32_t* bv = reinterpret_cast<const uint32_t*>(&rb);
   #pragma unroll
     for (int q = 0; q < 4; ++q) {
       As[buf][a_j * 4 + q][a_m] = av[q];
-      Bs[buf][b_j * 4 + q][b_n] = bv[q];
+    }
+  #pragma unroll
+    for (int p = 0; p < kBPasses; ++p) {
+      const uint32_t* bv = reinterpret_cast<const uint32_t*>(&rb[p]);
+      const int bn = b_n0 + p * kRowsPerPass;
+  #pragma unroll
+      for (int q = 0; q < 4; ++q) {
+        Bs[buf][b_j * 4 + q][bn] = bv[q];
+      }
     }
   };
 
@@ -1190,7 +1217,9 @@ __global__ void __launch_bounds__(256)
     }
   }
 
-  // Epilogue: dequant -> sigmoid -> gated mean over 4 HC streams
+  // Epilogue: dequant -> sigmoid -> gated mean over 4 HC streams.
+  // Keep VGPR pressure under the 128-VGPR / 2-WGs-per-CU cliff: do not hoard
+  // bias[4][2] across the TM loop (L1-cached per channel anyway).
   const int h = h0 + tx * HH;
   float wsc[kHC][HH], cs[kHC][HH];
   #pragma unroll
@@ -1442,6 +1471,7 @@ __global__ void __launch_bounds__(NTHR)
     hc_silu_quant_k(const _Float16*, int, int8_t*, float*, float*, const float*,
                     _Float16*, int, int, int, bool, int) {}
 
+template <int TM, int kKT>
 __global__ void __launch_bounds__(256)
     hc_up_mix_prefill_i8_k(const int8_t*, const float*, const float*,
                            const int8_t*, const int32_t*, const _Float16*,
@@ -1456,6 +1486,33 @@ __global__ void __launch_bounds__(NTHR)
                                 int, bool, int) {}
 
 #endif  // __HIP__RDNA2_W8A8__ || !__HIP_DEVICE_COMPILE__
+
+static inline void launch_hc_up_mix_prefill_i8(
+    const int8_t* lora_i8, const float* lora_scale, const float* lora_base,
+    const int8_t* w_up_i8, const int32_t* w_colsum, const _Float16* w_up_scale,
+    const float* bias, const half* xn, half* out, int64_t M, int64_t H,
+    int64_t R, hipStream_t stream) {
+  int tile = 0;  // 0=auto, 1=BM128_K32, 2=BM64_K64
+  if (const char* e = ::getenv("VLLM_RDNA_HC_UP_TILE")) {
+    if (e[0] >= '0' && e[0] <= '2' && e[1] == '\0') tile = e[0] - '0';
+  }
+  const bool use_bm64 =
+      (R % 64 == 0) &&
+      (tile == 2 || (tile == 0 && (M <= 192 || (M <= 384 && (M % 128) != 0))));
+  if (use_bm64) {
+    const dim3 grid(static_cast<unsigned>(H / 32),
+                    static_cast<unsigned>((M + 63) / 64));
+    hc_up_mix_prefill_i8_k<4, 64><<<grid, dim3(256), 0, stream>>>(
+        lora_i8, lora_scale, lora_base, w_up_i8, w_colsum, w_up_scale, bias, xn,
+        out, static_cast<int>(M), static_cast<int>(H), static_cast<int>(R));
+  } else {
+    const dim3 grid(static_cast<unsigned>(H / 32),
+                    static_cast<unsigned>((M + 127) / 128));
+    hc_up_mix_prefill_i8_k<8, 32><<<grid, dim3(256), 0, stream>>>(
+        lora_i8, lora_scale, lora_base, w_up_i8, w_colsum, w_up_scale, bias, xn,
+        out, static_cast<int>(M), static_cast<int>(H), static_cast<int>(R));
+  }
+}
 
 }  // namespace gemm_w8a8_i8_rdna2
 }  // namespace vllm
@@ -1555,15 +1612,12 @@ at::Tensor rdna_hc_up_gate_mix_prefill_i8(
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 
   const float* mix_lbase = asym ? lbase_ptr : nullptr;
-  const dim3 grid(static_cast<unsigned>(H / 32),
-                  static_cast<unsigned>((M + 127) / 128));
-  hc_up_mix_prefill_i8_k<<<grid, dim3(256), 0, stream>>>(
+  launch_hc_up_mix_prefill_i8(
       lora_i8.data_ptr<int8_t>(), lsc_ptr, mix_lbase,
       w_up_i8.data_ptr<int8_t>(), cs_ptr,
       reinterpret_cast<const _Float16*>(w_up_scale.data_ptr()), bias_ptr,
       reinterpret_cast<const half*>(xn.data_ptr()),
-      reinterpret_cast<half*>(out.data_ptr()), static_cast<int>(M),
-      static_cast<int>(H), static_cast<int>(R));
+      reinterpret_cast<half*>(out.data_ptr()), M, H, R, stream);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out;
 }
@@ -1715,14 +1769,11 @@ at::Tensor rdna_hc_down_up_mix_prefill_i8(
 
   // 3. HC up GEMM + sigmoid + gated mean -> block_input [M, H]
   const float* mix_lbase = use_asym_up ? lbase_ptr : nullptr;
-  const dim3 grid(static_cast<unsigned>(H / 32),
-                  static_cast<unsigned>((M + 127) / 128));
-  hc_up_mix_prefill_i8_k<<<grid, dim3(256), 0, stream>>>(
+  launch_hc_up_mix_prefill_i8(
       lora_i8.data_ptr<int8_t>(), lsc_ptr, mix_lbase, wu_c.data_ptr<int8_t>(),
       wucs_ptr, reinterpret_cast<const _Float16*>(wus_c.data_ptr()), ubi_ptr,
       reinterpret_cast<const half*>(xn_c.data_ptr()),
-      reinterpret_cast<half*>(out.data_ptr()), static_cast<int>(M),
-      static_cast<int>(H), static_cast<int>(R));
+      reinterpret_cast<half*>(out.data_ptr()), M, H, R, stream);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out;
 }
@@ -2789,4 +2840,293 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> gdn_gated_rms_norm_quant_rdna2(
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return {y_i8, y_scale, y_base};
+}
+
+// ===========================================================================
+// Phase 3 (#3c): Native HIP QSA output gate (x * sigmoid(gate)) + per-token
+// INT8 quant for W8A8 o_proj prefill, and exact fp16 mul_sigmoid for decode /
+// W8A8-excluded fallback (eliminates TorchInductor Triton pointwise kernel).
+// ===========================================================================
+namespace vllm {
+namespace gemm_w8a8_i8_rdna2 {
+
+#if defined(__HIP__RDNA2_W8A8__) || !defined(__HIP_DEVICE_COMPILE__)
+
+template <int MAX_PASSES>
+__global__ void __launch_bounds__(256)
+    qsa_gate_mul_quant_k(const _Float16* __restrict__ x,
+                         const _Float16* __restrict__ gate,
+                         const float* __restrict__ chan_shift,
+                         int8_t* __restrict__ y_i8, float* __restrict__ y_scale,
+                         float* __restrict__ y_base, int M, int K, bool asym) {
+  const int m = blockIdx.x;
+  if (m >= M) return;
+  const int tid = threadIdx.x;
+  const int nthr = blockDim.x;
+  const int nwarps = nthr >> 5;
+  const int nvec = K >> 3;  // 8 fp16 = 16 bytes
+  const uint4* x_row = reinterpret_cast<const uint4*>(x + (int64_t)m * K);
+  const uint4* g_row = reinterpret_cast<const uint4*>(gate + (int64_t)m * K);
+  uint2* o_row = reinterpret_cast<uint2*>(y_i8 + (int64_t)m * K);
+
+  float local_lo = 1e30f;
+  float local_hi = -1e30f;
+  float reg_y[MAX_PASSES > 0 ? MAX_PASSES : 1][8];
+
+  auto compute_vec = [&](int v, float out_y[8]) {
+    if (v >= nvec) return;
+    const uint4 xraw = x_row[v];
+    const uint4 graw = g_row[v];
+    const __half2* xh = reinterpret_cast<const __half2*>(&xraw);
+    const __half2* gh = reinterpret_cast<const __half2*>(&graw);
+    const int c0 = v << 3;
+  #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float2 xf = __half22float2(xh[j]);
+      const float2 gf = __half22float2(gh[j]);
+      float y0 = xf.x / (1.0f + expf(-gf.x));
+      float y1 = xf.y / (1.0f + expf(-gf.y));
+      if (chan_shift) {
+        y0 -= chan_shift[c0 + 2 * j];
+        y1 -= chan_shift[c0 + 2 * j + 1];
+      }
+      out_y[2 * j + 0] = y0;
+      out_y[2 * j + 1] = y1;
+      local_lo = fminf(local_lo, fminf(y0, y1));
+      local_hi = fmaxf(local_hi, fmaxf(y0, y1));
+    }
+  };
+
+  if constexpr (MAX_PASSES > 0) {
+  #pragma unroll
+    for (int p = 0; p < MAX_PASSES; ++p) {
+      compute_vec(tid + p * nthr, reg_y[p]);
+    }
+  } else {
+    for (int v = tid; v < nvec; v += nthr) {
+      float tmp[8];
+      compute_vec(v, tmp);
+    }
+  }
+
+  const int lane = tid & 31;
+  const int wave = tid >> 5;
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    local_lo = fminf(local_lo, __shfl_xor(local_lo, off, 32));
+    local_hi = fmaxf(local_hi, __shfl_xor(local_hi, off, 32));
+  }
+  __shared__ float smin[8];
+  __shared__ float smax[8];
+  if (lane == 0) {
+    smin[wave] = local_lo;
+    smax[wave] = local_hi;
+  }
+  __syncthreads();
+
+  float row_lo = (tid < nwarps) ? smin[tid] : 1e30f;
+  float row_hi = (tid < nwarps) ? smax[tid] : -1e30f;
+  if (wave == 0) {
+  #pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+      row_lo = fminf(row_lo, __shfl_xor(row_lo, off, 32));
+      row_hi = fmaxf(row_hi, __shfl_xor(row_hi, off, 32));
+    }
+    if (lane == 0) {
+      smin[0] = row_lo;
+      smax[0] = row_hi;
+    }
+  }
+  __syncthreads();
+
+  row_lo = smin[0];
+  row_hi = smax[0];
+  float scale, inv_scale, zoff, base;
+  if (asym) {
+    const float range = row_hi - row_lo;
+    scale = (range > 0.0f) ? (range * (1.0f / 255.0f)) : 0.0f;
+    inv_scale = (range > 0.0f) ? (255.0f / range) : 0.0f;
+    zoff = -row_lo * inv_scale - 128.0f;
+    base = scale * 128.0f + row_lo;
+  } else {
+    const float amax = fmaxf(row_hi, -row_lo);
+    scale = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+    inv_scale = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    zoff = 0.0f;
+    base = 0.0f;
+  }
+  if (tid == 0) {
+    y_scale[m] = scale;
+    y_base[m] = base;
+  }
+
+  auto store_quant8 = [&](int v, const float vals[8]) {
+    uint32_t p0 = 0u, p1 = 0u;
+  #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const uint32_t q = static_cast<uint8_t>(static_cast<int8_t>(
+          max(-128, min(127, __float2int_rn(vals[j] * inv_scale + zoff)))));
+      p0 |= q << (j * 8);
+    }
+  #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const uint32_t q = static_cast<uint8_t>(static_cast<int8_t>(
+          max(-128, min(127, __float2int_rn(vals[j + 4] * inv_scale + zoff)))));
+      p1 |= q << (j * 8);
+    }
+    o_row[v] = make_uint2(p0, p1);
+  };
+
+  if constexpr (MAX_PASSES > 0) {
+  #pragma unroll
+    for (int p = 0; p < MAX_PASSES; ++p) {
+      const int v = tid + p * nthr;
+      if (v < nvec) store_quant8(v, reg_y[p]);
+    }
+  } else {
+    for (int v = tid; v < nvec; v += nthr) {
+      float tmp[8];
+      compute_vec(v, tmp);
+      store_quant8(v, tmp);
+    }
+  }
+}
+
+__global__ void __launch_bounds__(256)
+    qsa_gate_mul_f16_k(const _Float16* __restrict__ x,
+                       const _Float16* __restrict__ gate,
+                       _Float16* __restrict__ out, int64_t total_vec) {
+  const int64_t idx = (int64_t)blockIdx.x * 256 + threadIdx.x;
+  if (idx >= total_vec) return;
+  const uint4 xraw = reinterpret_cast<const uint4*>(x)[idx];
+  const uint4 graw = reinterpret_cast<const uint4*>(gate)[idx];
+  const __half2* xh = reinterpret_cast<const __half2*>(&xraw);
+  const __half2* gh = reinterpret_cast<const __half2*>(&graw);
+  uint4 oraw;
+  __half2* oh = reinterpret_cast<__half2*>(&oraw);
+  #pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const float2 xf = __half22float2(xh[j]);
+    const float2 gf = __half22float2(gh[j]);
+    const float y0 = xf.x / (1.0f + expf(-gf.x));
+    const float y1 = xf.y / (1.0f + expf(-gf.y));
+    oh[j] = __floats2half2_rn(y0, y1);
+  }
+  reinterpret_cast<uint4*>(out)[idx] = oraw;
+}
+
+#else
+
+template <int MAX_PASSES>
+__global__ void __launch_bounds__(256)
+    qsa_gate_mul_quant_k(const _Float16*, const _Float16*, const float*,
+                         int8_t*, float*, float*, int, int, bool) {}
+
+__global__ void __launch_bounds__(256)
+    qsa_gate_mul_f16_k(const _Float16*, const _Float16*, _Float16*, int64_t) {}
+
+#endif
+
+}  // namespace gemm_w8a8_i8_rdna2
+}  // namespace vllm
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> qsa_gate_mul_quant_rdna2(
+    const at::Tensor& x, const at::Tensor& gate, bool asym,
+    const std::optional<at::Tensor>& shift) {
+  TORCH_CHECK(x.is_cuda() && gate.is_cuda(),
+              "qsa_gate_mul_quant_rdna2: CUDA/HIP tensors required");
+  TORCH_CHECK(x.dtype() == torch::kFloat16 && gate.dtype() == torch::kFloat16,
+              "qsa_gate_mul_quant_rdna2: fp16 tensors required");
+  TORCH_CHECK(x.dim() == 2 && gate.dim() == 2 && x.sizes() == gate.sizes(),
+              "qsa_gate_mul_quant_rdna2: matching 2D [M, K] tensors required");
+  const int64_t M = x.size(0);
+  const int64_t K = x.size(1);
+  TORCH_CHECK(K % 8 == 0, "qsa_gate_mul_quant_rdna2: K must be divisible by 8");
+
+  const at::Tensor x_c = x.contiguous();
+  const at::Tensor g_c = gate.contiguous();
+  TORCH_CHECK(
+      (((uintptr_t)x_c.data_ptr() | (uintptr_t)g_c.data_ptr()) & 15) == 0,
+      "qsa_gate_mul_quant_rdna2: 16-byte aligned inputs required");
+
+  const float* shift_ptr = nullptr;
+  at::Tensor shift_c;
+  if (shift.has_value() && shift->defined()) {
+    TORCH_CHECK(shift->dtype() == torch::kFloat32 && shift->numel() == K,
+                "qsa_gate_mul_quant_rdna2: shift must be fp32 [K]");
+    shift_c = shift->contiguous();
+    shift_ptr = shift_c.data_ptr<float>();
+  }
+
+  c10::cuda::CUDAGuard device_guard(x_c.device());
+  hipStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+  at::Tensor y_i8 = at::empty({M, K}, x_c.options().dtype(torch::kInt8));
+  at::Tensor y_scale = at::empty({M}, x_c.options().dtype(torch::kFloat32));
+  at::Tensor y_base = at::empty({M}, x_c.options().dtype(torch::kFloat32));
+  if (M == 0 || K == 0) return {y_i8, y_scale, y_base};
+
+  using namespace vllm::gemm_w8a8_i8_rdna2;
+  const _Float16* x_ptr = reinterpret_cast<const _Float16*>(x_c.data_ptr());
+  const _Float16* g_ptr = reinterpret_cast<const _Float16*>(g_c.data_ptr());
+  const int64_t nvec = K >> 3;
+  if (nvec <= 128) {
+    qsa_gate_mul_quant_k<1>
+        <<<dim3(static_cast<unsigned>(M)), dim3(128), 0, stream>>>(
+            x_ptr, g_ptr, shift_ptr, y_i8.data_ptr<int8_t>(),
+            y_scale.data_ptr<float>(), y_base.data_ptr<float>(),
+            static_cast<int>(M), static_cast<int>(K), asym);
+  } else if (nvec <= 256) {
+    qsa_gate_mul_quant_k<1>
+        <<<dim3(static_cast<unsigned>(M)), dim3(256), 0, stream>>>(
+            x_ptr, g_ptr, shift_ptr, y_i8.data_ptr<int8_t>(),
+            y_scale.data_ptr<float>(), y_base.data_ptr<float>(),
+            static_cast<int>(M), static_cast<int>(K), asym);
+  } else if (nvec <= 512) {
+    qsa_gate_mul_quant_k<2>
+        <<<dim3(static_cast<unsigned>(M)), dim3(256), 0, stream>>>(
+            x_ptr, g_ptr, shift_ptr, y_i8.data_ptr<int8_t>(),
+            y_scale.data_ptr<float>(), y_base.data_ptr<float>(),
+            static_cast<int>(M), static_cast<int>(K), asym);
+  } else {
+    qsa_gate_mul_quant_k<0>
+        <<<dim3(static_cast<unsigned>(M)), dim3(256), 0, stream>>>(
+            x_ptr, g_ptr, shift_ptr, y_i8.data_ptr<int8_t>(),
+            y_scale.data_ptr<float>(), y_base.data_ptr<float>(),
+            static_cast<int>(M), static_cast<int>(K), asym);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return {y_i8, y_scale, y_base};
+}
+
+at::Tensor qsa_gate_mul_f16_rdna2(const at::Tensor& x, const at::Tensor& gate) {
+  TORCH_CHECK(x.is_cuda() && gate.is_cuda(),
+              "qsa_gate_mul_f16_rdna2: CUDA/HIP tensors required");
+  TORCH_CHECK(x.dtype() == torch::kFloat16 && gate.dtype() == torch::kFloat16,
+              "qsa_gate_mul_f16_rdna2: fp16 tensors required");
+  TORCH_CHECK(x.dim() == 2 && gate.dim() == 2 && x.sizes() == gate.sizes(),
+              "qsa_gate_mul_f16_rdna2: matching 2D [M, K] tensors required");
+  const int64_t M = x.size(0);
+  const int64_t K = x.size(1);
+  TORCH_CHECK(K % 8 == 0, "qsa_gate_mul_f16_rdna2: K must be divisible by 8");
+
+  const at::Tensor x_c = x.contiguous();
+  const at::Tensor g_c = gate.contiguous();
+  TORCH_CHECK(
+      (((uintptr_t)x_c.data_ptr() | (uintptr_t)g_c.data_ptr()) & 15) == 0,
+      "qsa_gate_mul_f16_rdna2: 16-byte aligned inputs required");
+
+  c10::cuda::CUDAGuard device_guard(x_c.device());
+  hipStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+  at::Tensor out = at::empty({M, K}, x_c.options());
+  const int64_t total_vec = (M * K) >> 3;
+  if (total_vec == 0) return out;
+  const dim3 grid(static_cast<unsigned>((total_vec + 255) / 256));
+  vllm::gemm_w8a8_i8_rdna2::qsa_gate_mul_f16_k<<<grid, dim3(256), 0, stream>>>(
+      reinterpret_cast<const _Float16*>(x_c.data_ptr()),
+      reinterpret_cast<const _Float16*>(g_c.data_ptr()),
+      reinterpret_cast<_Float16*>(out.data_ptr()), total_vec);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out;
 }

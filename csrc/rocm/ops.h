@@ -65,6 +65,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> gdn_gated_rms_norm_quant_rdna2(
     const at::Tensor& x, const at::Tensor& z, const at::Tensor& weight,
     double eps, int64_t act_is_sigmoid, bool asym,
     const std::optional<at::Tensor>& shift = std::nullopt);
+std::tuple<at::Tensor, at::Tensor, at::Tensor> qsa_gate_mul_quant_rdna2(
+    const at::Tensor& x, const at::Tensor& gate, bool asym,
+    const std::optional<at::Tensor>& shift = std::nullopt);
+at::Tensor qsa_gate_mul_f16_rdna2(const at::Tensor& x, const at::Tensor& gate);
 at::Tensor rdna_hc_up_gate_mix_prefill_i8(
     const at::Tensor& dai, const at::Tensor& w_up_i8,
     const at::Tensor& w_up_scale, const at::Tensor& xn, int64_t lora_rank,
