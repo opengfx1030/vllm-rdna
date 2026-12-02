@@ -10,6 +10,7 @@
 #include "fa_rdna2_common.cuh"
 #include "fa_rdna2_kv_traits.cuh"
 #include "fa_rdna2_prefill_gqa.cuh"
+#include "rdna2_scratch.cuh"
 
 namespace {
 

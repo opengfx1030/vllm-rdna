@@ -7,6 +7,7 @@
 
 #include "fa_rdna2_common.cuh"
 #include "fa_rdna2_kv_traits.cuh"
+#include "rdna2_scratch.cuh"
 
 namespace {
 
