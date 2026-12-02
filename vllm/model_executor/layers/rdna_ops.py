@@ -297,8 +297,10 @@ def _rdna_hc_mix(
         ]
         return block_input, inj.contiguous()
 
-    w_down = weight_for_gemm(w_down, w_down_i8, s_down)
-    w_up = weight_for_gemm(w_up, w_up_i8, s_up)
+    # Both w_down and w_up can be live together (e.g. rdna_hc_mix_prefill),
+    # so dequantize them into distinct scratch slots.
+    w_down = weight_for_gemm(w_down, w_down_i8, s_down, slot=0)
+    w_up = weight_for_gemm(w_up, w_up_i8, s_up, slot=1)
     if _HC_PREFILL_FUSED and _hc_fused_prefill_ok(
         xn, w_down, w_up, lora_rank, hc_count
     ):
@@ -508,12 +510,11 @@ def _rdna_shared_expert(
         return torch.sigmoid(F.linear(x, w_gate.reshape(1, -1))) * out
     from vllm.model_executor.layers.rdna_dense_int8 import weight_for_gemm
 
-    w1 = weight_for_gemm(w1, w1_i8, s1)
-    w2 = weight_for_gemm(w2, w2_i8, s2)
-    gu = F.linear(x, w1)
+    # Consume w1 before dequantizing w2 so both fit on the default scratch slot.
+    gu = F.linear(x, weight_for_gemm(w1, w1_i8, s1))
     half = gu.shape[-1] // 2
     act = F.silu(gu[..., :half]) * gu[..., half:]
-    out = F.linear(act, w2)
+    out = F.linear(act, weight_for_gemm(w2, w2_i8, s2))
     return torch.sigmoid(F.linear(x, w_gate.reshape(1, -1))) * out
 
 

@@ -76,7 +76,7 @@ def is_released(weight: torch.Tensor) -> bool:
     return weight.numel() == 0
 
 
-_SCRATCH: dict[torch.device, torch.Tensor] = {}
+_SCRATCH: dict[tuple[torch.device, int], torch.Tensor] = {}
 
 
 def clear_scratch() -> None:
@@ -133,25 +133,26 @@ def _dequant_hip_ok(weight_i8: torch.Tensor, scale: torch.Tensor) -> bool:
     )
 
 
-def dequant(weight_i8: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+def dequant(
+    weight_i8: torch.Tensor, scale: torch.Tensor, *, slot: int = 0
+) -> torch.Tensor:
     """fp16 [N, K] view of the per-channel int8 shadow, in a persistent scratch.
 
-    One buffer per (rows, K, device) is allocated on first use and reused for
-    every later call of that shape, so prefill never churns short-lived
-    N*K*2-byte temporaries through the caching allocator (that churn fragmented
-    it and OOMed a full-vocab logits allocation at 96 %). The handful of shapes
-    (GDN in/out, QSA qkv/o, shared expert, hc, one lm_head block) costs
-    ~100 MB/rank, allocated during the profile run and therefore inside vLLM's
-    budget. Callers must consume the result before the next dequant of the same
-    shape.
+    One flat buffer per `(device, slot)` is allocated and grown on demand so
+    prefill never churns short-lived N*K*2-byte temporaries through the caching
+    allocator (that churn fragmented it and OOMed a full-vocab logits
+    allocation at 96 %). Sequential callers share `slot=0` and must consume
+    the result before the next dequant on the same slot; callers that keep two
+    dequantised weights live concurrently must pass distinct `slot` values.
     """
     n, k = weight_i8.shape
     need = n * k
     dev = weight_i8.device
-    flat = _SCRATCH.get(dev)
+    key = (dev, slot)
+    flat = _SCRATCH.get(key)
     if flat is None or flat.numel() < need:
         flat = torch.empty(need, dtype=torch.float16, device=dev)
-        _SCRATCH[dev] = flat
+        _SCRATCH[key] = flat
     buf = flat.narrow(0, 0, need).view(n, k)
     if _dequant_hip_ok(weight_i8, scale):
         torch.ops._rocm_C.dequant_i8_f16_rdna2(weight_i8, scale, buf)
@@ -187,11 +188,15 @@ def linear_released(
 
 
 def weight_for_gemm(
-    weight: torch.Tensor, weight_i8: torch.Tensor | None, scale: torch.Tensor | None
+    weight: torch.Tensor,
+    weight_i8: torch.Tensor | None,
+    scale: torch.Tensor | None,
+    *,
+    slot: int = 0,
 ) -> torch.Tensor:
     """fp16 weight for a prefill-shaped GEMM: the real one or a dequantised shadow."""
     if weight_i8 is not None and is_released(weight):
-        return dequant(weight_i8, scale)
+        return dequant(weight_i8, scale, slot=slot)
     return weight
 
 

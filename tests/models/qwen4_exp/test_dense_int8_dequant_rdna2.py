@@ -269,3 +269,118 @@ def test_dequant_scratch_single_flat_buffer_no_leak(monkeypatch):
     di.clear_scratch()
     assert len(di._SCRATCH) == 0
     assert torch.accelerator.memory_allocated() < alloc_after_big
+
+
+def test_dequant_scratch_distinct_slots_do_not_alias(monkeypatch):
+    """Concurrent live dequants on distinct slots must not overwrite each other."""
+    from vllm.model_executor.layers import rdna_dense_int8 as di
+
+    monkeypatch.setattr(di, "_DEQUANT_HIP", True)
+    di.clear_scratch()
+    g = torch.Generator(device="cuda").manual_seed(21)
+
+    w0 = torch.randint(
+        -127, 128, (336, 1024), dtype=torch.int8, device="cuda", generator=g
+    )
+    s0 = (torch.rand(336, dtype=torch.float16, device="cuda", generator=g) + 0.1) * 0.05
+    w1 = torch.randint(
+        -127, 128, (1024, 320), dtype=torch.int8, device="cuda", generator=g
+    )
+    s1 = (
+        torch.rand(1024, dtype=torch.float16, device="cuda", generator=g) + 0.1
+    ) * 0.05
+
+    want0 = torch.mul(w0, s0[:, None])
+    want1 = torch.mul(w1, s1[:, None])
+
+    got0 = di.dequant(w0, s0, slot=0)
+    got1 = di.dequant(w1, s1, slot=1)
+
+    assert got0.data_ptr() != got1.data_ptr()
+    _assert_bit_equal(got0, want0, "slot=0 preserved after slot=1 dequant")
+    _assert_bit_equal(got1, want1, "slot=1 dequant")
+
+    del got0, got1
+    di.clear_scratch()
+    assert len(di._SCRATCH) == 0
+
+
+def _quant_shadow(
+    w: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Quantize FP16 [N, K] weights to symmetric INT8 shadow, scale, colsum."""
+    s = w.float().abs().amax(dim=1).clamp_min(1e-8) / 127.0
+    wi = (
+        torch.round(w.float() / s[:, None]).clamp(-127, 127).to(torch.int8).contiguous()
+    )
+    return wi, s.to(torch.float16).contiguous(), wi.sum(dim=1, dtype=torch.int32)
+
+
+def test_rdna_shared_expert_released_no_scratch_clobber():
+    """Shared expert fallback must not alias w1/w2 when W8A8 is skipped."""
+    import torch.nn.functional as F
+
+    from vllm.model_executor.layers import rdna_ops
+
+    torch.manual_seed(22)
+    dev = "cuda"
+    h, inter_tp = 2560, 160
+    w1 = (
+        torch.randn(2 * inter_tp, h, device=dev, dtype=torch.float16) * 0.05
+    ).contiguous()
+    w2 = (torch.randn(h, inter_tp, device=dev, dtype=torch.float16) * 0.05).contiguous()
+    wg = (torch.randn(h, device=dev, dtype=torch.float16) * 0.05).contiguous()
+
+    w1_i8, s1, c1 = _quant_shadow(w1)
+    w2_i8, s2, c2 = _quant_shadow(w2)
+    empty = torch.empty((0,), device=dev, dtype=torch.float16)
+
+    for m in (48, 262):
+        x = torch.randn(m, h, device=dev, dtype=torch.float16)
+        ref = rdna_ops._rdna_shared_expert(x, w1, None, None, w2, None, None, wg)
+        got = rdna_ops._rdna_shared_expert(
+            x, empty, w1_i8, s1, empty, w2_i8, s2, wg, c1, c2
+        )
+        cos = F.cosine_similarity(
+            got.float().flatten(), ref.float().flatten(), dim=0
+        ).item()
+        assert cos > 0.995, f"shared expert M={m} cos={cos:.6f}"
+
+
+def test_rdna_hc_mix_released_no_scratch_clobber():
+    """HC fallback (M=24 < W8A8 min) must not alias w_down and w_up."""
+    import torch.nn.functional as F
+
+    from vllm.model_executor.layers import rdna_ops
+
+    torch.manual_seed(23)
+    dev = "cuda"
+    h, hc_count, lora_rank, n_down = 2560, 4, 320, 336
+    w_down = (
+        torch.randn(n_down, h * hc_count, device=dev, dtype=torch.float16) * 0.02
+    ).contiguous()
+    w_up = (
+        torch.randn(h * hc_count, lora_rank, device=dev, dtype=torch.float16) * 0.02
+    ).contiguous()
+
+    wd_i8, sd, cd = _quant_shadow(w_down)
+    wu_i8, su, cu = _quant_shadow(w_up)
+    empty = torch.empty((0,), device=dev, dtype=torch.float16)
+
+    xn = torch.randn(24, h * hc_count, device=dev, dtype=torch.float16)
+    bi_ref, inj_ref = rdna_ops._rdna_hc_mix(
+        xn, w_down, None, None, w_up, None, None, lora_rank, hc_count
+    )
+    bi_got, inj_got = rdna_ops._rdna_hc_mix(
+        xn, empty, wd_i8, sd, empty, wu_i8, su, lora_rank, hc_count, cd, cu
+    )
+    cos_bi = F.cosine_similarity(
+        bi_got.float().flatten(), bi_ref.float().flatten(), dim=0
+    ).item()
+    cos_inj = F.cosine_similarity(
+        inj_got.float().flatten(), inj_ref.float().flatten(), dim=0
+    ).item()
+    max_diff_bi = (bi_got - bi_ref).abs().max().item()
+    assert cos_bi > 0.999, f"HC M=24 cos_bi={cos_bi:.6f}"
+    assert cos_inj > 0.999, f"HC M=24 cos_inj={cos_inj:.6f}"
+    assert max_diff_bi < 0.02, f"HC M=24 max_diff_bi={max_diff_bi:.5f}"
