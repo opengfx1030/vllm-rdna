@@ -77,11 +77,17 @@ def is_released(weight: torch.Tensor) -> bool:
 
 
 _SCRATCH: dict[tuple[torch.device, int], torch.Tensor] = {}
+_MAX_NEED: dict[torch.device, int] = {}
+_CAPTURED_KEYS: set[tuple[torch.device, int]] = set()
+_PINNED_SCRATCH: list[torch.Tensor] = []
 
 
 def clear_scratch() -> None:
     """Release persistent per-device FP16 dequant scratch buffers."""
     _SCRATCH.clear()
+    _MAX_NEED.clear()
+    _CAPTURED_KEYS.clear()
+    _PINNED_SCRATCH.clear()
 
 
 _DEQUANT_HIP: bool | None = None
@@ -144,16 +150,32 @@ def dequant(
     allocation at 96 %). Sequential callers share `slot=0` and must consume
     the result before the next dequant on the same slot; callers that keep two
     dequantised weights live concurrently must pass distinct `slot` values.
+    Buffers observed during HIP/CUDA graph capture are retained in
+    `_PINNED_SCRATCH` if later resized eagerly, and graph capture never stores
+    capture-pool allocations in `_SCRATCH`.
     """
     n, k = weight_i8.shape
     need = n * k
     dev = weight_i8.device
     key = (dev, slot)
     flat = _SCRATCH.get(key)
-    if flat is None or flat.numel() < need:
-        flat = torch.empty(need, dtype=torch.float16, device=dev)
-        _SCRATCH[key] = flat
-    buf = flat.narrow(0, 0, need).view(n, k)
+    capturing = weight_i8.is_cuda and torch.cuda.is_current_stream_capturing()
+    if capturing:
+        if flat is not None and flat.numel() >= need:
+            _CAPTURED_KEYS.add(key)
+            buf = flat.narrow(0, 0, need).view(n, k)
+        else:
+            # Never cache a graph-private capture-pool tensor in global _SCRATCH.
+            buf = torch.empty((n, k), dtype=torch.float16, device=dev)
+    else:
+        if flat is None or flat.numel() < need:
+            if flat is not None and key in _CAPTURED_KEYS:
+                _PINNED_SCRATCH.append(flat)
+                _CAPTURED_KEYS.discard(key)
+            alloc = max(need, _MAX_NEED.get(dev, 0)) if slot == 0 else need
+            flat = torch.empty(alloc, dtype=torch.float16, device=dev)
+            _SCRATCH[key] = flat
+        buf = flat.narrow(0, 0, need).view(n, k)
     if _dequant_hip_ok(weight_i8, scale):
         torch.ops._rocm_C.dequant_i8_f16_rdna2(weight_i8, scale, buf)
     else:
@@ -227,6 +249,9 @@ def make_shadow(layer: torch.nn.Module) -> None:
     prefix = getattr(layer, "prefix", "")
     if _is_excluded(prefix):
         return
+    # Cap rows at 8192 (linear_released default block_rows) so lm_head
+    # reserves one 42 MB block up front rather than 318 MB.
+    _MAX_NEED[w.device] = max(_MAX_NEED.get(w.device, 0), min(n, 8192) * k)
     # Row chunks with the same per-element math: the whole-matrix fp16/fp32
     # temporaries peaked at ~6 GiB for a vocab-sized weight (2.4 GiB for one
     # fp32 copy), more than a full TP1 x PP3 stage has left.

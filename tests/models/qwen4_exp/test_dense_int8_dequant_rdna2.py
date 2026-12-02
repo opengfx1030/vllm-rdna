@@ -384,3 +384,65 @@ def test_rdna_hc_mix_released_no_scratch_clobber():
     assert cos_bi > 0.999, f"HC M=24 cos_bi={cos_bi:.6f}"
     assert cos_inj > 0.999, f"HC M=24 cos_inj={cos_inj:.6f}"
     assert max_diff_bi < 0.02, f"HC M=24 max_diff_bi={max_diff_bi:.5f}"
+
+
+def test_dequant_cudagraph_capture_pointer_stable(monkeypatch):
+    """Capture-time dequant never aliases or frees graph-captured pointers."""
+    from vllm.model_executor.layers import rdna_dense_int8 as di
+
+    monkeypatch.setattr(di, "_DEQUANT_HIP", True)
+    di.clear_scratch()
+    g = torch.Generator(device="cuda").manual_seed(24)
+
+    w_small = torch.randint(
+        -127, 128, (64, 64), dtype=torch.int8, device="cuda", generator=g
+    )
+    s_small = (
+        torch.rand(64, dtype=torch.float16, device="cuda", generator=g) + 0.1
+    ) * 0.05
+    w_slot1 = torch.randint(
+        -127, 128, (64, 128), dtype=torch.int8, device="cuda", generator=g
+    )
+    s_slot1 = (
+        torch.rand(64, dtype=torch.float16, device="cuda", generator=g) + 0.1
+    ) * 0.05
+    w_big = torch.randint(
+        -127, 128, (512, 512), dtype=torch.int8, device="cuda", generator=g
+    )
+    s_big = (
+        torch.rand(512, dtype=torch.float16, device="cuda", generator=g) + 0.1
+    ) * 0.05
+
+    # Warm slot=0 eagerly before capture; leave slot=1 unallocated in _SCRATCH.
+    di.dequant(w_small, s_small, slot=0)
+    out0 = torch.empty((64, 64), dtype=torch.float16, device="cuda")
+    out1 = torch.empty((64, 128), dtype=torch.float16, device="cuda")
+    ref0 = torch.mul(w_small, s_small[:, None])
+    ref1 = torch.mul(w_slot1, s_slot1[:, None])
+
+    torch.accelerator.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out0.copy_(di.dequant(w_small, s_small, slot=0))
+        out1.copy_(di.dequant(w_slot1, s_slot1, slot=1))
+    torch.accelerator.synchronize()
+
+    assert (w_slot1.device, 1) not in di._SCRATCH
+
+    # Eagerly grow slot=0 and allocate slot=1, then taint the new buffers.
+    big0 = di.dequant(w_big, s_big, slot=0)
+    big1 = di.dequant(w_big, s_big, slot=1)
+    big0.fill_(7.0)
+    big1.fill_(-3.0)
+    del big0, big1
+
+    out0.zero_()
+    out1.zero_()
+    graph.replay()
+    torch.accelerator.synchronize()
+
+    _assert_bit_equal(out0, ref0, "slot=0 graph replay after eager growth")
+    _assert_bit_equal(out1, ref1, "slot=1 graph replay after eager alloc")
+
+    del graph, out0, out1
+    di.clear_scratch()
