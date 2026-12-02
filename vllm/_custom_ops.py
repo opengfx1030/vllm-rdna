@@ -2728,9 +2728,7 @@ if hasattr(torch.ops, "_rocm_C") and hasattr(
         return x.new_empty((x.shape[0], w2_i8.shape[0]))
 
 
-if hasattr(torch.ops, "_rocm_C") and hasattr(
-    torch.ops._rocm_C, "w8a8_quant_act_rdna2"
-):
+if hasattr(torch.ops, "_rocm_C") and hasattr(torch.ops._rocm_C, "w8a8_quant_act_rdna2"):
 
     @register_fake("_rocm_C::w8a8_quant_act_rdna2")
     def _w8a8_quant_act_rdna2_fake(
