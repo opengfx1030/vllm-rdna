@@ -392,7 +392,9 @@ __global__ void __launch_bounds__(WAVES * 32)
   float acc[MT];
 #pragma unroll
   for (int m = 0; m < MT; m++) acc[m] = 0.f;
-  constexpr int UNROLL = (MT > 8) ? 1 : 4;
+  // MT == 8 with UNROLL == 4 pushes VGPRs over the gfx1030 occupancy cliff
+  // (lm_head [62080, 2560] drops from 487 GB/s at M=6 to 341 GB/s at M=8).
+  constexpr int UNROLL = (MT >= 8) ? 1 : 4;
   for (int i = lane; i < K16; i += 32 * UNROLL) {
     uint4 wq[UNROLL];
 #pragma unroll

@@ -149,3 +149,108 @@ def test_deepseek_v4_mtp_hidden_buffer_skips_dspark(method, expected):
         spec_config = SpeculativeConfig.__new__(SpeculativeConfig)
         object.__setattr__(spec_config, "method", method)
     assert needs_mtp_hidden_buffer(spec_config) is expected
+
+
+@pytest.mark.parametrize(
+    ("num_reqs", "num_tokens", "cg_mode", "expect_pruned"),
+    [
+        (1, 5, "NONE", True),
+        (2, 10, "NONE", True),
+        (4, 16, "NONE", True),
+        (8, 24, "NONE", True),
+        (6, 18, "PIECEWISE", True),
+        (4, 4, "NONE", False),
+        (8, 8, "PIECEWISE", False),
+    ],
+)
+def test_target_dependent_ar_prefill_prune_below_32_tokens(
+    monkeypatch,
+    default_vllm_config,
+    num_reqs: int,
+    num_tokens: int,
+    cg_mode: str,
+    expect_pruned: bool,
+) -> None:
+    """_MTP_PREFILL_PRUNE triggers whenever num_tokens > num_reqs, including
+    FULL CUDA graph capture (which invokes _prefill with CUDAGraphMode.NONE)
+    and small decode batches M <= 32."""
+    from types import SimpleNamespace
+
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.worker.gpu.spec_decode.target_dependent_ar import (
+        speculator as td_spec_mod,
+    )
+
+    monkeypatch.setattr(td_spec_mod, "_MTP_PREFILL_PRUNE", True)
+
+    hidden_size = 8
+    hc_hidden_size = 16
+    pruned_calls: list[tuple[int, int]] = []
+    unpruned_calls: list[int] = []
+
+    class _StubDraftModel:
+        def supports_prefill_prune(self) -> bool:
+            return True
+
+        def forward_prefill_pruned(
+            self, *, input_ids, positions, hidden_states, keep_indices, inputs_embeds
+        ):
+            pruned_calls.append((int(input_ids.shape[0]), int(keep_indices.numel())))
+            k = int(keep_indices.numel())
+            return (
+                torch.ones((k, hidden_size), dtype=torch.float16),
+                torch.full((k, hc_hidden_size), 2.0, dtype=torch.float16),
+            )
+
+    class _StubSpec(td_spec_mod.TargetDependentARSpeculator):
+        def load_draft_model(self):
+            return None
+
+    spec = _StubSpec.__new__(_StubSpec)
+    spec.vllm_config = default_vllm_config
+    spec.pcp_manager = None
+    spec.supports_mm_inputs = False
+    spec.inputs_embeds = None
+    spec.model = _StubDraftModel()
+    spec.last_token_indices = torch.arange(num_reqs, dtype=torch.int32)
+    spec.idx_mapping = torch.arange(num_reqs, dtype=torch.int32)
+    spec.input_buffers = SimpleNamespace(
+        input_ids=torch.zeros(num_tokens, dtype=torch.int32),
+        positions=torch.arange(num_tokens, dtype=torch.int64),
+    )
+    spec.hidden_states = torch.zeros((num_tokens, hc_hidden_size), dtype=torch.float16)
+    spec.draft_tokens = torch.zeros((num_reqs, 4), dtype=torch.int32)
+    spec.sample_src_positions = torch.zeros(num_reqs, dtype=torch.int64)
+    spec.temperature = torch.zeros(num_reqs)
+    spec.seeds = torch.zeros(num_reqs, dtype=torch.int64)
+    spec.current_draft_step = torch.zeros(1, dtype=torch.int32)
+    spec.draft_logits = None
+    spec.sample_draft = lambda sample_h, *args: torch.full(
+        (sample_h.shape[0],), 7, dtype=torch.int32
+    )
+
+    def _stub_run_model(n_tok, *args, **kwargs):
+        unpruned_calls.append(int(n_tok))
+        return (
+            torch.ones((n_tok, hidden_size), dtype=torch.float16),
+            torch.full((n_tok, hc_hidden_size), 2.0, dtype=torch.float16),
+        )
+
+    spec._run_model = _stub_run_model
+
+    spec._prefill(
+        num_reqs=num_reqs,
+        num_tokens=num_tokens,
+        attn_metadata={"dummy": object()},
+        slot_mappings=None,
+        num_tokens_across_dp=None,
+        cudagraph_runtime_mode=CUDAGraphMode[cg_mode],
+    )
+
+    if expect_pruned:
+        assert pruned_calls == [(num_tokens, num_reqs)]
+        assert unpruned_calls == []
+    else:
+        assert pruned_calls == []
+        assert unpruned_calls == [num_tokens]
+    assert torch.all(spec.draft_tokens[:, 0] == 7)

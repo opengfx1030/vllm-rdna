@@ -192,6 +192,8 @@ SERVE_ENTRY=${SERVE_ENTRY:-cli}
 COMPILE_MODE=${COMPILE_MODE:-}
 CG_MODE=${CG_MODE:-FULL_AND_PIECEWISE}
 CG_CAPTURE_SIZES=${CG_CAPTURE_SIZES:-1}
+CG_PREFILL_SIZES=${CG_PREFILL_SIZES:-}
+CG_DECODE_REQ_SIZES=${CG_DECODE_REQ_SIZES:-}
 CG_EXTRA=${CG_EXTRA:-}
 COMPILATION_CONFIG=${COMPILATION_CONFIG:-}
 EAGER=${EAGER:-0}
@@ -417,9 +419,14 @@ else
     comp_config="{"
     [[ -n $COMPILE_MODE ]] && comp_config+="\"mode\":$COMPILE_MODE,"
     comp_config+="\"cudagraph_mode\":\"$CG_MODE\""
-    # capture_sizes is set by rdna_mtp_args() in rdna_launcher_common.sh.
-    # shellcheck disable=SC2154
-    [[ $CG_CAPTURE_SIZES == 1 ]] && comp_config+=",\"cudagraph_capture_sizes\":$capture_sizes"
+    if [[ -n $CG_PREFILL_SIZES || -n $CG_DECODE_REQ_SIZES ]]; then
+        [[ -n $CG_PREFILL_SIZES ]] && comp_config+=",\"prefill_cudagraph_capture_token_sizes\":$CG_PREFILL_SIZES"
+        [[ -n $CG_DECODE_REQ_SIZES ]] && comp_config+=",\"decode_cudagraph_capture_request_sizes\":$CG_DECODE_REQ_SIZES"
+    elif [[ $CG_CAPTURE_SIZES == 1 ]]; then
+        # capture_sizes is set by rdna_mtp_args() in rdna_launcher_common.sh.
+        # shellcheck disable=SC2154
+        comp_config+=",\"cudagraph_capture_sizes\":$capture_sizes"
+    fi
     comp_config+="$CG_EXTRA}"
 fi
 

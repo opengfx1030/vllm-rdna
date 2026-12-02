@@ -25,7 +25,7 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
-from vllm.model_executor.layers.rotary_embedding import get_rope
+from vllm.model_executor.layers.rotary_embedding import MRotaryEmbedding, get_rope
 from vllm.model_executor.models.qwen3_next import Qwen3NextAttention
 from vllm.model_executor.models.qwen3_vl import mrope_positions_factor
 from vllm.platforms import current_platform
@@ -655,13 +655,27 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
 
         mm_config = model_config.multimodal_config
         text_only = mm_config is None or mm_config.language_model_only
-        # T46: the fused Triton qk-norm+rope+gate kernel has no CUDA-only
-        # pieces; on gfx1030 it replaces ~20 eager kernels per QSA layer.
+        mrope_section = getattr(self.rotary_emb, "mrope_section", None)
+        supports_mrope = bool(
+            type(self.rotary_emb) is MRotaryEmbedding
+            and mrope_section
+            and len(mrope_section) == 3
+            and sum(mrope_section) == self.rotary_emb.rotary_dim // 2
+            and getattr(self.rotary_emb, "mrope_interleaved", False)
+        )
+        supports_dtype = getattr(self.rotary_emb, "dtype", None) in (
+            torch.float16,
+            torch.bfloat16,
+        )
+        # T46: the fused qk-norm+rope+gate kernel (native HIP on gfx1030,
+        # Triton elsewhere) replaces ~20 eager kernels per QSA layer and
+        # handles both 1D RoPE and interleaved 2D MRoPE.
         self.use_fused_qk_norm_rope_gate = (
             self.attn_output_gate
             and getattr(self.rotary_emb, "is_neox_style", False)
             and (current_platform.is_cuda() or current_platform.is_rocm())
-            and text_only
+            and supports_dtype
+            and (text_only or supports_mrope)
         )
 
         self.layer_name = f"{prefix}.attn"
@@ -1147,6 +1161,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             t2r_sub,
             attn_out_sub,
             int4_scales=((layout.k_scale, layout.v_scale) if layout.is_int4 else None),
+            int8_scales=((layout.k_scale, layout.v_scale) if layout.is_int8 else None),
         )
         flat_sub = attn_out_sub.view(k_keep, -1)
         gate_sub = (

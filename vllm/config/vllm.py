@@ -791,7 +791,10 @@ class VllmConfig:
             )
         ):
             return []
-        return decode_cudagraph_capture_grid(self.scheduler_config.max_num_seqs)
+        max_num_seqs = self.scheduler_config.max_num_seqs
+        if max(sizes) >= max_num_seqs:
+            return sorted({s for s in sizes if 0 < s <= max_num_seqs})
+        return decode_cudagraph_capture_grid(max_num_seqs)
 
     def get_varlen_decode_cudagraph_token_sizes(
         self, decode_query_len: int
