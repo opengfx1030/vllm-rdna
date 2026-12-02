@@ -42,8 +42,8 @@ logger = init_logger(__name__)
 # at weight-load time so the traced forward only reads a Python bool.
 W4A8_MOE_ENV_VAR = "VLLM_RDNA2_W4A8_SDOT4"
 # W4A8 is prefill-only: below this many tokens the W4A16 kernel is used.
-# Tunable via VLLM_RDNA2_W4A8_MOE_MIN_TOKENS (default 512; with Batch H fused
-# SiLU + whole-K v2, W4A8 already beats W4A16 from 256 tokens on Flash-Next).
+# Tunable via VLLM_RDNA2_W4A8_MOE_MIN_TOKENS (default 384; on Flash-Next
+# M<=320 stays exact W4A16 while M>=448 gets +16-25% W4A8 MoE speedup).
 W4A8_MOE_MIN_TOKENS = envs.VLLM_RDNA2_W4A8_MOE_MIN_TOKENS
 
 # moe_gptq_gemm_rdna2 supports block_size_m in {1, 2, 4, 8} (the kernel's

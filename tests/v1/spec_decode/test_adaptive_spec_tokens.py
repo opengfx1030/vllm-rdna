@@ -219,6 +219,13 @@ def test_mtp_speculator_config_adaptive_k_policy_and_validation():
     assert low.choose(reqs[:1]) == 2
     assert low.choose(reqs) == 2
 
+    # Refitted V620 TP4 cost model stays monotone and avoids over-picking K=4
+    # at c=1 under moderate (~0.65) acceptance while choosing K=4 on code (~0.90).
+    c1_costs = [policy.cost.step_ms(1, k) for k in range(5)]
+    assert c1_costs == sorted(c1_costs)
+    assert policy._best_k(1, 4, [(0.64, 0.67)], may_stop=True) == 2
+    assert policy._best_k(1, 4, [(0.93, 0.88)], may_stop=True) == 4
+
     # Explicit min_tokens override updates both property and hash_factors.
     custom_spec = _spec({"adaptive_k": {"min_tokens": 0, "draft_ms": 1.0}})
     MTPSpeculatorConfig.validate_options(custom_spec)

@@ -3442,7 +3442,6 @@ class VllmConfig:
             tp_size = self.parallel_config.tensor_parallel_size
             auto_rdna2 = (
                 on_rdna2_hip()
-                and os.environ.get("VLLM_RDNA_BATCH_SHARD_SAMPLE", "1") != "0"
                 and os.environ.get("VLLM_RDNA_HEAD_ALLREDUCE") != "1"
                 and tp_size > 1
                 and self.scheduler_config.max_num_seqs >= tp_size

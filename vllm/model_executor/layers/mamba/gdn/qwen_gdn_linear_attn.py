@@ -1325,8 +1325,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         for pure decode / MTP-verify batches without ``--monokernel``."""
         if not current_platform.is_rocm():
             return False
-        if os.environ.get("VLLM_RDNA_MONO_GDN_DECODE", "1") == "0":
-            return False
         from vllm.platforms.rocm import on_gfx10x
 
         if not (

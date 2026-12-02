@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import os
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
@@ -63,8 +62,6 @@ def batch_sharded_sampling_enabled(
     vllm_config: VllmConfig, target_model: nn.Module
 ) -> bool:
     """Whether the target's sampling and verification are batch-sharded."""
-    if _ON_RDNA2 and os.environ.get("VLLM_RDNA_BATCH_SHARD_SAMPLE", "1") == "0":
-        return False
     return bool(
         vllm_config.parallel_config.enable_batch_sharded_sampling
         and hasattr(target_model, "compute_logits_local")

@@ -421,7 +421,8 @@ if TYPE_CHECKING:
     VLLM_RDNA_DECODE_SHARE: float = 0.0
     VLLM_DECODE_STALL_MAX_OVERHEAD: float | None = None
     VLLM_DECODE_STALL_FIT_ALL: bool | None = None
-    VLLM_RDNA2_W4A8_MOE_MIN_TOKENS: int = 512
+    VLLM_RDNA2_W4A8_MOE_MIN_TOKENS: int = 384
+    VLLM_RDNA_MTP_MOE_QUANT: str = "w4a16"
     VLLM_LOG_MODEL_INSPECTION: bool = False
     VLLM_DEBUG_MFU_METRICS: bool = False
     VLLM_WEIGHT_OFFLOADING_DISABLE_PIN_MEMORY: bool = False
@@ -2551,7 +2552,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
         else (False if v in ("0", "false") else None)
     ),
     "VLLM_RDNA2_W4A8_MOE_MIN_TOKENS": lambda: int(
-        os.getenv("VLLM_RDNA2_W4A8_MOE_MIN_TOKENS", "512") or "512"
+        os.getenv("VLLM_RDNA2_W4A8_MOE_MIN_TOKENS", "384") or "384"
+    ),
+    # Load-time quantization for unquantized MTP FP16 MoE experts on RDNA2:
+    # "w4a16" (default, symmetric uint4b8 gs=32) or "none" (keep FP16).
+    "VLLM_RDNA_MTP_MOE_QUANT": lambda: (
+        os.getenv("VLLM_RDNA_MTP_MOE_QUANT", "w4a16") or "w4a16"
     ),
     # Log model inspection after loading.
     # If enabled, logs a transformers-style hierarchical view of the model
@@ -2867,6 +2873,7 @@ def compile_factors() -> dict[str, object]:
         "VLLM_DECODE_STALL_MAX_OVERHEAD",
         "VLLM_DECODE_STALL_FIT_ALL",
         "VLLM_RDNA2_W4A8_MOE_MIN_TOKENS",
+        "VLLM_RDNA_MTP_MOE_QUANT",
         "VLLM_REQUEST_BODY_LOG_LEVEL",
     }
 

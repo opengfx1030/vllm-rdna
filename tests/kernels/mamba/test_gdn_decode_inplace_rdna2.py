@@ -447,18 +447,12 @@ def test_standalone_mono_gdn_decode_and_verify_matches_reference(
     ):
         pytest.skip("mono_gdn_rdna2 not built")
 
-    monkeypatch.setenv("VLLM_RDNA_MONO_GDN_DECODE", "1")
     ref = GdnDecodeRig(inplace=True, num_blocks=NUM_BLOCKS, seed=13)
     mono = GdnDecodeRig(inplace=True, num_blocks=NUM_BLOCKS, seed=13)
     layer = mono.layers[0]
     layer._standalone_mono_gdn_cache = None
     assert layer._can_use_standalone_mono_gdn() is True
     layer._standalone_mono_gdn_enabled = True
-
-    # Rollback knob disables standalone mono_gdn_rdna2.
-    monkeypatch.setenv("VLLM_RDNA_MONO_GDN_DECODE", "0")
-    assert layer._can_use_standalone_mono_gdn() is False
-    monkeypatch.setenv("VLLM_RDNA_MONO_GDN_DECODE", "1")
 
     # 1. Pure non-spec decode parity + launch-count regression guard (4 vs 6).
     gen = torch.Generator(DEVICE).manual_seed(41)
