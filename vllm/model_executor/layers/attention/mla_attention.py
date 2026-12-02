@@ -201,6 +201,7 @@ return curr_o @ W_O
 import functools
 import itertools
 import math
+import os
 from abc import abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -317,6 +318,21 @@ from vllm.v1.kv_cache_interface import (
     get_kv_quant_mode,
     is_quantized_kv_cache,
 )
+
+# Opt-in token-chunk ceiling for rocBLAS fp16 MLA bmm (both W_UK_T and W_UV
+# at chunk). Default 0 disables (no change to existing recipes).
+_RDNA_MLA_BMM_CHUNK = int(os.environ.get("VLLM_RDNA_MLA_BMM_CHUNK", "0") or 0)
+
+
+def _bmm_out(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor, chunk: int) -> None:
+    if chunk > 0 and a.shape[1] > chunk:
+        n_tok = a.shape[1]
+        for s in range(0, n_tok, chunk):
+            e = min(s + chunk, n_tok)
+            torch.bmm(a[:, s:e], b, out=out[:, s:e])
+        return
+    torch.bmm(a, b, out=out)
+
 
 if TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.index_group import (
@@ -1359,7 +1375,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 mqa_ql_nope = mqa_q_nope.new_empty((self.q_pad_num_heads, B, L))
                 mqa_ql_nope.resize_((N, B, L))
                 # Multiply (N, B, P) x (N, P, L) -> (N, B, L)
-                torch.bmm(mqa_q_nope, W_UK_T, out=mqa_ql_nope)
+                _bmm_out(mqa_q_nope, W_UK_T, mqa_ql_nope, _RDNA_MLA_BMM_CHUNK)
                 # Convert from (N, B, L) to (B, N, L)
                 mqa_ql_nope = mqa_ql_nope.transpose(0, 1)
             else:
@@ -1368,7 +1384,12 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 # contiguous; a NoPE model (qk_rope_head_dim == 0) then
                 # needs no concat at all.
                 mqa_ql_nope = mqa_q_nope.new_empty((B, N, L))
-                torch.bmm(mqa_q_nope, W_UK_T, out=mqa_ql_nope.transpose(0, 1))
+                _bmm_out(
+                    mqa_q_nope,
+                    W_UK_T,
+                    mqa_ql_nope.transpose(0, 1),
+                    _RDNA_MLA_BMM_CHUNK,
+                )
 
         if fp8_attention and self.impl.supports_quant_query_input:
             assert mqa_ql_nope.shape[0] == mqa_q_pe.shape[0]
@@ -1630,7 +1651,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             )
         else:
             # Multiply + Transpose (N, B, L) x (N, L, V)->(N, B, V)->(B, N, V)
-            torch.bmm(x, self.W_UV, out=out.transpose(0, 1))
+            _bmm_out(x, self.W_UV, out.transpose(0, 1), _RDNA_MLA_BMM_CHUNK)
 
 
 def unified_mla_kv_cache_update(

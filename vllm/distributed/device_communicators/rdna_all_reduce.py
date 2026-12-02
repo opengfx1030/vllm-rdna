@@ -473,6 +473,7 @@ class RdnaOneShotAllReduce:
         # VLLM_RDNA_AR_GATHER=0 keeps all-gather / vocab argmax on RCCL (A/B and
         # rollback); the all-reduce path is unaffected.
         self._hip_collectives = os.environ.get("VLLM_RDNA_AR_GATHER", "1") != "0"
+        self._chunk_all = os.getenv("VLLM_RDNA_AR_CHUNK_ALL", "0").strip() == "1"
         self.rank = dist.get_rank(group=group)
         self.world_size = dist.get_world_size(group=group)
         # One-shot only; messages above the gate go to RCCL. The hier gate
@@ -861,10 +862,33 @@ class RdnaOneShotAllReduce:
         return err
 
     def should_use(self, inp: torch.Tensor) -> bool:
-        return (not self.disabled) and self._ops.rdna_ar_can(self.handle, inp)
+        if self.disabled:
+            return False
+        if self._ops.rdna_ar_can(self.handle, inp):
+            return True
+        return (
+            self._chunk_all
+            and self.gate_bytes > 0
+            and inp.is_cuda
+            and inp.is_contiguous()
+            and inp.dtype in (torch.float16, torch.bfloat16, torch.float32)
+            and inp.numel() > 0
+        )
 
     def all_reduce(self, inp: torch.Tensor) -> torch.Tensor:
-        return self._ops.rdna_ar_all_reduce(self.handle, inp)
+        if not self._chunk_all or inp.numel() * inp.element_size() <= self.gate_bytes:
+            return self._ops.rdna_ar_all_reduce(self.handle, inp)
+        elem = inp.element_size()
+        chunk_elems = ((self.gate_bytes // 16) * 16) // elem
+        flat = inp.reshape(-1)
+        out = torch.empty_like(flat)
+        total = flat.numel()
+        for start in range(0, total, chunk_elems):
+            end = min(start + chunk_elems, total)
+            out[start:end].copy_(
+                self._ops.rdna_ar_all_reduce(self.handle, flat[start:end])
+            )
+        return out.view_as(inp)
 
     def should_all_gather(self, inp: torch.Tensor) -> bool:
         """Last-dim all-gather of a small contiguous tensor via HIP push."""

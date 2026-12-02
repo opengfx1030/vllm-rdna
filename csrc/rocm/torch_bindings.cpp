@@ -1930,6 +1930,136 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "Tensor! inter_f16, Tensor! out) -> ()");
   rocm_ops.impl("hi2_moe_forward_a8_rdna2", torch::kCUDA,
                 &hi2_moe_forward_a8_rdna2);
+
+  // HYV4-Flash RDNA2 kernels (csrc/rocm/rdna/hy4/).
+  rocm_ops.def("sigmoid_gate_mul_rdna2(Tensor x, Tensor gate) -> Tensor");
+  rocm_ops.impl("sigmoid_gate_mul_rdna2", torch::kCUDA,
+                &sigmoid_gate_mul_rdna2);
+
+  rocm_ops.def("hy4_linear_f32_rdna2(Tensor x, Tensor weight) -> Tensor");
+  rocm_ops.impl("hy4_linear_f32_rdna2", torch::kCUDA, &hy4_linear_f32_rdna2);
+
+  rocm_ops.def(
+      "gather_lookback_rdna2(Tensor! lookback, Tensor idx_mapping, "
+      "Tensor query_start_loc, Tensor positions, Tensor all_token_ids, "
+      "int num_reqs) -> ()");
+  rocm_ops.impl("gather_lookback_rdna2", torch::kCUDA, &gather_lookback_rdna2);
+
+  rocm_ops.def(
+      "hy4_ihc_post_rdna2(Tensor x, Tensor residual, Tensor post) -> Tensor");
+  rocm_ops.impl("hy4_ihc_post_rdna2", torch::kCUDA, &hy4_ihc_post_rdna2);
+
+  rocm_ops.def(
+      "hy4_ihc_boundary_rdna2(Tensor residual, Tensor prev_x, "
+      "Tensor prev_post, Tensor fn, Tensor hc_scale, Tensor hc_base, "
+      "Tensor rms_w, float rms_eps, float hc_eps, "
+      "float hc_magnitude) -> Tensor[]");
+  rocm_ops.impl("hy4_ihc_boundary_rdna2", torch::kCUDA,
+                &hy4_ihc_boundary_rdna2);
+
+  rocm_ops.def(
+      "hy4_ihc_head_rdna2(Tensor x, Tensor fn, Tensor hc_scale, "
+      "Tensor hc_base, float rms_eps, float hc_eps) -> Tensor");
+  rocm_ops.impl("hy4_ihc_head_rdna2", torch::kCUDA, &hy4_ihc_head_rdna2);
+
+  rocm_ops.def(
+      "engram_hash_ids_rdna2(Tensor input_ids, Tensor token_map, "
+      "Tensor query_start_loc, Tensor seq_lens, Tensor lookback_token_ids, "
+      "Tensor multipliers, Tensor primes, Tensor offsets, Tensor visual_ids, "
+      "int num_actual_tokens, int pad_id, int layout_pad_token_id, "
+      "int dead_id) -> Tensor");
+  rocm_ops.impl("engram_hash_ids_rdna2", torch::kCUDA, &engram_hash_ids_rdna2);
+
+  rocm_ops.def(
+      "engram_uva_lookup_dequant_norm_rdna2(Tensor weight_uva, "
+      "Tensor? scale_uva, Tensor hashes, int head_start, int head_end, "
+      "int vocab_start, Tensor gamma, float eps) -> Tensor");
+  rocm_ops.impl("engram_uva_lookup_dequant_norm_rdna2", torch::kCUDA,
+                &engram_uva_lookup_dequant_norm_rdna2);
+
+  rocm_ops.def(
+      "engram_gated_update_rdna2(Tensor hidden, Tensor proj, Tensor hashes, "
+      "Tensor key_norm, Tensor query_norm, Tensor pre_gamma, Tensor hc_scales, "
+      "float eps) -> Tensor");
+  rocm_ops.impl("engram_gated_update_rdna2", torch::kCUDA,
+                &engram_gated_update_rdna2);
+
+  rocm_ops.def(
+      "indexpool_prepare_groups_rdna2(Tensor keys, Tensor positions, "
+      "Tensor tail, Tensor tail_table, Tensor query_start_loc, "
+      "Tensor seq_lens, int num_actual_tokens, int ratio) "
+      "-> (Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, "
+      "Tensor)");
+  rocm_ops.impl("indexpool_prepare_groups_rdna2", torch::kCUDA,
+                &indexpool_prepare_groups_rdna2);
+
+  rocm_ops.def(
+      "indexpool_write_tails_rdna2(Tensor keys, Tensor positions, "
+      "Tensor! tail, Tensor tail_table, Tensor query_start_loc, "
+      "Tensor seq_lens) -> ()");
+  rocm_ops.impl("indexpool_write_tails_rdna2", torch::kCUDA,
+                &indexpool_write_tails_rdna2);
+
+  rocm_ops.def(
+      "indexpool_quantize_query_rdna2(Tensor query, Tensor head_weights, "
+      "Tensor positions, Tensor inv_freq, int padded_heads, bool three, "
+      "bool interleaved, int s0, int s1, int s2) -> (Tensor, Tensor)");
+  rocm_ops.impl("indexpool_quantize_query_rdna2", torch::kCUDA,
+                &indexpool_quantize_query_rdna2);
+
+  rocm_ops.def(
+      "indexpool_pool_quantize_write_rdna2(Tensor values, Tensor gates, "
+      "Tensor ape, Tensor norm_w, float eps, Tensor group_positions, "
+      "Tensor inv_freq, Tensor! cache, Tensor table, Tensor owners, "
+      "Tensor groups, Tensor active, bool mx_scales, bool three, "
+      "bool interleaved, int s0, int s1, int s2) -> ()");
+  rocm_ops.impl("indexpool_pool_quantize_write_rdna2", torch::kCUDA,
+                &indexpool_pool_quantize_write_rdna2);
+
+  rocm_ops.def(
+      "indexpool_expand_groups_rdna2(Tensor! logits, Tensor upper, "
+      "int budget, Tensor logical, Tensor active, int ratio, "
+      "Tensor! out) -> ()");
+  rocm_ops.impl("indexpool_expand_groups_rdna2", torch::kCUDA,
+                &indexpool_expand_groups_rdna2);
+
+  rocm_ops.def(
+      "sparse_mla_fp16_rdna2(Tensor q_nope, Tensor q_pe, Tensor kv_cache, "
+      "Tensor block_table, Tensor query_start_loc, Tensor seq_lens, "
+      "Tensor? topk_indices, Tensor attn_sink, float sm_scale, "
+      "int sliding_window, int num_actual_tokens) -> Tensor");
+  rocm_ops.impl("sparse_mla_fp16_rdna2", torch::kCUDA, &sparse_mla_fp16_rdna2);
+
+  rocm_ops.def(
+      "dfly_prepare_inputs_rdna2(Tensor! input_ids, Tensor! positions, "
+      "Tensor! is_padding, Tensor! query_start_loc, Tensor! seq_lens, "
+      "Tensor! active, Tensor! source_rows, Tensor! anchors, "
+      "Tensor! target_hidden_out, Tensor? mrope_positions, "
+      "Tensor! draft_idx_mapping, Tensor! out_temperature, Tensor! out_seeds, "
+      "Tensor target_query_start_loc, Tensor target_positions, "
+      "Tensor idx_mapping, Tensor num_sampled, Tensor num_rejected, "
+      "Tensor last_sampled, Tensor target_hidden, Tensor? mrope_delta, "
+      "Tensor temperature, Tensor seeds, Tensor max_model_len, "
+      "int mask_token_id, int query_width, int num_reqs, int padded_batch) "
+      "-> ()");
+  rocm_ops.impl("dfly_prepare_inputs_rdna2", torch::kCUDA,
+                &dfly_prepare_inputs_rdna2);
+
+  rocm_ops.def(
+      "dfly_write_query_slots_rdna2(Tensor! slot_mapping, Tensor positions, "
+      "Tensor active, Tensor block_table, int block_size, "
+      "Tensor max_model_len, int query_width, int padded_batch, "
+      "int pad_slot_id) -> ()");
+  rocm_ops.impl("dfly_write_query_slots_rdna2", torch::kCUDA,
+                &dfly_write_query_slots_rdna2);
+
+  rocm_ops.def(
+      "dfly_build_reuse_indices_rdna2(Tensor! out, Tensor snapshots, "
+      "Tensor layer_snapshot_slots, Tensor active, Tensor source_rows, "
+      "Tensor anchors, int target_topk, int local_window, int query_width, "
+      "int padded_batch) -> ()");
+  rocm_ops.impl("dfly_build_reuse_indices_rdna2", torch::kCUDA,
+                &dfly_build_reuse_indices_rdna2);
 #endif
 
   // EXL3 (QTIP-style bitshift trellis) kernels are RDNA-generic

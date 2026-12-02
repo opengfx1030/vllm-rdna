@@ -1347,6 +1347,40 @@ def _strip_qwen4_exp_mrope(model_config: "ModelConfig") -> None:
             rope_parameters.pop("mrope_interleaved", None)
 
 
+def _strip_hy_v4_flash_mrope(model_config: "ModelConfig") -> None:
+    configs = {
+        id(config): config
+        for config in (
+            getattr(model_config, "hf_config", None),
+            model_config.hf_text_config,
+        )
+        if config is not None
+    }
+    for config in configs.values():
+        rope_parameters = getattr(config, "rope_parameters", None)
+        if not isinstance(rope_parameters, dict):
+            continue
+        rope_parameters.pop("mrope_section", None)
+        rope_parameters.pop("mrope_interleaved", None)
+        for sub in rope_parameters.values():
+            if isinstance(sub, dict):
+                sub.pop("mrope_section", None)
+                sub.pop("mrope_interleaved", None)
+
+
+class HYV4FlashConfig(VerifyAndUpdateConfig):
+    """Strip 3D M-RoPE sections when running text/language-model-only."""
+
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        mm_cfg = vllm_config.model_config.multimodal_config
+        if mm_cfg is None or mm_cfg.language_model_only:
+            _strip_hy_v4_flash_mrope(vllm_config.model_config)
+            spec = vllm_config.speculative_config
+            if spec is not None and spec.draft_model_config is not None:
+                _strip_hy_v4_flash_mrope(spec.draft_model_config)
+
+
 class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConfig):
     """Apply the Qwen3.5 hybrid-cache contract to Qwen4Exp."""
 
@@ -1578,6 +1612,9 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "GteModel": SnowflakeGteNewModelConfig,
     "GteNewForSequenceClassification": GteNewModelConfig,
     "GteNewModel": GteNewModelConfig,
+    "HYV4FlashForCausalLM": HYV4FlashConfig,
+    "HYV4FlashForConditionalGeneration": HYV4FlashConfig,
+    "HYV4FlashVLForConditionalGeneration": HYV4FlashConfig,
     "JambaForSequenceClassification": JambaForSequenceClassificationConfig,
     "JinaEmbeddingsV5Model": JinaEmbeddingsV5ModelConfig,
     "JinaForRanking": JinaForRankingConfig,

@@ -2006,3 +2006,102 @@ void rdna35_gdn_chunked(torch::Tensor& q, torch::Tensor& k, torch::Tensor& v,
                         std::optional<torch::Tensor> initial_state,
                         torch::Tensor& cu_seqlens, torch::Tensor& out,
                         torch::Tensor& final_state, double scale);
+
+// HYV4-Flash RDNA2 kernels (csrc/rocm/rdna/hy4/).
+torch::Tensor sigmoid_gate_mul_rdna2(torch::Tensor const& x,
+                                     torch::Tensor const& gate);
+torch::Tensor hy4_linear_f32_rdna2(torch::Tensor const& x,
+                                   torch::Tensor const& weight);
+void gather_lookback_rdna2(torch::Tensor lookback, torch::Tensor idx_mapping,
+                           torch::Tensor query_start_loc,
+                           torch::Tensor positions, torch::Tensor all_token_ids,
+                           int64_t num_reqs);
+torch::Tensor hy4_ihc_post_rdna2(torch::Tensor const& x,
+                                 torch::Tensor const& residual,
+                                 torch::Tensor const& post);
+std::vector<torch::Tensor> hy4_ihc_boundary_rdna2(
+    torch::Tensor const& residual, torch::Tensor const& prev_x,
+    torch::Tensor const& prev_post, torch::Tensor const& fn,
+    torch::Tensor const& hc_scale, torch::Tensor const& hc_base,
+    torch::Tensor const& rms_w, double rms_eps, double hc_eps,
+    double hc_magnitude);
+torch::Tensor hy4_ihc_head_rdna2(torch::Tensor const& x,
+                                 torch::Tensor const& fn,
+                                 torch::Tensor const& hc_scale,
+                                 torch::Tensor const& hc_base, double rms_eps,
+                                 double hc_eps);
+torch::Tensor engram_hash_ids_rdna2(
+    torch::Tensor input_ids, torch::Tensor token_map,
+    torch::Tensor query_start_loc, torch::Tensor seq_lens,
+    torch::Tensor lookback_token_ids, torch::Tensor multipliers,
+    torch::Tensor primes, torch::Tensor offsets, torch::Tensor visual_ids,
+    int64_t num_actual_tokens, int64_t pad_id, int64_t layout_pad_token_id,
+    int64_t dead_id);
+torch::Tensor engram_uva_lookup_dequant_norm_rdna2(
+    torch::Tensor weight_uva, c10::optional<torch::Tensor> scale_uva,
+    torch::Tensor hashes, int64_t head_start, int64_t head_end,
+    int64_t vocab_start, torch::Tensor gamma, double eps);
+torch::Tensor engram_gated_update_rdna2(
+    torch::Tensor hidden, torch::Tensor proj, torch::Tensor hashes,
+    torch::Tensor key_norm, torch::Tensor query_norm, torch::Tensor pre_gamma,
+    torch::Tensor hc_scales, double eps);
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor,
+           torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor,
+           torch::Tensor>
+indexpool_prepare_groups_rdna2(torch::Tensor keys, torch::Tensor positions,
+                               torch::Tensor tail, torch::Tensor tail_table,
+                               torch::Tensor query_start_loc,
+                               torch::Tensor seq_lens,
+                               int64_t num_actual_tokens, int64_t ratio);
+void indexpool_write_tails_rdna2(torch::Tensor keys, torch::Tensor positions,
+                                 torch::Tensor tail, torch::Tensor tail_table,
+                                 torch::Tensor query_start_loc,
+                                 torch::Tensor seq_lens);
+std::tuple<torch::Tensor, torch::Tensor> indexpool_quantize_query_rdna2(
+    torch::Tensor query, torch::Tensor head_weights, torch::Tensor positions,
+    torch::Tensor inv_freq, int64_t padded_heads, bool three, bool interleaved,
+    int64_t s0, int64_t s1, int64_t s2);
+void indexpool_pool_quantize_write_rdna2(
+    torch::Tensor values, torch::Tensor gates, torch::Tensor ape,
+    torch::Tensor norm_w, double eps, torch::Tensor group_positions,
+    torch::Tensor inv_freq, torch::Tensor cache, torch::Tensor table,
+    torch::Tensor owners, torch::Tensor groups, torch::Tensor active,
+    bool mx_scales, bool three, bool interleaved, int64_t s0, int64_t s1,
+    int64_t s2);
+void indexpool_expand_groups_rdna2(torch::Tensor logits, torch::Tensor upper,
+                                   int64_t budget, torch::Tensor logical,
+                                   torch::Tensor active, int64_t ratio,
+                                   torch::Tensor out);
+torch::Tensor sparse_mla_fp16_rdna2(
+    torch::Tensor q_nope, torch::Tensor q_pe, torch::Tensor kv_cache,
+    torch::Tensor block_table, torch::Tensor query_start_loc,
+    torch::Tensor seq_lens, c10::optional<torch::Tensor> topk_indices,
+    torch::Tensor attn_sink, double sm_scale, int64_t sliding_window,
+    int64_t num_actual_tokens);
+void dfly_prepare_inputs_rdna2(
+    torch::Tensor input_ids, torch::Tensor positions, torch::Tensor is_padding,
+    torch::Tensor query_start_loc, torch::Tensor seq_lens, torch::Tensor active,
+    torch::Tensor source_rows, torch::Tensor anchors,
+    torch::Tensor target_hidden_out,
+    c10::optional<torch::Tensor> mrope_positions,
+    torch::Tensor draft_idx_mapping, torch::Tensor out_temperature,
+    torch::Tensor out_seeds, torch::Tensor target_query_start_loc,
+    torch::Tensor target_positions, torch::Tensor idx_mapping,
+    torch::Tensor num_sampled, torch::Tensor num_rejected,
+    torch::Tensor last_sampled, torch::Tensor target_hidden,
+    c10::optional<torch::Tensor> mrope_delta, torch::Tensor temperature,
+    torch::Tensor seeds, torch::Tensor max_model_len, int64_t mask_token_id,
+    int64_t query_width, int64_t num_reqs, int64_t padded_batch);
+void dfly_write_query_slots_rdna2(torch::Tensor slot_mapping,
+                                  torch::Tensor positions, torch::Tensor active,
+                                  torch::Tensor block_table, int64_t block_size,
+                                  torch::Tensor max_model_len,
+                                  int64_t query_width, int64_t padded_batch,
+                                  int64_t pad_slot_id);
+void dfly_build_reuse_indices_rdna2(torch::Tensor out, torch::Tensor snapshots,
+                                    torch::Tensor layer_snapshot_slots,
+                                    torch::Tensor active,
+                                    torch::Tensor source_rows,
+                                    torch::Tensor anchors, int64_t target_topk,
+                                    int64_t local_window, int64_t query_width,
+                                    int64_t padded_batch);

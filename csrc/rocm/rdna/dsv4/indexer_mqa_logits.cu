@@ -76,8 +76,8 @@ __global__ void __launch_bounds__(BLOCK_THREADS) paged_mqa_logits_decode_kernel(
     float* __restrict__ logits,  // [B*next_n, max_model_len]
     int32_t max_model_len, int32_t next_n, int32_t num_pages,
     int32_t debug_oob) {
-  constexpr int D2 = HEAD_DIM / 2;          // half2 per row
-  constexpr int K_STRIDE = D2 + 1;          // padded k row (dwords)
+  constexpr int D2 = HEAD_DIM / 2;  // half2 per row
+  constexpr int K_STRIDE = D2 + 1;  // padded k row (dwords)
   constexpr int GROUPS = BLOCK_THREADS / BLOCK_K;
   constexpr int HEADS_PER = N_HEADS / GROUPS;
   constexpr int LOAD_THREADS_PER_ROW = BLOCK_THREADS / BLOCK_K;
@@ -273,9 +273,28 @@ torch::Tensor paged_mqa_logits_decode_rdna2(
         static_cast<int>(block_tables.stride(0)), page_stride, value_slot_bytes,
         scale_base, scale_slot_bytes, logits.data_ptr<float>(),
         static_cast<int>(max_model_len), next_n, num_pages, debug_oob);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+#if defined(__gfx1030__) || !defined(__HIP_DEVICE_COMPILE__)
+  } else if (H == 16 && D == 128) {
+    constexpr int kHeadDim = 128, kHeads = 16, kThreads = 256, kBlockK = 32;
+    const int64_t tiles = (max_model_len + kBlockK - 1) / kBlockK;
+    const int splits = static_cast<int>(std::max<int64_t>(
+        1, std::min<int64_t>(tiles, 1024 / std::max(rows, 1))));
+    auto kernel_ptr =
+        paged_mqa_logits_decode_kernel<kHeadDim, kHeads, kThreads, kBlockK>;
+    kernel_ptr<<<dim3(rows, splits), dim3(kThreads), 0, stream>>>(
+        reinterpret_cast<const uint8_t*>(q_fp8.data_ptr()),
+        kv_cache.data_ptr<uint8_t>(), weights.data_ptr<float>(),
+        context_lens.data_ptr<int32_t>(), block_tables.data_ptr<int32_t>(),
+        block_size, max_blocks_per_seq,
+        static_cast<int>(block_tables.stride(0)), page_stride, value_slot_bytes,
+        scale_base, scale_slot_bytes, logits.data_ptr<float>(),
+        static_cast<int>(max_model_len), next_n, num_pages, debug_oob);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+#endif
   } else {
     TORCH_CHECK(false,
-                "paged_mqa_logits_decode_rdna2 only supports H=64, D=128 "
+                "paged_mqa_logits_decode_rdna2 only supports H=16 or 64, D=128 "
                 "(got H=",
                 H, ", D=", D, ")");
   }
@@ -304,15 +323,15 @@ constexpr int kPfD2 = kPfD / 2;
 constexpr int kPfStride = kPfD2 + 1;  // padded row, dwords
 }  // namespace
 
-__global__ void __launch_bounds__(kPfThreads) mqa_logits_prefill_kernel(
-    const uint8_t* __restrict__ q,       // [M, H, D] fp8
-    const uint8_t* __restrict__ k,       // [N, D] fp8
-    const float* __restrict__ k_scale,   // [N]
-    const float* __restrict__ weights,   // [M, H]
-    const int32_t* __restrict__ ks,      // [M]
-    const int32_t* __restrict__ ke,      // [M]
-    float* __restrict__ logits,          // [M, N]
-    int M, int N, int H) {
+__global__ void __launch_bounds__(kPfThreads)
+    mqa_logits_prefill_kernel(const uint8_t* __restrict__ q,  // [M, H, D] fp8
+                              const uint8_t* __restrict__ k,  // [N, D] fp8
+                              const float* __restrict__ k_scale,  // [N]
+                              const float* __restrict__ weights,  // [M, H]
+                              const int32_t* __restrict__ ks,     // [M]
+                              const int32_t* __restrict__ ke,     // [M]
+                              float* __restrict__ logits,         // [M, N]
+                              int M, int N, int H) {
   __shared__ uint32_t k_sh[kPfBN * kPfStride];
   __shared__ uint32_t q_sh[kPfBM * kPfStride];
   __shared__ float w_sh[kPfBM];
@@ -411,8 +430,8 @@ __global__ void __launch_bounds__(kPfThreads) mqa_logits_prefill_kernel(
         for (int i = 0; i < 4; ++i)
 #pragma unroll
           for (int j = 0; j < 4; ++j)
-            dot[i][j] =
-                __builtin_amdgcn_fdot2(qv[i], kv[j], dot[i][j], /*clamp=*/false);
+            dot[i][j] = __builtin_amdgcn_fdot2(qv[i], kv[j], dot[i][j],
+                                               /*clamp=*/false);
       }
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
@@ -473,10 +492,9 @@ torch::Tensor mqa_logits_prefill_rdna2(torch::Tensor q,        // [M, H, D]
   dim3 grid((N + kPfBN - 1) / kPfBN, (M + kPfBM - 1) / kPfBM);
   mqa_logits_prefill_kernel<<<grid, kPfThreads, 0, stream>>>(
       reinterpret_cast<const uint8_t*>(q.data_ptr()),
-      reinterpret_cast<const uint8_t*>(k.data_ptr()),
-      k_scale.data_ptr<float>(), weights.data_ptr<float>(),
-      ks.data_ptr<int32_t>(), ke.data_ptr<int32_t>(), logits.data_ptr<float>(),
-      M, N, H);
+      reinterpret_cast<const uint8_t*>(k.data_ptr()), k_scale.data_ptr<float>(),
+      weights.data_ptr<float>(), ks.data_ptr<int32_t>(), ke.data_ptr<int32_t>(),
+      logits.data_ptr<float>(), M, N, H);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return logits;
 }

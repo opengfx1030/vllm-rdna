@@ -113,6 +113,9 @@ DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
         "Glm5NextMTPModel",
         "GlmMoeDsaForCausalLM",
         "HYV4ForCausalLM",
+        "HYV4FlashForCausalLM",
+        "HYV4FlashForConditionalGeneration",
+        "HYV4FlashVLForConditionalGeneration",
         "HYV4MTPModel",
         "InklingForCausalLM",
         "InklingForConditionalGeneration",
@@ -148,7 +151,14 @@ def default_breakable_cudagraph_architectures() -> frozenset[str]:
         # FULL_AND_PIECEWISE then dies at capture unless breakable CUDA
         # graphs are on. Enable this architecture so the published AMD
         # recipe can start.
-        archs = {"DeepseekV41ForCausalLM", "HYV4ForCausalLM", "HYV4MTPModel"}
+        archs = {
+            "DeepseekV41ForCausalLM",
+            "HYV4ForCausalLM",
+            "HYV4FlashForCausalLM",
+            "HYV4FlashForConditionalGeneration",
+            "HYV4FlashVLForConditionalGeneration",
+            "HYV4MTPModel",
+        }
         from vllm.platforms.rdna import on_rdna_family
 
         if on_rdna_family():

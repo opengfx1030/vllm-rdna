@@ -26,6 +26,23 @@ from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
 from vllm.model_executor.layers.fused_moe.router.fused_topk_router import fused_topk
 from vllm.model_executor.utils import maybe_disable_graph_partition
 from vllm.platforms import current_platform
+from vllm.platforms.rdna import on_rdna_family
+
+_ON_RDNA = on_rdna_family()
+
+
+def _rdna_tie_stable_topk(
+    scores: torch.Tensor, k: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Tie-stable descending top-k on RDNA: equal scores break by smallest index."""
+    n = scores.shape[-1]
+    s32 = (scores.to(torch.float32) + 0.0).contiguous()
+    bits = s32.view(torch.int32).to(torch.int64)
+    ordered = torch.where(bits >= 0, bits, bits ^ 0x7FFFFFFF)
+    idx = torch.arange(n, device=scores.device, dtype=torch.int64)
+    keys = (ordered << 32) | ((n - 1) - idx)
+    _, top_idx = torch.topk(keys, k=k, dim=-1, sorted=True)
+    return scores.gather(-1, top_idx), top_idx
 
 
 def fused_grouped_topk(
@@ -145,10 +162,15 @@ def grouped_topk(
         )  # [n, n_group]
 
     # For batch invariance, use sorted=True to ensure deterministic expert selection
-    use_sorted = envs.VLLM_BATCH_INVARIANT
-    group_idx = torch.topk(group_scores, k=topk_group, dim=-1, sorted=use_sorted)[
-        1
-    ]  # [n, top_k_group]
+    use_sorted = (
+        envs.VLLM_BATCH_INVARIANT or envs.VLLM_RDNA2_MOE_DETERMINISTIC or _ON_RDNA
+    )
+    if _ON_RDNA:
+        group_idx = _rdna_tie_stable_topk(group_scores, topk_group)[1]
+    else:
+        group_idx = torch.topk(group_scores, k=topk_group, dim=-1, sorted=use_sorted)[
+            1
+        ]  # [n, top_k_group]
     group_mask = torch.zeros_like(group_scores)  # [n, n_group]
     group_mask.scatter_(1, group_idx, 1)  # [n, n_group]
     score_mask = (
@@ -159,9 +181,14 @@ def grouped_topk(
     tmp_scores = scores.masked_fill(~score_mask.bool(), float("-inf"))  # [n, e]
 
     if e_score_correction_bias is not None:
-        topk_ids = torch.topk(tmp_scores, k=topk, dim=-1, sorted=use_sorted)[1]
+        if _ON_RDNA:
+            topk_ids = _rdna_tie_stable_topk(tmp_scores, topk)[1]
+        else:
+            topk_ids = torch.topk(tmp_scores, k=topk, dim=-1, sorted=use_sorted)[1]
         # Use original unbiased scores for the routing weights
         topk_weights = original_scores.gather(1, topk_ids)
+    elif _ON_RDNA:
+        topk_weights, topk_ids = _rdna_tie_stable_topk(tmp_scores, topk)
     else:
         topk_weights, topk_ids = torch.topk(
             tmp_scores, k=topk, dim=-1, sorted=use_sorted
@@ -310,6 +337,33 @@ class GroupedTopKRouter(BaseRouter):
         input_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute routing using grouped top-k."""
+        # On RDNA (no AITER), a single-group router (num_expert_group == 1,
+        # topk_group == 1) is equivalent to flat biased top-k; dispatch to the
+        # fused Wave32 kernel (ops.topk_sigmoid / ops.topk_softmax) which is
+        # tie-stable (lowest expert index wins) and avoids 13 eager launches.
+        if (
+            _ON_RDNA
+            and not rocm_aiter_ops.is_fused_moe_enabled()
+            and self.num_expert_group == 1
+            and self.topk_group == 1
+            and self.scoring_func in ("sigmoid", "softmax")
+            and self.e_score_correction_bias is not None
+            and not self.skip_padding
+            and router_logits.is_cuda
+        ):
+            bias = self.e_score_correction_bias.data
+            if bias.dtype != torch.float32 or not bias.is_contiguous():
+                bias = bias.to(torch.float32).contiguous()
+            return fused_topk_bias(
+                hidden_states=hidden_states,
+                gating_output=router_logits,
+                scoring_func=self.scoring_func,
+                e_score_correction_bias=bias,
+                topk=self.top_k,
+                renormalize=self.renormalize,
+                indices_type=indices_type,
+                routed_scaling_factor=self.routed_scaling_factor,
+            )
 
         def valid_grouping() -> bool:
             # Check if num_experts is greater than num_expert_group

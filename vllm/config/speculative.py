@@ -90,6 +90,7 @@ EagleModelTypes = Literal[
 SpeculativeMethod = Literal[
     "ngram",
     "draft_model",
+    "dfly",
     "suffix",
     EagleModelTypes,
     NgramGPUTypes,

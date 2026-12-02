@@ -278,25 +278,43 @@ class HI2MoEMethod(FusedMoEMethodBase):
                         f"{layer.layer_name}.{group}: "
                         f"missing HI2 fields {sorted(missing)}"
                     )
-                raw = {
-                    k: v.to(device).contiguous()
-                    for k, v in hu.canonicalize_stack(raw_dict).items()
-                }
-                raw_dict.clear()
-
                 rows_per_part = inter_full if stage == "w13" else hidden_size
                 k_full = hidden_size if stage == "w13" else inter_full
-                sliced, col_off, act_offset = hu.slice_stack(
-                    raw,
-                    stage,
-                    parts=nparts,
-                    rows_per_part=rows_per_part,
-                    k=k_full,
-                    lo=lo,
-                    hi=hi,
-                    experts=num_experts,
-                )
-                del raw
+                if tp_size > 1:
+                    raw_cpu = hu.canonicalize_stack(raw_dict)
+                    raw_dict.clear()
+                    sliced_cpu, col_off, act_offset = hu.slice_stack(
+                        raw_cpu,
+                        stage,
+                        parts=nparts,
+                        rows_per_part=rows_per_part,
+                        k=k_full,
+                        lo=lo,
+                        hi=hi,
+                        experts=num_experts,
+                    )
+                    del raw_cpu
+                    sliced = {
+                        k: v.to(device).contiguous() for k, v in sliced_cpu.items()
+                    }
+                    del sliced_cpu
+                else:
+                    raw = {
+                        k: v.to(device).contiguous()
+                        for k, v in hu.canonicalize_stack(raw_dict).items()
+                    }
+                    raw_dict.clear()
+                    sliced, col_off, act_offset = hu.slice_stack(
+                        raw,
+                        stage,
+                        parts=nparts,
+                        rows_per_part=rows_per_part,
+                        k=k_full,
+                        lo=lo,
+                        hi=hi,
+                        experts=num_experts,
+                    )
+                    del raw
                 grouped = hu.group_rows_by_nbits(sliced)
                 del sliced
                 soa = hu.repack_int3_soa(grouped)
@@ -423,6 +441,13 @@ class HI2MoEMethod(FusedMoEMethodBase):
                     else 0
                 )
                 layer._hi2_weights[stage] = dev_map
+                if (
+                    device.type == "cuda"
+                    and torch.accelerator.memory_reserved(device)
+                    - torch.accelerator.memory_allocated(device)
+                    > 512 * 1024 * 1024
+                ):
+                    torch.accelerator.empty_cache()
 
             layer._hi2_processed = True
         finally:
