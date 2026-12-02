@@ -146,6 +146,12 @@ class SpeculatorConfig:
         schedule, or `num_speculative_tokens`, then bounds it."""
         return False
 
+    @property
+    def min_adaptive_num_tokens(self) -> int:
+        """Smallest draft count `make_num_tokens_policy` may pick when the
+        batch-size bound allows drafting (0 means adaptive may stop drafting)."""
+        return 0
+
     def make_num_tokens_policy(
         self, max_tokens: Sequence[int], tensor_parallel_size: int = 1
     ) -> "AdaptiveSpecTokens | None":

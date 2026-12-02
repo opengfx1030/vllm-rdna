@@ -763,13 +763,18 @@ class VllmConfig:
             )
         else:
             dense_schedule = [0] + [self.num_speculative_tokens] * max_num_seqs
+        min_adaptive_k = (
+            getattr(speculative_config.speculator_config, "min_adaptive_num_tokens", 0)
+            if adaptive
+            else 0
+        )
         # By ascending batch size, so each query length keeps its widest batch.
-        # An adaptive step verifies any count up to its batch size's schedule.
+        # An adaptive step verifies any count in [min(min_adaptive_k, k), k].
         return {
             (k_step + num_new_sampled_tokens): batch_size
             for batch_size, k in enumerate(dense_schedule)
             if batch_size > 0
-            for k_step in (range(k + 1) if adaptive else (k,))
+            for k_step in (range(min(min_adaptive_k, k), k + 1) if adaptive else (k,))
         }
 
     def get_draft_decode_cudagraph_request_sizes(self) -> list[int]:

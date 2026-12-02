@@ -205,25 +205,35 @@ class MambaHybridModelState(DefaultModelState):
             # never take this path).
             spec_config = vllm_config.speculative_config
             needs_zero_draft_collapse = False
-            if (
-                spec_config is not None
-                and spec_config.uses_dynamic_speculative_decoding()
-            ):
-                if getattr(
+            if spec_config is not None:
+                adaptive = getattr(
                     spec_config.speculator_config, "uses_adaptive_num_tokens", False
-                ):
-                    needs_zero_draft_collapse = True
-                else:
-                    from vllm.v1.spec_decode.dynamic.utils import (
-                        build_dynamic_sd_schedule_lookup,
-                    )
+                )
+                has_schedule = spec_config.uses_dynamic_speculative_decoding()
+                if adaptive or has_schedule:
+                    if (
+                        adaptive
+                        and getattr(
+                            spec_config.speculator_config,
+                            "min_adaptive_num_tokens",
+                            0,
+                        )
+                        == 0
+                    ):
+                        needs_zero_draft_collapse = True
+                    elif has_schedule:
+                        from vllm.v1.spec_decode.dynamic.utils import (
+                            build_dynamic_sd_schedule_lookup,
+                        )
 
-                    dense_schedule = build_dynamic_sd_schedule_lookup(
-                        spec_config.num_speculative_tokens_per_batch_size,
-                        vllm_max_batch_size=self.max_num_reqs,
-                        vllm_num_speculative_tokens=vllm_config.num_speculative_tokens,
-                    )
-                    needs_zero_draft_collapse = any(k == 0 for k in dense_schedule[1:])
+                        dense_schedule = build_dynamic_sd_schedule_lookup(
+                            spec_config.num_speculative_tokens_per_batch_size,
+                            vllm_max_batch_size=self.max_num_reqs,
+                            vllm_num_speculative_tokens=vllm_config.num_speculative_tokens,
+                        )
+                        needs_zero_draft_collapse = any(
+                            k == 0 for k in dense_schedule[1:]
+                        )
             self._mamba_collapse_acceptance_gpu = (
                 torch.zeros(self.max_num_reqs, dtype=torch.bool, device=self.device)
                 if needs_zero_draft_collapse

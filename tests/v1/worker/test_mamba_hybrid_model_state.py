@@ -614,28 +614,37 @@ def test_recoverssm_align_tracks_mixed_batch_state_and_neutralizes_copy_bias(
 
 
 @pytest.mark.parametrize(
-    ("schedule", "adaptive", "expect_allocated"),
+    ("schedule", "adaptive", "min_adaptive_k", "expect_allocated"),
     [
-        ([(1, 2, 4), (3, 4, 3), (5, 8, 2)], False, False),
-        ([(1, 4, 2), (5, 8, 0)], False, True),
-        ([(1, 8, 2)], True, True),
+        ([(1, 2, 4), (3, 4, 3), (5, 8, 2)], False, 0, False),
+        ([(1, 4, 2), (5, 8, 0)], False, 0, True),
+        ([(1, 8, 2)], True, 0, True),
+        (None, True, 0, True),
+        ([(1, 8, 4)], True, 2, False),
+        (None, True, 2, False),
+        ([(1, 4, 4), (5, 8, 0)], True, 2, True),
     ],
 )
 def test_mamba_collapse_acceptance_allocated_only_when_zero_drafts_possible(
-    schedule: list[tuple[int, int, int]],
+    schedule: list[tuple[int, int, int]] | None,
     adaptive: bool,
+    min_adaptive_k: int,
     expect_allocated: bool,
 ) -> None:
-    """Schedules with K > 0 across all tiers skip allocating collapse_acceptance."""
+    """Schedules or adaptive policies that never drop to K=0 skip allocating
+    collapse_acceptance."""
     vllm_config = create_vllm_config()
     vllm_config.scheduler_config.max_num_seqs = 8
     vllm_config.cache_config.mamba_cache_mode = "align"
     vllm_config.speculative_config = SimpleNamespace(
         method="mtp",
         num_speculative_tokens=4,
-        uses_dynamic_speculative_decoding=lambda: True,
+        uses_dynamic_speculative_decoding=lambda: schedule is not None,
         num_speculative_tokens_per_batch_size=schedule,
-        speculator_config=SimpleNamespace(uses_adaptive_num_tokens=adaptive),
+        speculator_config=SimpleNamespace(
+            uses_adaptive_num_tokens=adaptive,
+            min_adaptive_num_tokens=min_adaptive_k,
+        ),
     )
 
     state = MambaHybridModelState(
