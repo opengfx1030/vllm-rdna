@@ -685,6 +685,270 @@ __global__ void __launch_bounds__(BV * 8)
   }
 }
 
+// Sub-staged pipelined kernel (SUB_BT = 32 or 16): cuts LDS from 40.25 KiB
+// (1 WG/WGP) to 18.1 KiB (BV=16, SUB_BT=32) or 9.1 KiB (BV=16, SUB_BT=16),
+// fitting all 96 WGs into a single wave on 36-WGP gfx1030 while preserving
+// bit-identical accumulation order to gdn_prefill_delta_h_packed_kernel.
+template <typename ST, int BV, int SUB_BT = 32, bool INPLACE = false>
+__global__ void __launch_bounds__(BV * 8)
+    __attribute__((amdgpu_waves_per_eu(4, 8)))
+    gdn_prefill_delta_h_pipe32_kernel(
+        const __half* __restrict__ k,  // [B*T, Hg, K]
+        const __half* __restrict__ u,  // [B*T, H, V]
+        const __half* __restrict__ w,  // [B*T, H, K]
+        const float* __restrict__ g,   // [B*T, H] g_cumsum, fp32
+        const ST* h0,                  // [N, H, V, K] or ssm_state pool
+        __half* __restrict__ h,        // [B, NT, H, V, K] fp16 out (5D always)
+        ST* ht,                        // [N, H, V, K] or ssm_state pool
+        __half* __restrict__ v_new,    // [B*T, H, V] fp16 out
+        const int* __restrict__ cu_seqlens,     // [N+1] varlen, or nullptr
+        const int* __restrict__ chunk_offsets,  // [N+1] varlen, or nullptr
+        int T, int H, int Hg, int N, int B, int NT, int store_final_state,
+        const int32_t* __restrict__ state_indices = nullptr,
+        const bool* __restrict__ has_initial_state = nullptr,
+        long state_stride_0 = 0, int num_state_slots = 0) {
+  constexpr int SUBS_PER_CHUNK = GDN_BT / SUB_BT;
+  constexpr int THREADS = BV * 8;
+  constexpr int KW_TOK = THREADS / 16;        // k/w tokens staged per pass
+  constexpr int KW_PASSES = SUB_BT / KW_TOK;  // passes over the sub-chunk
+  constexpr int U_CHUNKS = BV / 8;            // 16-byte chunks per u/v_new row
+  static_assert(GDN_BT % SUB_BT == 0 && (SUB_BT % 2 == 0),
+                "SUB_BT must evenly divide GDN_BT and be even");
+  static_assert(SUB_BT % KW_TOK == 0, "SUB_BT must be divisible by KW_TOK");
+  static_assert(SUB_BT * U_CHUNKS <= THREADS, "at most one u chunk per thread");
+  static_assert(GDN_V % BV == 0, "V tiles must cover V exactly");
+
+  const int i_v = blockIdx.x;
+  const int i_nh = blockIdx.y;
+  const int i_n = i_nh / H;
+  const int i_h = i_nh % H;
+  const int i_hk = i_h / (H / Hg);
+
+  const int lane = threadIdx.x;
+  const int lane_v = lane >> 3;
+  const int lane_ks = lane & 7;
+  const int o_v = i_v * BV + lane_v;
+  const int k0 = lane_ks * 16;
+
+  __shared__ __align__(16) __half ks[SUB_BT * GDN_K];
+  __shared__ __align__(16) __half ws[SUB_BT * GDN_K];
+  __shared__ __align__(16) __half us[SUB_BT * BV];
+  __shared__ __align__(16) __half vn[SUB_BT * BV];
+  __shared__ __align__(16) float gd[SUB_BT];
+
+  int bos, T_seq;
+  if (cu_seqlens != nullptr) {
+    bos = cu_seqlens[i_n];
+    const int eos = cu_seqlens[i_n + 1];
+    T_seq = eos - bos;
+  } else {
+    bos = i_n * T;
+    T_seq = T;
+  }
+  const int NT_seq = (T_seq + GDN_BT - 1) / GDN_BT;
+  const int n_subs = (T_seq + SUB_BT - 1) / SUB_BT;
+  if constexpr (!INPLACE) {
+    if (NT_seq <= 0) return;
+  }
+
+  long h_base_t;
+  if (cu_seqlens != nullptr) {
+    h_base_t = (long)chunk_offsets[i_n];
+  } else {
+    h_base_t = (long)i_n * NT_seq;
+  }
+
+  int slot = -1;
+  bool valid_slot = false;
+  float hreg[16];
+  if constexpr (INPLACE) {
+    slot = state_indices[i_n];
+    valid_slot = (slot >= 0 && slot < num_state_slots);
+    const bool load_init =
+        valid_slot && (has_initial_state == nullptr || has_initial_state[i_n]);
+    if (load_init) {
+      const ST* p_h0 = h0 + (long)slot * state_stride_0 +
+                       (long)i_h * GDN_V * GDN_K + (long)o_v * GDN_K + k0;
+#pragma unroll
+      for (int j = 0; j < 16; ++j) hreg[j] = gdn_to_f32(p_h0[j]);
+    } else {
+#pragma unroll
+      for (int j = 0; j < 16; ++j) hreg[j] = 0.0f;
+    }
+  } else if (h0 != nullptr) {
+    const ST* p_h0 = h0 + (long)i_nh * GDN_V * GDN_K + (long)o_v * GDN_K + k0;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) hreg[j] = gdn_to_f32(p_h0[j]);
+  } else {
+#pragma unroll
+    for (int j = 0; j < 16; ++j) hreg[j] = 0.0f;
+  }
+
+  const __half* kb = k + (long)bos * Hg * GDN_K + (long)i_hk * GDN_K;
+  const __half* wb = w + (long)bos * H * GDN_K + (long)i_h * GDN_K;
+  const __half* ub =
+      u + (long)bos * H * GDN_V + (long)i_h * GDN_V + (long)i_v * BV;
+  const float* p_g = g + (long)bos * H + i_h;
+  __half* vb_out =
+      v_new + (long)bos * H * GDN_V + (long)i_h * GDN_V + (long)i_v * BV;
+  __half* p_h =
+      h + ((h_base_t * H + i_h) * GDN_V * GDN_K + (long)o_v * GDN_K) + k0;
+  const long stride_h = (long)H * GDN_V * GDN_K;
+
+  const int kw_t = lane >> 4;
+  const int kw_c = (lane & 15) * 8;
+  const int u_t = lane / U_CHUNKS;
+  const int u_c = (lane % U_CHUNKS) * 8;
+  const bool u_active = (lane < SUB_BT * U_CHUNKS);
+
+  uint4 pk[KW_PASSES], pw[KW_PASSES], pu = make_uint4(0u, 0u, 0u, 0u);
+  float pg = 0.0f, pgl = 0.0f;
+  auto fetch_sub = [&](int s) __attribute__((always_inline)) {
+    const int i_t = s / SUBS_PER_CHUNK;
+    const int sub = s % SUBS_PER_CHUNK;
+    const int chunk_start = i_t * GDN_BT;
+    const int t_len =
+        (chunk_start + GDN_BT <= T_seq) ? GDN_BT : (T_seq - chunk_start);
+    const int sub_start = chunk_start + sub * SUB_BT;
+    const int sub_len =
+        (sub_start + SUB_BT <= T_seq) ? SUB_BT : (T_seq - sub_start);
+    const int last_sub = sub_len - 1;
+    const int last_chunk = t_len - 1;
+#pragma unroll
+    for (int j = 0; j < KW_PASSES; ++j) {
+      const int t = kw_t + KW_TOK * j;
+      const bool ok = t < sub_len;
+      const int tc = ok ? t : last_sub;
+      const uint4 a = *reinterpret_cast<const uint4*>(
+          kb + (long)(sub_start + tc) * Hg * GDN_K + kw_c);
+      const uint4 b = *reinterpret_cast<const uint4*>(
+          wb + (long)(sub_start + tc) * H * GDN_K + kw_c);
+      pk[j] = make_uint4(ok ? a.x : 0u, ok ? a.y : 0u, ok ? a.z : 0u,
+                         ok ? a.w : 0u);
+      pw[j] = make_uint4(ok ? b.x : 0u, ok ? b.y : 0u, ok ? b.z : 0u,
+                         ok ? b.w : 0u);
+    }
+    if (u_active) {
+      const bool u_ok = u_t < sub_len;
+      const uint4 c = *reinterpret_cast<const uint4*>(
+          ub + (long)(sub_start + (u_ok ? u_t : last_sub)) * H * GDN_V + u_c);
+      pu = make_uint4(u_ok ? c.x : 0u, u_ok ? c.y : 0u, u_ok ? c.z : 0u,
+                      u_ok ? c.w : 0u);
+    }
+    const bool g_ok = lane < sub_len;
+    const float gv = p_g[(long)(sub_start + (g_ok ? lane : last_sub)) * H];
+    pg = g_ok ? gv : 0.0f;
+    pgl = p_g[(long)(chunk_start + last_chunk) * H];
+  };
+  if (n_subs > 0) {
+    fetch_sub(0);
+  }
+
+  __half h_fp16[16];
+  for (int s = 0; s < n_subs; ++s) {
+    const int i_t = s / SUBS_PER_CHUNK;
+    const int sub = s % SUBS_PER_CHUNK;
+    const int sub_start = i_t * GDN_BT + sub * SUB_BT;
+    const int sub_len =
+        (sub_start + SUB_BT <= T_seq) ? SUB_BT : (T_seq - sub_start);
+    const float g_last = pgl;
+
+#pragma unroll
+    for (int j = 0; j < KW_PASSES; ++j) {
+      *reinterpret_cast<uint4*>(ks + (kw_t + KW_TOK * j) * GDN_K + kw_c) =
+          pk[j];
+      *reinterpret_cast<uint4*>(ws + (kw_t + KW_TOK * j) * GDN_K + kw_c) =
+          pw[j];
+    }
+    if (u_active) {
+      *reinterpret_cast<uint4*>(us + u_t * BV + u_c) = pu;
+    }
+    if (lane < SUB_BT) {
+      gd[lane] = (lane < sub_len) ? expf(g_last - pg) : 0.0f;
+    }
+    __syncthreads();
+
+    if (s + 1 < n_subs) {
+      fetch_sub(s + 1);
+    }
+
+    if (sub == 0) {
+#pragma unroll
+      for (int j = 0; j < 16; ++j) {
+        const __half hv = __float2half_rn(hreg[j]);
+        p_h[j] = hv;
+        h_fp16[j] = hv;
+      }
+      p_h += stride_h;
+      const float decay = expf(g_last);
+#pragma unroll
+      for (int j = 0; j < 16; ++j) hreg[j] *= decay;
+    }
+
+#pragma unroll 2
+    for (int tp = 0; tp < SUB_BT / 2; ++tp) {
+      const int t0 = 2 * tp;
+      float vc[2];
+#pragma unroll
+      for (int q = 0; q < 2; ++q) {
+        const int t = t0 + q;
+        float acc = 0.0f;
+        const __half* p_wt = ws + (long)t * GDN_K + k0;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          const __half2 a = gdn_load_f16x2(p_wt + 2 * j);
+          const __half2 b = __halves2half2(h_fp16[2 * j], h_fp16[2 * j + 1]);
+          acc = gdn_fdot2(a, b, acc);
+        }
+        acc = gdn_ksum_dpp(acc);
+        const float v_raw = __half2float(us[(long)t * BV + lane_v]) - acc;
+        vn[(long)t * BV + lane_v] = __float2half_rn(v_raw);
+        const float gdt = gd[t];
+        vc[q] = (t < sub_len) ? v_raw * gdt : 0.0f;
+      }
+      const __half2 vb =
+          __halves2half2(__float2half_rn(vc[0]), __float2half_rn(vc[1]));
+      __half2 a0[8], a1[8];
+      const __half* p_k0 = ks + (long)t0 * GDN_K + k0;
+      const __half* p_k1 = ks + (long)(t0 + 1) * GDN_K + k0;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        a0[j] = gdn_load_f16x2(p_k0 + 2 * j);
+        a1[j] = gdn_load_f16x2(p_k1 + 2 * j);
+      }
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        hreg[2 * j] =
+            gdn_fdot2(__halves2half2(__low2half(a0[j]), __low2half(a1[j])), vb,
+                      hreg[2 * j]);
+        hreg[2 * j + 1] =
+            gdn_fdot2(__halves2half2(__high2half(a0[j]), __high2half(a1[j])),
+                      vb, hreg[2 * j + 1]);
+      }
+    }
+
+    __syncthreads();
+    if (u_t < sub_len) {
+      *reinterpret_cast<uint4*>(vb_out + (long)(sub_start + u_t) * H * GDN_V +
+                                u_c) =
+          *reinterpret_cast<const uint4*>(vn + u_t * BV + u_c);
+    }
+  }
+
+  if constexpr (INPLACE) {
+    if (valid_slot) {
+      ST* p_ht = ht + (long)slot * state_stride_0 + (long)i_h * GDN_V * GDN_K +
+                 (long)o_v * GDN_K + k0;
+#pragma unroll
+      for (int j = 0; j < 16; ++j) p_ht[j] = gdn_to_st<ST>(hreg[j]);
+    }
+  } else if (store_final_state) {
+    ST* p_ht = ht + (long)i_nh * GDN_V * GDN_K + (long)o_v * GDN_K + k0;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) p_ht[j] = gdn_to_st<ST>(hreg[j]);
+  }
+}
+
 }  // namespace
 
 void gdn_prefill_delta_h_rdna2(torch::Tensor k, torch::Tensor u,
@@ -804,16 +1068,14 @@ void gdn_prefill_delta_h_rdna2(torch::Tensor k, torch::Tensor u,
       has_h0 ? initial_state->scalar_type()
              : (store_final ? final_state->scalar_type() : at::kFloat);
   // VLLM_RDNA_GDN_DH_PIPE selects the kernel: 0 = the unpipelined kernel,
-  // 1-4 = the latency-hiding kernel (see gdn_prefill_delta_h_pipe_kernel) with
-  // a 32-wide V tile (1, default), a 64-wide one (2), and the same two with
-  // the pair-interleaved k tile (3, 4). Variant 1 is bit-identical to 0 and
-  // 1.75x faster (862 -> 493 us at L=2048). It moves k/u/w/v_new in 16-byte
-  // pieces, so it requires 16-byte aligned base pointers; unaligned inputs
-  // fall back to 0.
-  int variant = 1;
+  // 1-4 = the 64-token pipelined kernel (BV=32/64, plain/KPAIR),
+  // 5-6 = the 32-token sub-staged pipelined kernel (BV=32/16, <=20.1 KiB LDS,
+  // up to 3 WGs/WGP). All pipelined variants require 16-byte aligned pointers;
+  // unaligned inputs fall back to 0.
+  int variant = 6;
   {
     const char* e = ::getenv("VLLM_RDNA_GDN_DH_PIPE");
-    if (e != nullptr && e[0] >= '0' && e[0] <= '4' && e[1] == '\0') {
+    if (e != nullptr && e[0] >= '0' && e[0] <= '6' && e[1] == '\0') {
       variant = e[0] - '0';
     }
     if (variant > 0 &&
@@ -836,9 +1098,17 @@ void gdn_prefill_delta_h_rdna2(torch::Tensor k, torch::Tensor u,
   gdn_prefill_delta_h_pipe_kernel<ST, BVN, KP>        \
       <<<dim3(V / BVN, N * H), BVN * 8, 0, stream>>>( \
           GDN_PREFILL_ARGS(H0PTR, HTPTR))
+#define GDN_PREFILL_PIPE32(ST, BVN, SBT, H0PTR, HTPTR) \
+  gdn_prefill_delta_h_pipe32_kernel<ST, BVN, SBT>      \
+      <<<dim3(V / BVN, N * H), BVN * 8, 0, stream>>>(  \
+          GDN_PREFILL_ARGS(H0PTR, HTPTR))
 #define GDN_PREFILL_LAUNCH(ST, H0PTR, HTPTR)         \
   do {                                               \
-    if (variant == 4) {                              \
+    if (variant == 6) {                              \
+      GDN_PREFILL_PIPE32(ST, 16, 32, H0PTR, HTPTR);  \
+    } else if (variant == 5) {                       \
+      GDN_PREFILL_PIPE32(ST, 32, 32, H0PTR, HTPTR);  \
+    } else if (variant == 4) {                       \
       GDN_PREFILL_PIPE(ST, 64, true, H0PTR, HTPTR);  \
     } else if (variant == 3) {                       \
       GDN_PREFILL_PIPE(ST, 32, true, H0PTR, HTPTR);  \
@@ -866,6 +1136,7 @@ void gdn_prefill_delta_h_rdna2(torch::Tensor k, torch::Tensor u,
     GDN_PREFILL_LAUNCH(float, h0p, htp);
   }
 #undef GDN_PREFILL_LAUNCH
+#undef GDN_PREFILL_PIPE32
 #undef GDN_PREFILL_PIPE
 #undef GDN_PREFILL_ARGS
   C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -953,10 +1224,10 @@ void gdn_prefill_delta_h_inplace_rdna2(
       (2 * GDN_BT * GDN_K + GDN_BT * GDN_BV) * (int)sizeof(__half) +
       GDN_BT * (int)sizeof(float);
 
-  int variant = 1;
+  int variant = 6;
   {
     const char* e = ::getenv("VLLM_RDNA_GDN_DH_PIPE");
-    if (e != nullptr && e[0] >= '0' && e[0] <= '4' && e[1] == '\0') {
+    if (e != nullptr && e[0] >= '0' && e[0] <= '6' && e[1] == '\0') {
       variant = e[0] - '0';
     }
     if (variant > 0 &&
@@ -977,9 +1248,16 @@ void gdn_prefill_delta_h_inplace_rdna2(
 #define GDN_INPLACE_PIPE(ST, BVN, KP, SPTR)          \
   gdn_prefill_delta_h_pipe_kernel<ST, BVN, KP, true> \
       <<<dim3(V / BVN, N * H), BVN * 8, 0, stream>>>(GDN_INPLACE_ARGS(SPTR))
+#define GDN_INPLACE_PIPE32(ST, BVN, SBT, SPTR)          \
+  gdn_prefill_delta_h_pipe32_kernel<ST, BVN, SBT, true> \
+      <<<dim3(V / BVN, N * H), BVN * 8, 0, stream>>>(GDN_INPLACE_ARGS(SPTR))
 #define GDN_INPLACE_LAUNCH(ST, SPTR)                                      \
   do {                                                                    \
-    if (variant == 4) {                                                   \
+    if (variant == 6) {                                                   \
+      GDN_INPLACE_PIPE32(ST, 16, 32, SPTR);                               \
+    } else if (variant == 5) {                                            \
+      GDN_INPLACE_PIPE32(ST, 32, 32, SPTR);                               \
+    } else if (variant == 4) {                                            \
       GDN_INPLACE_PIPE(ST, 64, true, SPTR);                               \
     } else if (variant == 3) {                                            \
       GDN_INPLACE_PIPE(ST, 32, true, SPTR);                               \
@@ -1000,6 +1278,7 @@ void gdn_prefill_delta_h_inplace_rdna2(
     GDN_INPLACE_LAUNCH(float, sp);
   }
 #undef GDN_INPLACE_LAUNCH
+#undef GDN_INPLACE_PIPE32
 #undef GDN_INPLACE_PIPE
 #undef GDN_INPLACE_ARGS
   C10_CUDA_KERNEL_LAUNCH_CHECK();

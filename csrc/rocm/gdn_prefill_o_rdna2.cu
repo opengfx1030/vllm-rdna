@@ -117,7 +117,8 @@ __device__ __forceinline__ float gdn_fdot2(half2 a, half2 b, float acc) {
 // is always in-bounds.
 template <typename HT, int ROWS, int COLS, int LDS_COLS = COLS>
 __device__ __forceinline__ void gdn_lds_load(__half* dst, const HT* src,
-                                             long src_stride, int valid_rows) {
+                                             long src_stride, int valid_rows,
+                                             bool vec_ok = false) {
   constexpr int TOTAL = ROWS * COLS;
   constexpr int HALF2_TOTAL = TOTAL / 2;
   constexpr int HALF2_PER_THREAD = HALF2_TOTAL / GDN_THREADS;
@@ -125,6 +126,30 @@ __device__ __forceinline__ void gdn_lds_load(__half* dst, const HT* src,
                 "TOTAL/2 must be divisible by GDN_THREADS");
   static_assert(HALF2_TOTAL * 2 == TOTAL,
                 "TOTAL must be even for half2 vectorized loads");
+  if constexpr (std::is_same<HT, __half>::value && (COLS % 8 == 0) &&
+                ((TOTAL / 8) % GDN_THREADS == 0)) {
+    if (vec_ok) {
+      constexpr int U4_PER_ROW = COLS / 8;
+      constexpr int U4_PER_THREAD = (TOTAL / 8) / GDN_THREADS;
+#pragma unroll
+      for (int s = 0; s < U4_PER_THREAD; ++s) {
+        const int idx = s * GDN_THREADS + threadIdx.x;
+        const int row = idx / U4_PER_ROW;
+        const int col_v = (idx % U4_PER_ROW) * 8;
+        const uint4 raw = (row < valid_rows)
+                              ? *reinterpret_cast<const uint4*>(
+                                    &src[(long)row * src_stride + col_v])
+                              : make_uint4(0u, 0u, 0u, 0u);
+        uint32_t* d32 =
+            reinterpret_cast<uint32_t*>(&dst[(long)row * LDS_COLS + col_v]);
+        d32[0] = raw.x;
+        d32[1] = raw.y;
+        d32[2] = raw.z;
+        d32[3] = raw.w;
+      }
+      return;
+    }
+  }
   // Zero-fill only the rows the loop below skips, so the common case (a full
   // chunk) pays nothing. Zeroing the whole tile first cost one extra LDS
   // store per element on every chunk, full or not.
@@ -175,11 +200,34 @@ __device__ __forceinline__ void gdn_lds_load_v_transposed(
     __half* dst,        // s_v_T[BV, BT] row-major (oc outer)
     const __half* src,  // v[BT, BV] row-major in global
     long src_stride,    // global row stride for v
-    int valid_rows) {   // rows in [0, BT) that are in-bounds
+    int valid_rows,     // rows in [0, BT) that are in-bounds
+    bool vec_ok = false) {
   constexpr int TOTAL = BT * BV;
   constexpr int PER_THREAD = TOTAL / GDN_THREADS;
   static_assert(TOTAL % GDN_THREADS == 0,
                 "BT*BV must be divisible by GDN_THREADS");
+  if constexpr ((BV % 8 == 0) && ((TOTAL / 8) % GDN_THREADS == 0)) {
+    if (vec_ok) {
+      constexpr int U4_PER_ROW = BV / 8;
+      constexpr int U4_PER_THREAD = (TOTAL / 8) / GDN_THREADS;
+#pragma unroll
+      for (int s = 0; s < U4_PER_THREAD; ++s) {
+        const int idx = s * GDN_THREADS + threadIdx.x;
+        const int c = idx / U4_PER_ROW;
+        const int oc0 = (idx % U4_PER_ROW) * 8;
+        const uint4 raw = (c < valid_rows)
+                              ? *reinterpret_cast<const uint4*>(
+                                    &src[(long)c * src_stride + oc0])
+                              : make_uint4(0u, 0u, 0u, 0u);
+        const __half* h8 = reinterpret_cast<const __half*>(&raw);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          dst[(long)(oc0 + j) * GDN_VS + c] = h8[j];
+        }
+      }
+      return;
+    }
+  }
 #pragma unroll
   for (int s = 0; s < PER_THREAD; ++s) {
     const int idx = s * GDN_THREADS + threadIdx.x;
@@ -196,19 +244,25 @@ __device__ __forceinline__ void gdn_lds_load_v_transposed(
 }
 
 // Store the thread's 4x4 fp32 b_A sub-block to LDS at s_bA[r, c] row-
-// major. Each thread writes 16 fp32 = 64 bytes; the full grid writes
-// the entire [BT, BT] tile (4096 fp32 = 16 KB).
+// major as fp16 (4 x 8-byte uint2 writes, bit-identical rtne conversion).
 __device__ __forceinline__ void gdn_store_bA_to_lds(
     __half* dst,  // s_bA[BT * BT] fp16 row-major
     const float bA[GDN_AROW][GDN_ACOL], int rb, int cb) {
   constexpr int COLS_TOTAL = GDN_BT;
 #pragma unroll
   for (int dr = 0; dr < GDN_AROW; ++dr) {
+    const int r = rb * GDN_AROW + dr;
+    const int c0 = cb * GDN_ACOL;
+    if constexpr (GDN_ACOL == 4) {
+      const half2 p0 = __floats2half2_rn(bA[dr][0], bA[dr][1]);
+      const half2 p1 = __floats2half2_rn(bA[dr][2], bA[dr][3]);
+      *reinterpret_cast<uint2*>(&dst[(long)r * COLS_TOTAL + c0]) = make_uint2(
+          __builtin_bit_cast(uint32_t, p0), __builtin_bit_cast(uint32_t, p1));
+    } else {
 #pragma unroll
-    for (int dc = 0; dc < GDN_ACOL; ++dc) {
-      const int r = rb * GDN_AROW + dr;
-      const int c = cb * GDN_ACOL + dc;
-      dst[(long)r * COLS_TOTAL + c] = __float2half_rn(bA[dr][dc]);
+      for (int dc = 0; dc < GDN_ACOL; ++dc) {
+        dst[(long)r * COLS_TOTAL + c0 + dc] = __float2half_rn(bA[dr][dc]);
+      }
     }
   }
 }
@@ -229,7 +283,8 @@ gdn_prefill_o_rdna2_kernel(
     int N_seqs,                             // number of sequences in varlen
     float scale, long stride_q_tok, long stride_k_tok, long stride_v_tok,
     long stride_o_tok, long stride_g_tok, long stride_h_chunk, int H, int Hg,
-    int V, int T, int NT, bool is_varlen) {
+    int V, int T, int NT, bool is_varlen, bool vec_q, bool vec_k, bool vec_v,
+    bool vec_h) {
   const int i_v = blockIdx.x;
   const int i_t = blockIdx.y;
   const int i_bh = blockIdx.z;
@@ -305,19 +360,6 @@ gdn_prefill_o_rdna2_kernel(
   const bool chunk_fully_oob = (i_t_local * GDN_BT) >= T_local;
 
   if (!chunk_fully_oob) {
-    // Reset bo (b_o) at the START of each chunk — matching reference
-    // chunk_o.py:90 "b_o = tl.zeros([BT, BV], dtype=tl.float32)".
-    // Reset bA similarly; the reference clears b_A at the start of each
-    // i_t iteration (line 91 "b_A = tl.zeros([BT, BT])").
-#pragma unroll
-    for (int dr = 0; dr < GDN_AROW; ++dr)
-#pragma unroll
-      for (int dc = 0; dc < GDN_ACOL; ++dc) bA[dr][dc] = 0.0f;
-#pragma unroll
-    for (int dr = 0; dr < GDN_AROW; ++dr)
-#pragma unroll
-      for (int do_ = 0; do_ < GDN_OCOL; ++do_) bo[dr][do_] = 0.0f;
-
     // ---- Phase A: Dots 1 & 2 tiled in two K=64 halves ----------------
     const long chunk_off_qk = (long)i_t_local * GDN_BT * stride_q_tok;
     const long chunk_off_v = (long)i_t_local * GDN_BT * stride_v_tok;
@@ -335,14 +377,14 @@ gdn_prefill_o_rdna2_kernel(
     for (int kh = 0; kh < 2; ++kh) {
       const int k_off = kh * GDN_KH;
       gdn_lds_load<__half, GDN_BT, GDN_KH, GDN_QS>(
-          s_q, p_q + chunk_off_qk + k_off, stride_q_tok, valid_rows);
+          s_q, p_q + chunk_off_qk + k_off, stride_q_tok, valid_rows, vec_q);
       gdn_lds_load<__half, GDN_BT, GDN_KH, GDN_QS>(
-          s_k, p_k + chunk_off_qk + k_off, stride_k_tok, valid_rows);
+          s_k, p_k + chunk_off_qk + k_off, stride_k_tok, valid_rows, vec_k);
       gdn_lds_load<HT, GDN_BV, GDN_KH, GDN_QS>(
-          s_h, p_h + (long)i_v * GDN_BV * GDN_K + k_off, GDN_K, GDN_BV);
+          s_h, p_h + (long)i_v * GDN_BV * GDN_K + k_off, GDN_K, GDN_BV, vec_h);
       __syncthreads();
 
-      // Dot 1: b_A += q_half @ k_half^T
+      // Merged Dots 1 & 2: read q_pair once from LDS for both q@k^T and q@h^T.
 #pragma unroll 2
       for (int kp = 0; kp < KH_PAIRS; ++kp) {
         half2 q_pair[GDN_AROW];
@@ -363,17 +405,6 @@ gdn_prefill_o_rdna2_kernel(
           for (int dc = 0; dc < GDN_ACOL; ++dc) {
             bA[dr][dc] = gdn_fdot2(q_pair[dr], k_pair[dc], bA[dr][dc]);
           }
-      }
-
-      // Dot 2: b_o += q_half @ h_half^T
-#pragma unroll 2
-      for (int kp = 0; kp < KH_PAIRS; ++kp) {
-        half2 q_pair[GDN_AROW];
-#pragma unroll
-        for (int dr = 0; dr < GDN_AROW; ++dr) {
-          const int row = rb * GDN_AROW + dr;
-          q_pair[dr] = *reinterpret_cast<half2*>(&s_q[row * GDN_QS + kp * 2]);
-        }
         half2 h_pair[GDN_OCOL];
 #pragma unroll
         for (int do_ = 0; do_ < GDN_OCOL; ++do_) {
@@ -407,7 +438,7 @@ gdn_prefill_o_rdna2_kernel(
       if (valid_rows_v < 0) valid_rows_v = 0;
       gdn_lds_load_v_transposed<GDN_BT, GDN_BV>(
           s_v, p_v + chunk_off_v + (long)i_v * GDN_BV, stride_v_tok,
-          valid_rows_v);
+          valid_rows_v, vec_v);
 
       int o_rt[GDN_AROW], o_ct[GDN_ACOL];
       bool m_rt[GDN_AROW], m_ct[GDN_ACOL];
@@ -610,9 +641,17 @@ void gdn_prefill_o_rdna2(
   auto stream = at::cuda::getCurrentCUDAStream();
   dim3 grid((V + GDN_BV - 1) / GDN_BV, NT, B * H);
   const size_t smem_bytes = GDN_LDS_TOTAL_BYTES;
+  const bool vec_q =
+      ((((uintptr_t)q.data_ptr()) & 15) == 0) && ((q.stride(1) & 7) == 0);
+  const bool vec_k =
+      ((((uintptr_t)k.data_ptr()) & 15) == 0) && ((k.stride(1) & 7) == 0);
+  const bool vec_v =
+      ((((uintptr_t)v.data_ptr()) & 15) == 0) && ((v.stride(1) & 7) == 0);
+  const bool vec_h = (h_ty == at::kHalf) &&
+                     ((((uintptr_t)h.data_ptr()) & 15) == 0) &&
+                     ((stride_h_chunk & 7) == 0);
 
-// GDN_LDS_TOTAL_BYTES (61696) exceeds the default dynamic-LDS budget, so opt
-// in explicitly. Mirrors the pattern in fa_rdna2.cu.
+// GDN_LDS_TOTAL_BYTES (25600) fits cleanly in dynamic LDS; opt in explicitly.
 #define GDN_O_LAUNCH(HT)                                                     \
   hipFuncSetAttribute(                                                       \
       reinterpret_cast<const void*>(gdn_prefill_o_rdna2_kernel<HT>),         \
@@ -626,7 +665,8 @@ void gdn_prefill_o_rdna2(
       is_varlen ? cu_seqlens.data_ptr<int>() : nullptr,                      \
       is_varlen ? chunk_offsets.data_ptr<int>() : nullptr, N_seqs,           \
       (float)scale, q.stride(1), k.stride(1), v.stride(1), o.stride(1),      \
-      g.stride(1), stride_h_chunk, H, Hg, V, T, NT, is_varlen)
+      g.stride(1), stride_h_chunk, H, Hg, V, T, NT, is_varlen, vec_q, vec_k, \
+      vec_v, vec_h)
 
   if (h_ty == at::kFloat) {
     GDN_O_LAUNCH(float);

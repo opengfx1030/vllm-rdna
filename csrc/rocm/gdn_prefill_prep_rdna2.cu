@@ -521,8 +521,8 @@ __global__ void __launch_bounds__(PREP_THREADS)
           float ax = bf[p].x + f0.x + f1.x + f2.x + f3.x;
           float ay = bf[p].y + f0.y + f1.y + f2.y + f3.y;
           if (silu_activation) {
-            ax = ax / (1.0f + expf(-ax));
-            ay = ay / (1.0f + expf(-ay));
+            ax = ax / (1.0f + __expf(-ax));
+            ay = ay / (1.0f + __expf(-ay));
           }
           oh[p] = __floats2half2_rn(ax, ay);
         }
@@ -549,14 +549,15 @@ __global__ void __launch_bounds__(PREP_THREADS)
 
   if (i_head < H) {
     const int i_h = i_head;
-    const int HK = (int)(H * 128);
     run_head_conv(i_h * 128, /*do_l2norm=*/true, q, stride_q_tok,
                   (int64_t)i_h * 128);
-    __syncthreads();  // wait for Q reads from s_x before K reuses s_x
+  } else if (i_head < 2 * H) {
+    const int i_h = i_head - (int)H;
+    const int HK = (int)(H * 128);
     run_head_conv(HK + i_h * 128, /*do_l2norm=*/true, k_out, stride_k_tok,
                   (int64_t)i_h * 128);
   } else {
-    const int i_hv = i_head - (int)H;
+    const int i_hv = i_head - (int)(2 * H);
     const int V_OFFSET = (int)(2 * H * 128);
     run_head_conv(V_OFFSET + i_hv * 128, /*do_l2norm=*/false, v, stride_v_tok,
                   (int64_t)i_hv * 128);
@@ -857,7 +858,7 @@ void gdn_prefill_conv_prep_rdna2(
 
   const at::cuda::OptionalCUDAGuard guard(x.device());
   auto stream = at::cuda::getCurrentCUDAStream();
-  dim3 grid((unsigned int)(H + HV), (unsigned int)NT);
+  dim3 grid((unsigned int)(2 * H + HV), (unsigned int)NT);
 
 #define CONV_PREP_LAUNCH(AT, DT, APTR, DPTR)                                   \
   gdn_prefill_conv_prep_rdna2_kernel<AT, DT>                                   \

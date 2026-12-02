@@ -352,7 +352,7 @@ def _scaled(k, w):
     return (k.float() * 0.05).half(), (w.float() * 0.05).half()
 
 
-@pytest.mark.parametrize("variant", ["1", "2", "3", "4"])
+@pytest.mark.parametrize("variant", ["1", "2", "3", "4", "5", "6"])
 @pytest.mark.parametrize("H,Hg", [(12, 4), (4, 4)])
 @pytest.mark.parametrize(
     "seq_lens",
@@ -364,6 +364,7 @@ def _scaled(k, w):
         [137],
         [640],
         [1],  # one valid row in a 64-row chunk
+        [17, 32, 33],  # sub-chunk boundaries for SUB_BT=32
         [300, 1000, 748],  # varlen, no sequence starts on a chunk boundary
         [64] * 8,
         [5, 7, 2036],
@@ -375,9 +376,8 @@ def _scaled(k, w):
 def test_gdn_prefill_delta_h_rdna2_pipe_bitwise(
     monkeypatch, variant, H, Hg, seq_lens, with_initial_state, state_dtype
 ):
-    """VLLM_RDNA_GDN_DH_PIPE=1..4 (16-byte staging, prefetch, DPP reduction,
-    LDS-staged v_new, optional pair-interleaved k) must reproduce the default
-    kernel bit for bit."""
+    """VLLM_RDNA_GDN_DH_PIPE=1..6 (64-tok and 32-tok sub-staged pipelined
+    kernels) must reproduce the unpipelined kernel bit for bit."""
     if not with_initial_state and state_dtype == torch.float16:
         pytest.skip("the state dtype only matters with an initial state")
     torch.manual_seed(0)
@@ -414,7 +414,7 @@ def test_gdn_prefill_delta_h_rdna2_pipe_unaligned_inputs_fall_back(monkeypatch):
 
     monkeypatch.setenv("VLLM_RDNA_GDN_DH_PIPE", "0")
     ref = _run_hip(k, w, u, g, cu_seqlens, initial_state, True)
-    for variant in ("1", "2", "3", "4"):
+    for variant in ("1", "2", "3", "4", "5", "6"):
         monkeypatch.setenv("VLLM_RDNA_GDN_DH_PIPE", variant)
         out = _run_hip(k_off, w, u, g, cu_seqlens, initial_state, True)
         for r, o in zip(ref, out):
