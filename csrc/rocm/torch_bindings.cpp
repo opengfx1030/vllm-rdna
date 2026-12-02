@@ -172,20 +172,41 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "rdna_hc_mix_prefill(Tensor xn, Tensor w_down, Tensor w_up, "
       "int lora_rank, int hc_count) -> (Tensor, Tensor)");
   rocm_ops.impl("rdna_hc_mix_prefill", torch::kCUDA, &rdna_hc_mix_prefill);
+  rocm_ops.def(
+      "rdna_hc_mix_prefill_i8(Tensor xn, Tensor w_down_i8, Tensor s_down, "
+      "Tensor w_up_i8, Tensor s_up, int lora_rank, int hc_count) -> (Tensor, "
+      "Tensor)");
+  rocm_ops.impl("rdna_hc_mix_prefill_i8", torch::kCUDA,
+                &rdna_hc_mix_prefill_i8);
   // Dense GEMM for up to 32 rows, single-kernel ticketed split-K.
   rocm_ops.def("rdna_gemm_smallm(Tensor x, Tensor w) -> Tensor");
   rocm_ops.impl("rdna_gemm_smallm", torch::kCUDA, &rdna_gemm_smallm);
+  // Dense W8A16 GEMM (exact fp16 A x int8 W) for up to 64 rows.
+  rocm_ops.def(
+      "rdna_gemm_w8a16_smallm(Tensor x, Tensor w_i8, Tensor scale, "
+      "Tensor? bias) -> Tensor");
+  rocm_ops.impl("rdna_gemm_w8a16_smallm", torch::kCUDA,
+                &rdna_gemm_w8a16_smallm);
   // Shared-expert gate_up + silu*mul + expert gate for 8 < M <= 32, one
   // ticketed split-K launch.
   rocm_ops.def(
       "rdna_se_gate_up_tile(Tensor x, Tensor w, Tensor w_gate) -> (Tensor, "
       "Tensor)");
   rocm_ops.impl("rdna_se_gate_up_tile", torch::kCUDA, &rdna_se_gate_up_tile);
+  rocm_ops.def(
+      "rdna_se_gate_up_tile_i8(Tensor x, Tensor w_i8, Tensor scale, "
+      "Tensor w_gate) -> (Tensor, Tensor)");
+  rocm_ops.impl("rdna_se_gate_up_tile_i8", torch::kCUDA,
+                &rdna_se_gate_up_tile_i8);
   // Shared-expert down projection x expert gate for 8 < M <= 32, one split-K
   // launch (the gate multiply is the epilogue).
   rocm_ops.def(
       "rdna_se_down_tile(Tensor act, Tensor w, Tensor gate) -> Tensor");
   rocm_ops.impl("rdna_se_down_tile", torch::kCUDA, &rdna_se_down_tile);
+  rocm_ops.def(
+      "rdna_se_down_tile_i8(Tensor act, Tensor w_i8, Tensor scale, "
+      "Tensor gate) -> Tensor");
+  rocm_ops.impl("rdna_se_down_tile_i8", torch::kCUDA, &rdna_se_down_tile_i8);
   // MoE routing for the fused W4A16 MoE at <= 1024 routed entries:
   // moe_align_block_size + count_and_sort + zero fill of both accumulators in
   // one launch.

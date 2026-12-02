@@ -32,6 +32,12 @@ _DECODE_MAX = 8
 # sizes M=12, 24 without dequantizing weight_i8 to fp16 + rocBLAS).
 _DECODE_I8_MAX = int(os.environ.get("VLLM_RDNA_DECODE_I8_MAX", "32") or 8)
 _HC_I8_MAX = int(os.environ.get("VLLM_RDNA_HC_I8_MAX", "16") or 8)
+# Native W8A16 (exact fp16 A x int8 W) tiled kernels for multi-request decode
+# batches (M = 9..64, e.g. MTP=4 c=2..8 at M=10, 20, 30, 40): eliminates the
+# M=33..63 dequant+rocBLAS cliff with zero activation quantization loss.
+_W8A16_TILE_EN = os.environ.get("VLLM_RDNA_W8A16_TILE", "1") != "0"
+_W8A16_DENSE_MIN = 13
+_W8A16_TILE_MAX = 64
 # Native W8A8 sdot4 dense prefill GEMM (csrc/rocm/gemm_w8a8_i8_rdna2.cu).
 # Opt-in via VLLM_RDNA_DENSE_W8A8_PREFILL=1 for M >= _W8A8_PREFILL_MIN.
 _W8A8_PREFILL_MIN = int(os.environ.get("VLLM_RDNA_DENSE_W8A8_MIN_ROWS", "64") or 64)
@@ -160,6 +166,31 @@ def _rdna_dense_gemm(
 ) -> torch.Tensor:
     n = _ntok(x)
     key = rdna_rot.key_for(weight_i8, key)
+    if (
+        _W8A16_TILE_EN
+        and _W8A16_DENSE_MIN <= n <= _W8A16_TILE_MAX
+        and (
+            n < _W8A8_PREFILL_MIN
+            or not _W8A8_PREFILL_EN
+            or _w8a8_excluded(key)
+        )
+        and x.dtype == torch.float16
+        and weight_i8.dtype == torch.int8
+        and weight_i8.is_contiguous()
+        and scale.dtype == torch.float16
+        and scale.is_contiguous()
+        and weight_i8.shape[1] % 32 == 0
+        and weight_i8.shape[0] % 4 == 0
+        and weight_i8.data_ptr() % 16 == 0
+        and (bias is None or (bias.dtype == torch.float16 and bias.is_contiguous()))
+        and hasattr(torch.ops._rocm_C, "rdna_gemm_w8a16_smallm")
+    ):
+        from vllm import _custom_ops as ops
+
+        x2 = x.reshape(-1, x.size(-1)).contiguous()
+        if x2.data_ptr() % 16 == 0:
+            out = ops.rdna_gemm_w8a16_smallm(x2, weight_i8, scale, bias)
+            return out.reshape(*x.shape[:-1], weight_i8.shape[0])
     if 0 < n <= _DECODE_I8_MAX and x.dtype == torch.float16:
         from vllm import _custom_ops as ops
 
@@ -377,7 +408,19 @@ def _rdna_hc_mix(
     n = _ntok(xn)
     _invalidate_prequant_cache(xn.device)
     down_key = rdna_rot.key_for(w_down_i8, down_key)
-    hc_max = _HC_I8_MAX if w_down_i8 is not None else _DECODE_MAX
+    use_hc_w8a16 = (
+        _W8A16_TILE_EN
+        and w_down_i8 is not None
+        and s_down is not None
+        and w_up_i8 is not None
+        and s_up is not None
+        and hasattr(torch.ops._rocm_C, "rdna_hc_mix_prefill_i8")
+    )
+    hc_max = (
+        _DECODE_MAX
+        if use_hc_w8a16
+        else (_HC_I8_MAX if w_down_i8 is not None else _DECODE_MAX)
+    )
     if 0 < n <= hc_max and xn.dtype == torch.float16 and xn.is_contiguous():
         from vllm import _custom_ops as ops
 
@@ -479,6 +522,41 @@ def _rdna_hc_mix(
             :, lora_rank : lora_rank + _hc_inj_cols(w_down_i8, lora_rank, hc_count)
         ]
         return block_input, inj.contiguous()
+
+    if (
+        use_hc_w8a16
+        and hc_count == 4
+        and xn.dtype == torch.float16
+        and xn.dim() == 2
+        and xn.is_contiguous()
+        and xn.data_ptr() % 16 == 0
+        and xn.size(-1) % (32 * hc_count) == 0
+        and lora_rank % 32 == 0
+        and w_down_i8 is not None
+        and s_down is not None
+        and w_up_i8 is not None
+        and s_up is not None
+        and w_down_i8.dtype == torch.int8
+        and w_up_i8.dtype == torch.int8
+        and w_down_i8.is_contiguous()
+        and w_up_i8.is_contiguous()
+        and w_down_i8.data_ptr() % 16 == 0
+        and w_up_i8.data_ptr() % 16 == 0
+        and w_down_i8.shape[1] == xn.shape[1]
+        and w_down_i8.shape[0] >= lora_rank
+        and w_down_i8.shape[0] % 4 == 0
+        and w_up_i8.shape[0] == xn.shape[1]
+        and w_up_i8.shape[1] == lora_rank
+        and s_down.dtype == torch.float16
+        and s_down.is_contiguous()
+        and s_up.dtype == torch.float16
+        and s_up.is_contiguous()
+    ):
+        from vllm import _custom_ops as ops
+
+        return ops.rdna_hc_mix_prefill_i8(
+            xn, w_down_i8, s_down, w_up_i8, s_up, lora_rank, hc_count
+        )
 
     # Both w_down and w_up can be live together (e.g. rdna_hc_mix_prefill),
     # so dequantize them into distinct scratch slots.
@@ -619,6 +697,53 @@ def _rdna_shared_expert(
 ) -> torch.Tensor:
     """Per-rank partial of sigmoid(w_gate.x) * down(silu(gate)*up); caller reduces."""
     n = _ntok(x)
+    use_se_w8a16 = (
+        _W8A16_TILE_EN
+        and w1_i8 is not None
+        and s1 is not None
+        and w2_i8 is not None
+        and s2 is not None
+        and hasattr(torch.ops._rocm_C, "rdna_se_gate_up_tile_i8")
+        and hasattr(torch.ops._rocm_C, "rdna_se_down_tile_i8")
+    )
+    if (
+        use_se_w8a16
+        and _DECODE_MAX < n <= _W8A16_TILE_MAX
+        and (n < _W8A8_PREFILL_MIN or not _W8A8_PREFILL_EN)
+        and x.dtype == torch.float16
+        and x.dim() == 2
+        and x.is_contiguous()
+        and x.data_ptr() % 16 == 0
+        and w1_i8 is not None
+        and s1 is not None
+        and w2_i8 is not None
+        and s2 is not None
+        and w1_i8.dtype == torch.int8
+        and w2_i8.dtype == torch.int8
+        and w1_i8.is_contiguous()
+        and w2_i8.is_contiguous()
+        and w1_i8.data_ptr() % 16 == 0
+        and w2_i8.data_ptr() % 16 == 0
+        and w1_i8.shape[0] % 32 == 0
+        and w1_i8.shape[0] // 32 + 1 <= 128
+        and w1_i8.shape[1] == x.size(1)
+        and w1_i8.shape[1] % 32 == 0
+        and w2_i8.shape[1] == w1_i8.shape[0] // 2
+        and w2_i8.shape[1] % 32 == 0
+        and w2_i8.shape[0] % 4 == 0
+        and s1.dtype == torch.float16
+        and s1.is_contiguous()
+        and s2.dtype == torch.float16
+        and s2.is_contiguous()
+        and w_gate.dtype == torch.float16
+        and w_gate.is_contiguous()
+        and w_gate.numel() == x.size(1)
+        and w_gate.data_ptr() % 16 == 0
+    ):
+        from vllm import _custom_ops as ops
+
+        act, gate = ops.rdna_se_gate_up_tile_i8(x, w1_i8, s1, w_gate)
+        return ops.rdna_se_down_tile_i8(act, w2_i8, s2, gate)
     se_max = _DECODE_I8_MAX if w1_i8 is not None else _SE_DECODE_MAX
     if (
         0 < n <= se_max

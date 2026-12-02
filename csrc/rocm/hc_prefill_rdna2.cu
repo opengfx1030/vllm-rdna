@@ -73,16 +73,21 @@ __device__ __forceinline__ float sigmoid_f(float x) {
   return __builtin_amdgcn_rcpf(1.f + __expf(-x));
 }
 
+__device__ __forceinline__ half2 i8x2_to_h2(int8_t lo, int8_t hi) {
+  return __floats2half2_rn(static_cast<float>(lo), static_cast<float>(hi));
+}
+
 // ---------------------------------------------------------------------------
 // silu + up GEMM + sigmoid + gated mean
 // ---------------------------------------------------------------------------
-template <typename TA, int TY, int TM, int HH>
+template <typename TA, int TY, int TM, int HH, typename TW = half>
 __global__ void __launch_bounds__(TY * 16)
     hc_up_mix_prefill_k(const TA* __restrict__ dai, const int ld_dai,
-                        const half* __restrict__ w, const half* __restrict__ xn,
+                        const TW* __restrict__ w, const half* __restrict__ xn,
                         half* __restrict__ out, half* __restrict__ inj,
-                        const int n_inj, const int M, const int H,
-                        const int R) {
+                        const int n_inj, const int M, const int H, const int R,
+                        const half* __restrict__ w_scale = nullptr) {
+  constexpr bool kI8 = std::is_same_v<TW, int8_t>;
   constexpr int kThreads = TY * 16;
   constexpr int BM = TY * TM;
   constexpr int BH = 16 * HH;
@@ -90,9 +95,12 @@ __global__ void __launch_bounds__(TY * 16)
   constexpr int SA = BM + 4;  // half2 per k-pair row; multiple of 4 (b128)
   constexpr int SB = BN + 2;  // 4*SB = 8 (mod 32): conflict-free staging
   constexpr int A_LD = BM * 4 / kThreads;  // 8-element chunks per thread
-  constexpr int B_LD = BN * 4 / kThreads;
+  constexpr int kWPerRow = kI8 ? 2 : 4;
+  constexpr int kWElems = kI8 ? 16 : 8;
+  constexpr int B_LD = (BN * kWPerRow + kThreads - 1) / kThreads;
   constexpr int A_U4 = sizeof(TA) / 2;  // uint4 per 8-element chunk
-  static_assert(A_LD >= 1 && B_LD >= 1, "tile too small");
+  static_assert(A_LD >= 1 && BM * 4 % kThreads == 0 && B_LD >= 1,
+                "tile too small");
 
   __shared__ half2 As[kKP][SA];
   __shared__ half2 Bs[kKP][SB];
@@ -115,15 +123,18 @@ __global__ void __launch_bounds__(TY * 16)
     a_ok[i] = row < M;
     a_src[i] = dai + (size_t)(a_ok[i] ? row : 0) * ld_dai + a_j[i] * 8;
   }
-  const half* b_src[B_LD];
+  const TW* b_src[B_LD];
+  bool b_in[B_LD];
   int b_n[B_LD], b_j[B_LD];
 #pragma unroll
   for (int i = 0; i < B_LD; i++) {
     const int idx = t + kThreads * i;
-    b_n[i] = idx / 4;
-    b_j[i] = idx % 4;
+    b_in[i] = idx < BN * kWPerRow;
+    b_n[i] = idx / kWPerRow;
+    b_j[i] = idx % kWPerRow;
     const int c = b_n[i] / BH, hh = b_n[i] % BH;
-    b_src[i] = w + (size_t)(c * H + h0 + hh) * R + b_j[i] * 8;
+    b_src[i] =
+        b_in[i] ? (w + (size_t)(c * H + h0 + hh) * R + b_j[i] * kWElems) : w;
   }
 
   uint4 ra[A_LD][A_U4], rb[B_LD];
@@ -136,7 +147,8 @@ __global__ void __launch_bounds__(TY * 16)
                            : make_uint4(0, 0, 0, 0);
 #pragma unroll
     for (int i = 0; i < B_LD; i++)
-      rb[i] = *reinterpret_cast<const uint4*>(b_src[i] + k0);
+      rb[i] = b_in[i] ? *reinterpret_cast<const uint4*>(b_src[i] + k0)
+                      : make_uint4(0, 0, 0, 0);
   };
   auto stage = [&]() {
 #pragma unroll
@@ -158,9 +170,23 @@ __global__ void __launch_bounds__(TY * 16)
     }
 #pragma unroll
     for (int i = 0; i < B_LD; i++) {
-      const half2* hv = reinterpret_cast<const half2*>(&rb[i]);
+      if (!b_in[i]) continue;
+      if constexpr (kI8) {
+        const int32_t* q = reinterpret_cast<const int32_t*>(&rb[i]);
 #pragma unroll
-      for (int q = 0; q < 4; q++) Bs[b_j[i] * 4 + q][b_n[i]] = hv[q];
+        for (int j = 0; j < 4; j++) {
+          const int32_t v = q[j];
+          Bs[b_j[i] * 8 + 2 * j][b_n[i]] =
+              i8x2_to_h2((int8_t)(v & 0xff), (int8_t)((v >> 8) & 0xff));
+          Bs[b_j[i] * 8 + 2 * j + 1][b_n[i]] =
+              i8x2_to_h2((int8_t)((v >> 16) & 0xff),
+                         (int8_t)((v >> 24) & 0xff));
+        }
+      } else {
+        const half2* hv = reinterpret_cast<const half2*>(&rb[i]);
+#pragma unroll
+        for (int q = 0; q < 4; q++) Bs[b_j[i] * 4 + q][b_n[i]] = hv[q];
+      }
     }
   };
 
@@ -221,6 +247,13 @@ __global__ void __launch_bounds__(TY * 16)
 
   // epilogue: sigmoid(gate) * xn, mean over the HC streams
   const int h = h0 + tx * HH;
+  float wsc[kHC][HH];
+  if constexpr (kI8) {
+#pragma unroll
+    for (int c = 0; c < kHC; c++)
+#pragma unroll
+      for (int e = 0; e < HH; e++) wsc[c][e] = __half2float(w_scale[c * H + h + e]);
+  }
 #pragma unroll
   for (int i = 0; i < TM; i++) {
     const int row = m0 + ty * TM + i;
@@ -242,7 +275,8 @@ __global__ void __launch_bounds__(TY * 16)
       }
 #pragma unroll
       for (int e = 0; e < HH; e++) {
-        const float g = __half2float(__float2half(acc[i][c][e]));
+        const float raw = kI8 ? (acc[i][c][e] * wsc[c][e]) : acc[i][c][e];
+        const float g = __half2float(__float2half(raw));
         mix[e] += sigmoid_f(g) * xv[e];
       }
     }
@@ -299,20 +333,26 @@ struct SeArgs {
                            // row_scale; null: 1
 };
 
-template <typename OutT, int TY, int TM, int NC, bool kSE = false>
+template <typename OutT, int TY, int TM, int NC, bool kSE = false,
+          typename TW = half>
 __global__ void __launch_bounds__(TY * 16)
     gemm_tn_splitk_k(const half* __restrict__ A, const int lda,
-                     const half* __restrict__ B, const int ldb,
+                     const TW* __restrict__ B, const int ldb,
                      OutT* __restrict__ C, float* ws, int* tickets, const int M,
                      const int N, const int K, const int k_per_split,
-                     const SeArgs se) {
+                     const SeArgs se,
+                     const half* __restrict__ B_scale = nullptr,
+                     const half* __restrict__ bias = nullptr) {
+  constexpr bool kI8 = std::is_same_v<TW, int8_t>;
   constexpr int kThreads = TY * 16;
   constexpr int BM = TY * TM;
   constexpr int BN = 16 * NC;
   constexpr int SA = BM + 4;
   constexpr int SB = BN + ((2 - BN % 8) + 8) % 8;  // SB = 2 (mod 8)
   constexpr int A_LD = BM * 4 / kThreads;
-  constexpr int B_LD = (BN * 4 + kThreads - 1) / kThreads;
+  constexpr int kWPerRow = kI8 ? 2 : 4;
+  constexpr int kWElems = kI8 ? 16 : 8;
+  constexpr int B_LD = (BN * kWPerRow + kThreads - 1) / kThreads;
   static_assert(A_LD >= 1 && BM * 4 % kThreads == 0, "A tile");
   static_assert(!kSE || BN == 32, "shared-expert tile: 16 gate + 16 up rows");
 
@@ -326,6 +366,7 @@ __global__ void __launch_bounds__(TY * 16)
   const int m0 = blockIdx.y * BM;
   const int kb = blockIdx.z * k_per_split;
   const int ke = min(K, kb + k_per_split);
+  const bool gate_tile = kSE && ((int)blockIdx.x >= se.I / 16);
 
   const half* a_src[A_LD];
   bool a_ok[A_LD];
@@ -339,31 +380,44 @@ __global__ void __launch_bounds__(TY * 16)
     a_ok[i] = row < M;
     a_src[i] = A + (size_t)(a_ok[i] ? row : 0) * lda + a_j[i] * 8;
   }
-  const half* b_src[B_LD];
+  const TW* b_src[B_LD];
   bool b_ok[B_LD], b_in[B_LD];
   int b_n[B_LD], b_j[B_LD];
 #pragma unroll
   for (int i = 0; i < B_LD; i++) {
     const int idx = t + kThreads * i;
-    b_in[i] = idx < BN * 4;
-    b_n[i] = idx / 4;
-    b_j[i] = idx % 4;
+    b_in[i] = idx < BN * kWPerRow;
+    b_n[i] = idx / kWPerRow;
+    b_j[i] = idx % kWPerRow;
     if constexpr (kSE) {
       // tile < I / 16: gate rows tn * 16 + j, then up rows I + tn * 16 + j;
-      // the last tile: row 0 is the expert gate, the rest is zero
+      // the last tile: row 0 is the expert gate (always fp16 se.wg).
       const int tn = blockIdx.x, j = b_n[i];
-      const bool gate_tile = tn >= se.I / 16;
-      b_ok[i] = b_in[i] && (!gate_tile || j == 0);
-      const half* row =
-          gate_tile
-              ? se.wg
-              : B + (size_t)(j < 16 ? tn * 16 + j : se.I + tn * 16 + j - 16) *
-                        ldb;
-      b_src[i] = (b_ok[i] ? row : B) + b_j[i] * 8;
+      if constexpr (kI8) {
+        b_ok[i] = b_in[i] && !gate_tile;
+        const TW* row =
+            B + (size_t)(j < 16 ? tn * 16 + j : se.I + tn * 16 + j - 16) * ldb;
+        b_src[i] = (b_ok[i] ? row : B) + b_j[i] * kWElems;
+      } else {
+        b_ok[i] = b_in[i] && (!gate_tile || j == 0);
+        const half* row =
+            gate_tile
+                ? se.wg
+                : B + (size_t)(j < 16 ? tn * 16 + j : se.I + tn * 16 + j - 16) *
+                          ldb;
+        b_src[i] = (b_ok[i] ? row : B) + b_j[i] * 8;
+      }
     } else {
       const int col = n0 + b_n[i];
       b_ok[i] = b_in[i] && col < N;
-      b_src[i] = B + (size_t)(b_ok[i] ? col : 0) * ldb + b_j[i] * 8;
+      b_src[i] = B + (size_t)(b_ok[i] ? col : 0) * ldb + b_j[i] * kWElems;
+    }
+  }
+
+  if constexpr (kSE && kI8) {
+    if (gate_tile) {
+      for (int e = t; e < kKP * BN; e += kThreads)
+        Bs[e / BN][e % BN] = __floats2half2_rn(0.f, 0.f);
     }
   }
 
@@ -373,6 +427,13 @@ __global__ void __launch_bounds__(TY * 16)
     for (int i = 0; i < A_LD; i++)
       ra[i] = a_ok[i] ? *reinterpret_cast<const uint4*>(a_src[i] + k0)
                       : make_uint4(0, 0, 0, 0);
+    if constexpr (kSE && kI8) {
+      if (gate_tile) {
+        rb[0] = (t < 4) ? *reinterpret_cast<const uint4*>(se.wg + k0 + t * 8)
+                        : make_uint4(0, 0, 0, 0);
+        return;
+      }
+    }
 #pragma unroll
     for (int i = 0; i < B_LD; i++)
       rb[i] = b_ok[i] ? *reinterpret_cast<const uint4*>(b_src[i] + k0)
@@ -385,12 +446,35 @@ __global__ void __launch_bounds__(TY * 16)
 #pragma unroll
       for (int q = 0; q < 4; q++) As[a_j[i] * 4 + q][a_m[i]] = hv[q];
     }
+    if constexpr (kSE && kI8) {
+      if (gate_tile) {
+        if (t < 4) {
+          const half2* hv = reinterpret_cast<const half2*>(&rb[0]);
+#pragma unroll
+          for (int q = 0; q < 4; q++) Bs[t * 4 + q][0] = hv[q];
+        }
+        return;
+      }
+    }
 #pragma unroll
     for (int i = 0; i < B_LD; i++) {
       if (!b_in[i]) continue;
-      const half2* hv = reinterpret_cast<const half2*>(&rb[i]);
+      if constexpr (kI8) {
+        const int32_t* q = reinterpret_cast<const int32_t*>(&rb[i]);
 #pragma unroll
-      for (int q = 0; q < 4; q++) Bs[b_j[i] * 4 + q][b_n[i]] = hv[q];
+        for (int j = 0; j < 4; j++) {
+          const int32_t v = q[j];
+          Bs[b_j[i] * 8 + 2 * j][b_n[i]] =
+              i8x2_to_h2((int8_t)(v & 0xff), (int8_t)((v >> 8) & 0xff));
+          Bs[b_j[i] * 8 + 2 * j + 1][b_n[i]] =
+              i8x2_to_h2((int8_t)((v >> 16) & 0xff),
+                         (int8_t)((v >> 24) & 0xff));
+        }
+      } else {
+        const half2* hv = reinterpret_cast<const half2*>(&rb[i]);
+#pragma unroll
+        for (int q = 0; q < 4; q++) Bs[b_j[i] * 4 + q][b_n[i]] = hv[q];
+      }
     }
   };
 
@@ -426,6 +510,13 @@ __global__ void __launch_bounds__(TY * 16)
 
   if (!kSE && gridDim.z == 1) {
     // One K slice: this block owns its outputs outright.
+    float wsc[NC], bv[NC];
+#pragma unroll
+    for (int j = 0; j < NC; j++) {
+      const int col = n0 + tx * NC + j;
+      wsc[j] = (kI8 && col < N) ? __half2float(B_scale[col]) : 1.f;
+      bv[j] = (bias && col < N) ? __half2float(bias[col]) : 0.f;
+    }
 #pragma unroll
     for (int i = 0; i < TM; i++) {
       const int row = m0 + ty * TM + i;
@@ -434,7 +525,11 @@ __global__ void __launch_bounds__(TY * 16)
 #pragma unroll
       for (int j = 0; j < NC; j++) {
         const int col = n0 + tx * NC + j;
-        if (col < N) store_out(C + (size_t)row * N + col, acc[i][j] * s);
+        if (col < N) {
+          float v = acc[i][j] * wsc[j] * s;
+          if (bias) v += bv[j];
+          store_out(C + (size_t)row * N + col, v);
+        }
       }
     }
     return;
@@ -489,17 +584,36 @@ __global__ void __launch_bounds__(TY * 16)
   if constexpr (kSE) {
     // One thread per (row, 4 act columns); the gate tile needs one per row.
     const int tn = blockIdx.x;
-    const bool gate_tile = tn >= se.I / 16;
     for (int e = t; e < rows * 4; e += kThreads) {
       const int r = e >> 2, q = e & 3;
       if (gate_tile && q != 0) continue;
       const f4v* pg = reinterpret_cast<const f4v*>(ws) +
                       ((size_t)(m0 + r) * N + n0) / 4 + q;
-      const f4v g = slice_sum(pg);
+      f4v g = slice_sum(pg);
       if (gate_tile) {
         se.gate[m0 + r] = 1.f / (1.f + __expf(-g[0]));
       } else {
-        const f4v u = slice_sum(pg + 4);  // the up columns follow the gate's 16
+        f4v u = slice_sum(pg + 4);  // the up columns follow the gate's 16
+        if constexpr (kI8) {
+          const int col_g = tn * 16 + 4 * q;
+          const int col_u = se.I + col_g;
+          const float2 sg01 =
+              __half22float2(*reinterpret_cast<const half2*>(B_scale + col_g));
+          const float2 sg23 = __half22float2(
+              *reinterpret_cast<const half2*>(B_scale + col_g + 2));
+          const float2 su01 =
+              __half22float2(*reinterpret_cast<const half2*>(B_scale + col_u));
+          const float2 su23 = __half22float2(
+              *reinterpret_cast<const half2*>(B_scale + col_u + 2));
+          g[0] *= sg01.x;
+          g[1] *= sg01.y;
+          g[2] *= sg23.x;
+          g[3] *= sg23.y;
+          u[0] *= su01.x;
+          u[1] *= su01.y;
+          u[2] *= su23.x;
+          u[3] *= su23.y;
+        }
         f4v a;
 #pragma unroll
         for (int k = 0; k < 4; k++) a[k] = g[k] / (1.f + __expf(-g[k])) * u[k];
@@ -510,9 +624,30 @@ __global__ void __launch_bounds__(TY * 16)
     const int c4n = min(BN, N - n0) / 4;
     for (int e = t; e < rows * c4n; e += kThreads) {
       const int r = e / c4n, c4 = e - r * c4n;
-      store4(C + (size_t)(m0 + r) * N + n0 + 4 * c4,
-             slice_sum(reinterpret_cast<const f4v*>(ws) +
-                       ((size_t)(m0 + r) * N + n0) / 4 + c4));
+      const int col0 = n0 + 4 * c4;
+      f4v sum = slice_sum(reinterpret_cast<const f4v*>(ws) +
+                          ((size_t)(m0 + r) * N + n0) / 4 + c4);
+      if constexpr (kI8) {
+        const float2 s01 =
+            __half22float2(*reinterpret_cast<const half2*>(B_scale + col0));
+        const float2 s23 =
+            __half22float2(*reinterpret_cast<const half2*>(B_scale + col0 + 2));
+        sum[0] *= s01.x;
+        sum[1] *= s01.y;
+        sum[2] *= s23.x;
+        sum[3] *= s23.y;
+      }
+      if (bias) {
+        const float2 b01 =
+            __half22float2(*reinterpret_cast<const half2*>(bias + col0));
+        const float2 b23 =
+            __half22float2(*reinterpret_cast<const half2*>(bias + col0 + 2));
+        sum[0] += b01.x;
+        sum[1] += b01.y;
+        sum[2] += b23.x;
+        sum[3] += b23.y;
+      }
+      store4(C + (size_t)(m0 + r) * N + col0, sum);
     }
   }
   if (t == 0) tickets[tile] = 0;
@@ -520,32 +655,33 @@ __global__ void __launch_bounds__(TY * 16)
 
 // kernel launches live in plain template functions (hipify mangles <<<>>>
 // inside macros)
-template <typename TA, int TY, int TM, int HH>
-void launch_up_mix(cudaStream_t st, const TA* dai, int ld, const half* w,
+template <typename TA, int TY, int TM, int HH, typename TW = half>
+void launch_up_mix(cudaStream_t st, const TA* dai, int ld, const TW* w,
                    const half* xn, half* out, half* inj, int n_inj, int M,
-                   int H, int R) {
+                   int H, int R, const half* w_scale = nullptr) {
   constexpr int BM = TY * TM, BH = 16 * HH;
   const dim3 grid(H / BH, (M + BM - 1) / BM);
-  hc_up_mix_prefill_k<TA, TY, TM, HH>
-      <<<grid, TY * 16, 0, st>>>(dai, ld, w, xn, out, inj, n_inj, M, H, R);
+  hc_up_mix_prefill_k<TA, TY, TM, HH, TW><<<grid, TY * 16, 0, st>>>(
+      dai, ld, w, xn, out, inj, n_inj, M, H, R, w_scale);
 }
 
-template <typename TA>
-void dispatch_up_mix(cudaStream_t st, const TA* dai, int ld, const half* w,
+template <typename TA, typename TW = half>
+void dispatch_up_mix(cudaStream_t st, const TA* dai, int ld, const TW* w,
                      const half* xn, half* out, half* inj, int n_inj, int M,
-                     int H, int R) {
+                     int H, int R, const half* w_scale = nullptr) {
   // Tile: enough blocks to fill 72 CUs at small M, more W_up reuse at large M.
-  const int sel = M <= 64 ? 0 : (M <= 384 ? 1 : 2);
-  switch (sel) {
-    case 0:
-      launch_up_mix<TA, 8, 4, 2>(st, dai, ld, w, xn, out, inj, n_inj, M, H, R);
-      break;
-    case 1:
-      launch_up_mix<TA, 8, 8, 2>(st, dai, ld, w, xn, out, inj, n_inj, M, H, R);
-      break;
-    default:
-      launch_up_mix<TA, 16, 8, 2>(st, dai, ld, w, xn, out, inj, n_inj, M, H, R);
-      break;
+  if (M <= 32) {
+    launch_up_mix<TA, 8, 4, 2, TW>(st, dai, ld, w, xn, out, inj, n_inj, M, H, R,
+                                   w_scale);
+  } else if (M <= 40) {
+    launch_up_mix<TA, 10, 4, 2, TW>(st, dai, ld, w, xn, out, inj, n_inj, M, H,
+                                    R, w_scale);
+  } else if (M <= 384) {
+    launch_up_mix<TA, 8, 8, 2, TW>(st, dai, ld, w, xn, out, inj, n_inj, M, H, R,
+                                   w_scale);
+  } else {
+    launch_up_mix<TA, 16, 8, 2, TW>(st, dai, ld, w, xn, out, inj, n_inj, M, H,
+                                    R, w_scale);
   }
 }
 
@@ -561,6 +697,10 @@ inline int hc_env_int(const char* name, int fallback) {
   return (int)v;
 }
 
+constexpr int kHcTickets = 128;
+constexpr int kHcSlots = 8;
+constexpr int kHcCaptureSlots = 8;
+
 // Grid and K-slice length of the split-K GEMM: split K until about
 // target_blocks blocks are in flight (at most max_splits slices).
 struct DownPlan {
@@ -574,24 +714,29 @@ DownPlan plan_down(int M, int N, int K, int target_blocks, int max_splits,
   constexpr int BM = TY * TM, BN = 16 * NC;
   const int mn = ((N + BN - 1) / BN) * ((M + BM - 1) / BM);
   int splits = force_splits > 0 ? force_splits : (target_blocks + mn / 2) / mn;
+  if (mn > kHcTickets) splits = 1;
   splits = std::max(1, std::min(splits, max_splits));
   const int kps = ((K + splits - 1) / splits + kKT - 1) / kKT * kKT;
   return {dim3((N + BN - 1) / BN, (M + BM - 1) / BM, (K + kps - 1) / kps), kps};
 }
 
-template <typename OutT, int TY, int TM, int NC>
+template <typename OutT, int TY, int TM, int NC, typename TW = half>
 void launch_down(cudaStream_t st, const DownPlan& p, const half* A, int lda,
-                 const half* B, int ldb, OutT* C, float* ws, int* tickets,
-                 int M, int N, int K, const SeArgs& se) {
-  gemm_tn_splitk_k<OutT, TY, TM, NC><<<p.grid, TY * 16, 0, st>>>(
-      A, lda, B, ldb, C, ws, tickets, M, N, K, p.k_per_split, se);
+                 const TW* B, int ldb, OutT* C, float* ws, int* tickets, int M,
+                 int N, int K, const SeArgs& se,
+                 const half* B_scale = nullptr, const half* bias = nullptr) {
+  gemm_tn_splitk_k<OutT, TY, TM, NC, false, TW><<<p.grid, TY * 16, 0, st>>>(
+      A, lda, B, ldb, C, ws, tickets, M, N, K, p.k_per_split, se, B_scale,
+      bias);
 }
 
-template <int TY, int TM, int NC>
-void launch_se(cudaStream_t st, const DownPlan& p, const half* x, const half* w,
-               const SeArgs& se, float* ws, int* tickets, int M, int N, int K) {
-  gemm_tn_splitk_k<half, TY, TM, NC, true><<<p.grid, TY * 16, 0, st>>>(
-      x, K, w, K, nullptr, ws, tickets, M, N, K, p.k_per_split, se);
+template <int TY, int TM, int NC, typename TW = half>
+void launch_se(cudaStream_t st, const DownPlan& p, const half* x, const TW* w,
+               const SeArgs& se, float* ws, int* tickets, int M, int N, int K,
+               const half* B_scale = nullptr) {
+  gemm_tn_splitk_k<half, TY, TM, NC, true, TW><<<p.grid, TY * 16, 0, st>>>(
+      x, K, w, K, nullptr, ws, tickets, M, N, K, p.k_per_split, se, B_scale,
+      nullptr);
 }
 
 // ---------------------------------------------------------------------------
@@ -610,9 +755,6 @@ void launch_se(cudaStream_t st, const DownPlan& p, const half* x, const half* w,
 // pool does not exist yet while capturing, or more streams than slots) the
 // call falls back to a zeroed per-call allocation: correct, one extra fill.
 // Same scheme as wvSplitKrc (skinny_gemms.cu).
-constexpr int kHcTickets = 128;
-constexpr int kHcSlots = 8;
-constexpr int kHcCaptureSlots = 8;
 
 struct HcTicketPool {
   at::Tensor tickets;  // [(kHcSlots + kHcCaptureSlots) * kHcTickets] int32
@@ -669,11 +811,12 @@ int* hc_tickets(const at::Device& dev, cudaStream_t st, at::Tensor& spill) {
 }
 
 // Split-K down GEMM into C ([M, N]): plan, workspace, tickets, launch.
-template <typename OutT, int TY, int TM, int NC>
+template <typename OutT, int TY, int TM, int NC, typename TW = half>
 void down_gemm(const at::Tensor& like, cudaStream_t st, const half* A,
-               const half* B, OutT* C, int M, int N, int K, int target,
+               const TW* B, OutT* C, int M, int N, int K, int target,
                int max_splits, const SeArgs& se = SeArgs{},
-               int force_splits = 0) {
+               int force_splits = 0, const half* B_scale = nullptr,
+               const half* bias = nullptr) {
   const DownPlan plan =
       plan_down<TY, TM, NC>(M, N, K, target, max_splits, force_splits);
   at::Tensor ws, spill;
@@ -689,8 +832,8 @@ void down_gemm(const at::Tensor& like, cudaStream_t st, const half* A,
     pws = ws.mutable_data_ptr<float>();
     ptickets = hc_tickets(like.device(), st, spill);
   }
-  launch_down<OutT, TY, TM, NC>(st, plan, A, K, B, K, C, pws, ptickets, M, N, K,
-                                se);
+  launch_down<OutT, TY, TM, NC, TW>(st, plan, A, K, B, K, C, pws, ptickets, M,
+                                    N, K, se, B_scale, bias);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -698,9 +841,11 @@ void down_gemm(const at::Tensor& like, cudaStream_t st, const half* A,
 // expert-gate tile. Every launch takes the ticket path, even with one K slice.
 constexpr int kSeTarget = 154;  // blocks in flight (about 14 K slices at TP4)
 
-void se_gate_up_gemm(const at::Tensor& like, cudaStream_t st, const half* x,
-                     const half* w, const SeArgs& se, int M, int K) {
-  constexpr int kTy = 8, kTm = 4, kNc = 2;  // BM = 32 rows, BN = 32 columns
+template <int kTy, int kTm, typename TW = half>
+void se_gate_up_gemm_t(const at::Tensor& like, cudaStream_t st, const half* x,
+                       const TW* w, const SeArgs& se, int M, int K,
+                       const half* w_scale = nullptr) {
+  constexpr int kNc = 2;  // BN = 32 columns (16 gate + 16 up)
   const int N = (se.I / 16 + 1) * (16 * kNc);
   const DownPlan plan = plan_down<kTy, kTm, kNc>(M, N, K, kSeTarget, 16);
   TORCH_CHECK((int64_t)plan.grid.x * plan.grid.y <= kHcTickets,
@@ -709,9 +854,22 @@ void se_gate_up_gemm(const at::Tensor& like, cudaStream_t st, const half* x,
   auto ws =
       at::empty({(int64_t)plan.grid.z, M, N}, like.options().dtype(at::kFloat));
   int* tickets = hc_tickets(like.device(), st, spill);
-  launch_se<kTy, kTm, kNc>(st, plan, x, w, se, ws.mutable_data_ptr<float>(),
-                           tickets, M, N, K);
+  launch_se<kTy, kTm, kNc, TW>(st, plan, x, w, se, ws.mutable_data_ptr<float>(),
+                               tickets, M, N, K, w_scale);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+template <typename TW = half>
+void se_gate_up_gemm(const at::Tensor& like, cudaStream_t st, const half* x,
+                     const TW* w, const SeArgs& se, int M, int K,
+                     const half* w_scale = nullptr) {
+  if (M <= 32) {
+    se_gate_up_gemm_t<8, 4, TW>(like, st, x, w, se, M, K, w_scale);
+  } else if (M <= 40) {
+    se_gate_up_gemm_t<10, 4, TW>(like, st, x, w, se, M, K, w_scale);
+  } else {
+    se_gate_up_gemm_t<8, 8, TW>(like, st, x, w, se, M, K, w_scale);
+  }
 }
 
 void check_up_mix_args(const at::Tensor& w_up, const at::Tensor& xn, int64_t M,
@@ -920,5 +1078,222 @@ at::Tensor rdna_se_down_tile(const at::Tensor& act, const at::Tensor& w,
   // slice counts tried).
   down_gemm<half, 8, 4, 3>(act, st, pa, pw, po, (int)M, (int)H, (int)I, 54, 1,
                            se);
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Native W8A16 (exact fp16 activations x per-row int8 weights) tiled ops for
+// multi-request decode / MTP verify batches (M = 9..64, e.g. MTP=4 c=4..8 at
+// M = 20, 30, 40). Eliminates VRAM dequant + rocBLAS fallback with zero
+// activation quantization loss.
+// ---------------------------------------------------------------------------
+
+// Dense W8A16 GEMM for up to 64 rows: y[M, N] = x[M, K] @ (w_i8 * scale)^T
+// (+ bias). Uses BN=64 (NC=4) when N % 64 == 0, BN=48 (NC=3) otherwise, and
+// exact BM=40 (TY=10, TM=4) for 32 < M <= 40. Large-N shapes (e.g. lm_head)
+// automatically run splits=1 with zero workspace and zero tickets.
+at::Tensor rdna_gemm_w8a16_smallm(const at::Tensor& x, const at::Tensor& w_i8,
+                                  const at::Tensor& scale,
+                                  const std::optional<at::Tensor>& bias) {
+  TORCH_CHECK(x.dim() == 2 && w_i8.dim() == 2 && x.scalar_type() == at::kHalf &&
+                  w_i8.scalar_type() == at::kChar &&
+                  scale.scalar_type() == at::kHalf && x.is_contiguous() &&
+                  w_i8.is_contiguous() && scale.is_contiguous() &&
+                  x.size(1) == w_i8.size(1) && scale.numel() == w_i8.size(0),
+              "rdna_gemm_w8a16_smallm: x fp16 [M, K], w_i8 int8 [N, K], "
+              "scale fp16 [N] must be contiguous");
+  const int64_t M = x.size(0), K = x.size(1), N = w_i8.size(0);
+  TORCH_CHECK(M <= 64 && K % kKT == 0 && N % 4 == 0 && K >= kKT &&
+                  reinterpret_cast<uintptr_t>(x.const_data_ptr()) % 16 == 0 &&
+                  reinterpret_cast<uintptr_t>(w_i8.const_data_ptr()) % 16 == 0,
+              "rdna_gemm_w8a16_smallm: M <= 64, K % 32 == 0, N % 4 == 0, "
+              "16-byte aligned operands");
+  const half* pb = nullptr;
+  if (bias.has_value() && bias->defined()) {
+    TORCH_CHECK(bias->scalar_type() == at::kHalf && bias->is_contiguous() &&
+                    bias->numel() == N,
+                "rdna_gemm_w8a16_smallm: bias must be contiguous fp16 [N]");
+    pb = reinterpret_cast<const half*>(bias->const_data_ptr());
+  }
+  const at::cuda::OptionalCUDAGuard guard(x.device());
+  auto y = at::empty({M, N}, x.options());
+  if (M == 0) return y;
+  const cudaStream_t st = at::cuda::getCurrentCUDAStream();
+  const half* px = reinterpret_cast<const half*>(x.const_data_ptr());
+  const int8_t* pw = w_i8.const_data_ptr<int8_t>();
+  const half* ps = reinterpret_cast<const half*>(scale.const_data_ptr());
+  half* py = reinterpret_cast<half*>(y.mutable_data_ptr());
+  const int m = (int)M, n = (int)N, k = (int)K;
+  const bool use_nc4 = (N % 64 == 0);
+  if (m <= 32) {
+    if (use_nc4)
+      down_gemm<half, 8, 4, 4, int8_t>(x, st, px, pw, py, m, n, k, 144, 16,
+                                       SeArgs{}, 0, ps, pb);
+    else
+      down_gemm<half, 8, 4, 3, int8_t>(x, st, px, pw, py, m, n, k, 144, 16,
+                                       SeArgs{}, 0, ps, pb);
+  } else if (m <= 40) {
+    if (use_nc4)
+      down_gemm<half, 10, 4, 4, int8_t>(x, st, px, pw, py, m, n, k, 144, 16,
+                                        SeArgs{}, 0, ps, pb);
+    else
+      down_gemm<half, 10, 4, 3, int8_t>(x, st, px, pw, py, m, n, k, 144, 16,
+                                        SeArgs{}, 0, ps, pb);
+  } else {
+    if (use_nc4)
+      down_gemm<half, 8, 8, 4, int8_t>(x, st, px, pw, py, m, n, k, 144, 16,
+                                       SeArgs{}, 0, ps, pb);
+    else
+      down_gemm<half, 8, 8, 3, int8_t>(x, st, px, pw, py, m, n, k, 144, 16,
+                                       SeArgs{}, 0, ps, pb);
+  }
+  return y;
+}
+
+// Whole HC W8A16 mix: split-K int8-weight down GEMM + fused int8-weight
+// silu/up/sigmoid/mix kernel. Zero dequant buffers, exact fp16 activations.
+std::tuple<at::Tensor, at::Tensor> rdna_hc_mix_prefill_i8(
+    const at::Tensor& xn, const at::Tensor& w_down_i8, const at::Tensor& s_down,
+    const at::Tensor& w_up_i8, const at::Tensor& s_up, int64_t lora_rank,
+    int64_t hc_count) {
+  const int64_t M = xn.size(0), K = xn.size(1), R = lora_rank;
+  TORCH_CHECK(hc_count == kHC, "rdna_hc_mix_prefill_i8: hc_count 4 only");
+  TORCH_CHECK(xn.dim() == 2 && xn.scalar_type() == at::kHalf &&
+                  xn.is_contiguous() && K % kKT == 0 && K % (kHC * 32) == 0,
+              "rdna_hc_mix_prefill_i8: xn contiguous fp16 [M, HC*H]");
+  TORCH_CHECK(w_down_i8.dim() == 2 && w_down_i8.scalar_type() == at::kChar &&
+                  w_down_i8.is_contiguous() && w_down_i8.size(1) == K &&
+                  w_down_i8.size(0) >= R && w_down_i8.size(0) % 4 == 0 &&
+                  s_down.scalar_type() == at::kHalf && s_down.is_contiguous() &&
+                  s_down.numel() == w_down_i8.size(0),
+              "rdna_hc_mix_prefill_i8: w_down_i8 int8 [N, HC*H] + s_down[N]");
+  TORCH_CHECK(w_up_i8.dim() == 2 && w_up_i8.scalar_type() == at::kChar &&
+                  w_up_i8.is_contiguous() && w_up_i8.size(0) == K &&
+                  w_up_i8.size(1) == R && R % kKT == 0 &&
+                  s_up.scalar_type() == at::kHalf && s_up.is_contiguous() &&
+                  s_up.numel() == K,
+              "rdna_hc_mix_prefill_i8: w_up_i8 int8 [HC*H, R] + s_up[HC*H]");
+  TORCH_CHECK(
+      reinterpret_cast<uintptr_t>(xn.const_data_ptr()) % 16 == 0 &&
+          reinterpret_cast<uintptr_t>(w_down_i8.const_data_ptr()) % 16 == 0 &&
+          reinterpret_cast<uintptr_t>(w_up_i8.const_data_ptr()) % 16 == 0,
+      "rdna_hc_mix_prefill_i8: 16-byte aligned operands required");
+  const int N = (int)w_down_i8.size(0), H = (int)(K / kHC);
+  const at::cuda::OptionalCUDAGuard guard(xn.device());
+  auto out = at::empty({M, H}, xn.options());
+  const int n_inj = std::min(kHC, N - (int)R);
+  auto inj = at::empty({M, n_inj}, xn.options());
+  if (M == 0) return {out, inj};
+  const cudaStream_t st = at::cuda::getCurrentCUDAStream();
+  const half* px = reinterpret_cast<const half*>(xn.const_data_ptr());
+  const int8_t* pwd = w_down_i8.const_data_ptr<int8_t>();
+  const half* psd = reinterpret_cast<const half*>(s_down.const_data_ptr());
+  const int8_t* pwu = w_up_i8.const_data_ptr<int8_t>();
+  const half* psu = reinterpret_cast<const half*>(s_up.const_data_ptr());
+  auto acc = at::empty({M, N}, xn.options().dtype(at::kFloat));
+  float* pacc = acc.mutable_data_ptr<float>();
+  const int m = (int)M, k = (int)K;
+  if (m <= 32) {
+    down_gemm<float, 8, 4, 3, int8_t>(xn, st, px, pwd, pacc, m, N, k, 288, 32,
+                                      SeArgs{}, 0, psd);
+  } else if (m <= 40) {
+    down_gemm<float, 10, 4, 3, int8_t>(xn, st, px, pwd, pacc, m, N, k, 288, 32,
+                                       SeArgs{}, 0, psd);
+  } else if (m < 256) {
+    down_gemm<float, 8, 8, 3, int8_t>(xn, st, px, pwd, pacc, m, N, k, 144, 16,
+                                      SeArgs{}, 0, psd);
+  } else {
+    const int target = hc_env_int("VLLM_RDNA_HC_DOWN_TARGET", 72);
+    const int forced = hc_env_int("VLLM_RDNA_HC_DOWN_SPLITS", 0);
+    down_gemm<float, 16, 8, 7, int8_t>(xn, st, px, pwd, pacc, m, N, k, target,
+                                       std::max(16, forced), SeArgs{}, forced,
+                                       psd);
+  }
+  dispatch_up_mix<float, int8_t>(
+      st, pacc, N, pwu, px, reinterpret_cast<half*>(out.mutable_data_ptr()),
+      reinterpret_cast<half*>(inj.mutable_data_ptr()), n_inj, m, H, (int)R,
+      psu);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return {out, inj};
+}
+
+// Shared-expert gate_up W8A16 tile (1 <= M <= 64): exact fp16 activations,
+// int8 gate_up weights, fp16 w_gate.
+std::tuple<at::Tensor, at::Tensor> rdna_se_gate_up_tile_i8(
+    const at::Tensor& x, const at::Tensor& w_i8, const at::Tensor& scale,
+    const at::Tensor& w_gate) {
+  TORCH_CHECK(x.dim() == 2 && w_i8.dim() == 2 && x.scalar_type() == at::kHalf &&
+                  w_i8.scalar_type() == at::kChar &&
+                  scale.scalar_type() == at::kHalf &&
+                  w_gate.scalar_type() == at::kHalf && x.is_contiguous() &&
+                  w_i8.is_contiguous() && scale.is_contiguous() &&
+                  w_gate.is_contiguous() && x.size(1) == w_i8.size(1) &&
+                  scale.numel() == w_i8.size(0) && w_gate.numel() == x.size(1),
+              "rdna_se_gate_up_tile_i8: x fp16 [M, K], w_i8 int8 [2I, K], "
+              "scale fp16 [2I], w_gate fp16 [K] must be contiguous");
+  const int64_t M = x.size(0), K = x.size(1), I = w_i8.size(0) / 2;
+  TORCH_CHECK(
+      M <= 64 && K % kKT == 0 && K >= kKT && w_i8.size(0) % 32 == 0 &&
+          I / 16 + 1 <= kHcTickets &&
+          reinterpret_cast<uintptr_t>(x.const_data_ptr()) % 16 == 0 &&
+          reinterpret_cast<uintptr_t>(w_i8.const_data_ptr()) % 16 == 0 &&
+          reinterpret_cast<uintptr_t>(w_gate.const_data_ptr()) % 16 == 0,
+      "rdna_se_gate_up_tile_i8: M <= 64, K % 32 == 0, I % 16 == 0, 16-byte "
+      "aligned operands");
+  const at::cuda::OptionalCUDAGuard guard(x.device());
+  auto act = at::empty({M, I}, x.options());
+  auto gate = at::empty({M}, x.options().dtype(at::kFloat));
+  if (M == 0) return {act, gate};
+  const SeArgs se{reinterpret_cast<const half*>(w_gate.const_data_ptr()),
+                  reinterpret_cast<half*>(act.mutable_data_ptr()),
+                  gate.mutable_data_ptr<float>(), (int)I};
+  se_gate_up_gemm<int8_t>(
+      x, at::cuda::getCurrentCUDAStream(),
+      reinterpret_cast<const half*>(x.const_data_ptr()),
+      w_i8.const_data_ptr<int8_t>(), se, (int)M, (int)K,
+      reinterpret_cast<const half*>(scale.const_data_ptr()));
+  return {act, gate};
+}
+
+// Shared-expert down W8A16 tile (1 <= M <= 64): gate[m] * (act[m] @ (w*s)^T).
+at::Tensor rdna_se_down_tile_i8(const at::Tensor& act, const at::Tensor& w_i8,
+                                const at::Tensor& scale,
+                                const at::Tensor& gate) {
+  TORCH_CHECK(act.dim() == 2 && w_i8.dim() == 2 &&
+                  act.scalar_type() == at::kHalf &&
+                  w_i8.scalar_type() == at::kChar &&
+                  scale.scalar_type() == at::kHalf &&
+                  gate.scalar_type() == at::kFloat && act.is_contiguous() &&
+                  w_i8.is_contiguous() && scale.is_contiguous() &&
+                  gate.is_contiguous() && act.size(1) == w_i8.size(1) &&
+                  scale.numel() == w_i8.size(0) && gate.numel() == act.size(0),
+              "rdna_se_down_tile_i8: act fp16 [M, I], w_i8 int8 [H, I], "
+              "scale fp16 [H], gate fp32 [M] must be contiguous");
+  const int64_t M = act.size(0), I = act.size(1), H = w_i8.size(0);
+  TORCH_CHECK(M <= 64 && I % kKT == 0 && I >= kKT && H % 4 == 0 &&
+                  reinterpret_cast<uintptr_t>(act.const_data_ptr()) % 16 == 0 &&
+                  reinterpret_cast<uintptr_t>(w_i8.const_data_ptr()) % 16 == 0,
+              "rdna_se_down_tile_i8: M <= 64, I % 32 == 0, H % 4 == 0, "
+              "16-byte aligned operands");
+  const at::cuda::OptionalCUDAGuard guard(act.device());
+  auto out = at::empty({M, H}, act.options());
+  if (M == 0) return out;
+  SeArgs se{};
+  se.row_scale = gate.const_data_ptr<float>();
+  const cudaStream_t st = at::cuda::getCurrentCUDAStream();
+  const half* pa = reinterpret_cast<const half*>(act.const_data_ptr());
+  const int8_t* pw = w_i8.const_data_ptr<int8_t>();
+  const half* ps = reinterpret_cast<const half*>(scale.const_data_ptr());
+  half* po = reinterpret_cast<half*>(out.mutable_data_ptr());
+  if (M <= 32) {
+    down_gemm<half, 8, 4, 3, int8_t>(act, st, pa, pw, po, (int)M, (int)H,
+                                     (int)I, 54, 1, se, 0, ps);
+  } else if (M <= 40) {
+    down_gemm<half, 10, 4, 3, int8_t>(act, st, pa, pw, po, (int)M, (int)H,
+                                      (int)I, 54, 1, se, 0, ps);
+  } else {
+    down_gemm<half, 8, 8, 3, int8_t>(act, st, pa, pw, po, (int)M, (int)H,
+                                     (int)I, 54, 1, se, 0, ps);
+  }
   return out;
 }

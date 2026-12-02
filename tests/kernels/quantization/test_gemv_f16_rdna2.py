@@ -62,3 +62,56 @@ def test_gemv_i8_rdna2_matches_linear(M, N, K, with_bias):
         ref = ref + bias.float()
     assert out.shape == (M, N) and out.dtype == torch.float16
     torch.testing.assert_close(out.float(), ref, atol=2e-2, rtol=1e-2)
+
+
+@pytest.mark.skipif(
+    not (
+        on_gfx10x()
+        and hasattr(torch.ops, "_rocm_C")
+        and hasattr(torch.ops._rocm_C, "rdna_gemm_w8a16_smallm")
+    ),
+    reason="Requires gfx10x with rdna_gemm_w8a16_smallm",
+)
+@pytest.mark.parametrize("M", [1, 10, 13, 20, 30, 32, 33, 40, 48, 64])
+@pytest.mark.parametrize("N, K", [(512, 2560), (300, 1024), (2560, 1024), (4096, 2560)])
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_rdna_gemm_w8a16_smallm_matches_linear(M, N, K, with_bias):
+    torch.manual_seed(100 + M + N)
+    x = torch.randn(M, K, dtype=torch.half, device="cuda") * 0.1
+    w_i8 = torch.randint(-127, 127, (N, K), dtype=torch.int8, device="cuda")
+    scale = (torch.rand(N, dtype=torch.half, device="cuda") + 0.1) * 0.01
+    bias = torch.randn(N, dtype=torch.half, device="cuda") * 0.1 if with_bias else None
+    out = torch.ops._rocm_C.rdna_gemm_w8a16_smallm(x, w_i8, scale, bias)
+    ref = (x.float() @ w_i8.float().T) * scale.float()
+    if bias is not None:
+        ref = ref + bias.float()
+    assert out.shape == (M, N) and out.dtype == torch.float16
+    torch.testing.assert_close(out.float(), ref, atol=2e-2, rtol=1e-2)
+
+
+@pytest.mark.skipif(
+    not (
+        on_gfx10x()
+        and hasattr(torch.ops, "_rocm_C")
+        and hasattr(torch.ops._rocm_C, "rdna_gemm_w8a16_smallm")
+    ),
+    reason="Requires gfx10x with rdna_gemm_w8a16_smallm",
+)
+@pytest.mark.parametrize("M", [30, 40])
+def test_rdna_gemm_w8a16_smallm_lm_head_and_cudagraph(M):
+    torch.manual_seed(77 + M)
+    N, K = 62080, 2560
+    x = torch.randn(M, K, dtype=torch.half, device="cuda") * 0.1
+    w_i8 = torch.randint(-127, 127, (N, K), dtype=torch.int8, device="cuda")
+    scale = (torch.rand(N, dtype=torch.half, device="cuda") + 0.1) * 0.01
+    ref_eager = torch.ops._rocm_C.rdna_gemm_w8a16_smallm(x, w_i8, scale, None)
+    ref = (x.float() @ w_i8.float().T) * scale.float()
+    torch.testing.assert_close(ref_eager.float(), ref, atol=2e-2, rtol=1e-2)
+
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        out_g = torch.ops._rocm_C.rdna_gemm_w8a16_smallm(x, w_i8, scale, None)
+    x.copy_(torch.randn_like(x) * 0.1)
+    g.replay()
+    ref2 = torch.ops._rocm_C.rdna_gemm_w8a16_smallm(x.clone(), w_i8, scale, None)
+    assert torch.equal(out_g, ref2)
