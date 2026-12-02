@@ -48,6 +48,15 @@ def _rope_args(positions: torch.Tensor, parameters: dict, device: torch.device):
     )
 
 
+def _compute_logits_budget(max_logits_mb: int) -> int:
+    # indexpool_expand_groups_rdna2 allocates int64 keys (8 B) + topk scratch
+    # (~8 B) alongside fp32 logits (4 B) = ~20 B per scored (row, group) entry.
+    return max(
+        POOL_PAGE_SIZE * 1024,
+        int(max_logits_mb) * 1024 * 1024 // 20,
+    )
+
+
 class FlashCompressedIndexer(nn.Module):
     def __init__(self, vllm_config, config, topk_indices_buffer, prefix):
         super().__init__()
@@ -62,7 +71,9 @@ class FlashCompressedIndexer(nn.Module):
         self.eps = config.rms_norm_eps
         self.topk_indices_buffer = topk_indices_buffer
         self.max_model_len = vllm_config.model_config.max_model_len
-        self.logits_budget = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024 // 4
+        self.logits_budget = _compute_logits_budget(
+            envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB
+        )
         for name, input_size, output_size in (
             ("query_projection", config.q_lora_rank, self.num_heads * INDEX_DIM),
             ("head_weight_projection", config.hidden_size, self.num_heads),
@@ -253,4 +264,5 @@ class FlashCompressedIndexer(nn.Module):
                 self.ratio,
                 output[begin:end],
             )
+            del logits
         return output

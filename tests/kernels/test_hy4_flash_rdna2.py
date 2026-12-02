@@ -1180,3 +1180,19 @@ def test_rdna_all_reduce_chunk_all_bit_exact():
     # Chunked slices must be element-for-element identical to small unchunked calls.
     small = ar.all_reduce(x[:1])
     assert torch.equal(out[:1], small)
+
+
+def test_indexpool_logits_budget_bounds_expand_peak():
+    from vllm.models.hy_v4_flash.amd.compressed_indexer import (
+        POOL_PAGE_SIZE,
+        _compute_logits_budget,
+    )
+    from vllm.utils.math_utils import cdiv
+
+    for max_mb in (128, 512):
+        budget = _compute_logits_budget(max_mb)
+        assert budget <= max_mb * 1024 * 1024 // 20
+        width_256k = cdiv(262144, 4 * POOL_PAGE_SIZE) * POOL_PAGE_SIZE
+        chunk = max(1, budget // width_256k)
+        assert chunk >= 1
+        assert chunk * width_256k * 20 <= max(max_mb * 1024 * 1024, width_256k * 20)
