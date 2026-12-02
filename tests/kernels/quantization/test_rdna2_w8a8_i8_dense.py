@@ -400,7 +400,7 @@ def test_se_prefill_w8a8_shift_and_cudagraph() -> None:
         )
     x_buf.copy_(x)
     graph.replay()
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     assert torch.equal(out_buf, eager)
 
 
@@ -538,7 +538,7 @@ def test_hc_down_up_mix_prefill_i8_cudagraph() -> None:
     a_sc_buf.copy_(a_sc)
     a_base_buf.copy_(a_base)
     graph.replay()
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     assert torch.equal(out_buf, eager)
     assert torch.equal(inj_buf, inj_eager)
 

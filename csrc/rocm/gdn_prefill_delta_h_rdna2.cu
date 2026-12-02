@@ -1094,14 +1094,20 @@ void gdn_prefill_delta_h_rdna2(torch::Tensor k, torch::Tensor u,
       varlen ? cu_seqlens->data_ptr<int>() : nullptr,                     \
       varlen ? chunk_offsets->data_ptr<int>() : nullptr, T, H, Hg, N, B,  \
       NT_total, store_final ? 1 : 0
-#define GDN_PREFILL_PIPE(ST, BVN, KP, H0PTR, HTPTR)   \
-  gdn_prefill_delta_h_pipe_kernel<ST, BVN, KP>        \
-      <<<dim3(V / BVN, N * H), BVN * 8, 0, stream>>>( \
-          GDN_PREFILL_ARGS(H0PTR, HTPTR))
-#define GDN_PREFILL_PIPE32(ST, BVN, SBT, H0PTR, HTPTR) \
-  gdn_prefill_delta_h_pipe32_kernel<ST, BVN, SBT>      \
-      <<<dim3(V / BVN, N * H), BVN * 8, 0, stream>>>(  \
-          GDN_PREFILL_ARGS(H0PTR, HTPTR))
+#define GDN_PREFILL_PIPE(ST, BVN, KP, H0PTR, HTPTR)     \
+  do {                                                  \
+    gdn_prefill_delta_h_pipe_kernel<ST, BVN, KP>        \
+        <<<dim3(V / BVN, N * H), BVN * 8, 0, stream>>>( \
+            GDN_PREFILL_ARGS(H0PTR, HTPTR));            \
+    C10_CUDA_KERNEL_LAUNCH_CHECK();                     \
+  } while (0)
+#define GDN_PREFILL_PIPE32(ST, BVN, SBT, H0PTR, HTPTR)  \
+  do {                                                  \
+    gdn_prefill_delta_h_pipe32_kernel<ST, BVN, SBT>     \
+        <<<dim3(V / BVN, N * H), BVN * 8, 0, stream>>>( \
+            GDN_PREFILL_ARGS(H0PTR, HTPTR));            \
+    C10_CUDA_KERNEL_LAUNCH_CHECK();                     \
+  } while (0)
 #define GDN_PREFILL_LAUNCH(ST, H0PTR, HTPTR)         \
   do {                                               \
     if (variant == 6) {                              \
@@ -1120,6 +1126,7 @@ void gdn_prefill_delta_h_rdna2(torch::Tensor k, torch::Tensor u,
       gdn_prefill_delta_h_packed_kernel<ST>          \
           <<<grid, GDN_THREADS, kSmem, stream>>>(    \
               GDN_PREFILL_ARGS(H0PTR, HTPTR));       \
+      C10_CUDA_KERNEL_LAUNCH_CHECK();                \
     }                                                \
   } while (0)
   if (state_ty == at::kHalf) {
@@ -1139,7 +1146,6 @@ void gdn_prefill_delta_h_rdna2(torch::Tensor k, torch::Tensor u,
 #undef GDN_PREFILL_PIPE32
 #undef GDN_PREFILL_PIPE
 #undef GDN_PREFILL_ARGS
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void gdn_prefill_delta_h_inplace_rdna2(
@@ -1245,12 +1251,20 @@ void gdn_prefill_delta_h_inplace_rdna2(
       reinterpret_cast<__half*>(v_new.data_ptr()), cu_seqlens.data_ptr<int>(), \
       chunk_offsets.data_ptr<int>(), T, H, Hg, N, B, NT_total, 1,              \
       idx_i32.data_ptr<int32_t>(), init_ptr, state_stride_0, num_state_slots
-#define GDN_INPLACE_PIPE(ST, BVN, KP, SPTR)          \
-  gdn_prefill_delta_h_pipe_kernel<ST, BVN, KP, true> \
-      <<<dim3(V / BVN, N * H), BVN * 8, 0, stream>>>(GDN_INPLACE_ARGS(SPTR))
-#define GDN_INPLACE_PIPE32(ST, BVN, SBT, SPTR)          \
-  gdn_prefill_delta_h_pipe32_kernel<ST, BVN, SBT, true> \
-      <<<dim3(V / BVN, N * H), BVN * 8, 0, stream>>>(GDN_INPLACE_ARGS(SPTR))
+#define GDN_INPLACE_PIPE(ST, BVN, KP, SPTR)             \
+  do {                                                  \
+    gdn_prefill_delta_h_pipe_kernel<ST, BVN, KP, true>  \
+        <<<dim3(V / BVN, N * H), BVN * 8, 0, stream>>>( \
+            GDN_INPLACE_ARGS(SPTR));                    \
+    C10_CUDA_KERNEL_LAUNCH_CHECK();                     \
+  } while (0)
+#define GDN_INPLACE_PIPE32(ST, BVN, SBT, SPTR)            \
+  do {                                                    \
+    gdn_prefill_delta_h_pipe32_kernel<ST, BVN, SBT, true> \
+        <<<dim3(V / BVN, N * H), BVN * 8, 0, stream>>>(   \
+            GDN_INPLACE_ARGS(SPTR));                      \
+    C10_CUDA_KERNEL_LAUNCH_CHECK();                       \
+  } while (0)
 #define GDN_INPLACE_LAUNCH(ST, SPTR)                                      \
   do {                                                                    \
     if (variant == 6) {                                                   \
@@ -1268,6 +1282,7 @@ void gdn_prefill_delta_h_inplace_rdna2(
     } else {                                                              \
       gdn_prefill_delta_h_packed_kernel<ST, true>                         \
           <<<grid, GDN_THREADS, kSmem, stream>>>(GDN_INPLACE_ARGS(SPTR)); \
+      C10_CUDA_KERNEL_LAUNCH_CHECK();                                     \
     }                                                                     \
   } while (0)
   if (state_ty == at::kHalf) {
@@ -1281,5 +1296,4 @@ void gdn_prefill_delta_h_inplace_rdna2(
 #undef GDN_INPLACE_PIPE32
 #undef GDN_INPLACE_PIPE
 #undef GDN_INPLACE_ARGS
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

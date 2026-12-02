@@ -1789,6 +1789,7 @@ void pack_logprobs_rdna2(torch::Tensor send_ids_ranks,
               reinterpret_cast<const LpT*>(src_logprobs.data_ptr()), src_lp_s,
               reinterpret_cast<const RankT*>(selected_token_ranks.data_ptr()),
               cu_ptr, max_num_logits_per_req, num_logprob_cols, num_src_cols);
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
     });
   };
   if (src_ids.scalar_type() == at::kLong) {
@@ -1802,7 +1803,6 @@ void pack_logprobs_rdna2(torch::Tensor send_ids_ranks,
     else
       launch.template operator()<int32_t, int32_t>();
   }
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void unpack_logprobs_rdna2(

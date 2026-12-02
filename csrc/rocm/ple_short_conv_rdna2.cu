@@ -1240,6 +1240,7 @@ void ple_gate_rdna2(torch::Tensor key, torch::Tensor value,
               reinterpret_cast<__half*>(gated.data_ptr()),
               reinterpret_cast<__half*>(normed.data_ptr()), key.stride(0),
               value.stride(0), (float)eps, H, HC);
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
     } else {
       ple_gate_kernel<__half><<<grid, (unsigned)threads, 0, stream.stream()>>>(
           reinterpret_cast<const __half*>(key.data_ptr()),
@@ -1250,6 +1251,7 @@ void ple_gate_rdna2(torch::Tensor key, torch::Tensor value,
           reinterpret_cast<__half*>(gated.data_ptr()),
           reinterpret_cast<__half*>(normed.data_ptr()), key.stride(0),
           value.stride(0), (float)eps, H, HC);
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
   } else {
     TORCH_CHECK(key.scalar_type() == at::kBFloat16,
@@ -1265,6 +1267,7 @@ void ple_gate_rdna2(torch::Tensor key, torch::Tensor value,
               reinterpret_cast<__hip_bfloat16*>(gated.data_ptr()),
               reinterpret_cast<__hip_bfloat16*>(normed.data_ptr()),
               key.stride(0), value.stride(0), (float)eps, H, HC);
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
     } else {
       ple_gate_kernel<__hip_bfloat16>
           <<<grid, (unsigned)threads, 0, stream.stream()>>>(
@@ -1276,9 +1279,9 @@ void ple_gate_rdna2(torch::Tensor key, torch::Tensor value,
               reinterpret_cast<__hip_bfloat16*>(gated.data_ptr()),
               reinterpret_cast<__hip_bfloat16*>(normed.data_ptr()),
               key.stride(0), value.stride(0), (float)eps, H, HC);
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
   }
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void ple_conv_rdna2(torch::Tensor inputs, torch::Tensor residual,
@@ -1412,6 +1415,7 @@ void ple_conv_rdna2(torch::Tensor inputs, torch::Tensor residual,
                 has_init_stride, token_idx_ptr, token_idx_is_i64, num_reqs,
                 state_idx_stride, state_bs, state_ws, C, state_len,
                 (int32_t)dilation, K, eff_spec_qlen, null_state_id);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
       } else if (mode_id == 1) {
         ple_conv_fwd_vec8_kernel<T, 1>
             <<<fwd_grid, kThreads, 0, stream.stream()>>>(
@@ -1420,6 +1424,7 @@ void ple_conv_rdna2(torch::Tensor inputs, torch::Tensor residual,
                 has_init_stride, token_idx_ptr, token_idx_is_i64, num_reqs,
                 state_idx_stride, state_bs, state_ws, C, state_len,
                 (int32_t)dilation, K, eff_spec_qlen, null_state_id);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
         if (num_reqs > 0) {
           ple_conv_writeback_vec8_kernel<T, 1>
               <<<wb_grid, kThreads, 0, stream.stream()>>>(
@@ -1428,6 +1433,7 @@ void ple_conv_rdna2(torch::Tensor inputs, torch::Tensor residual,
                   token_idx_ptr, token_idx_is_i64, state_idx_stride, state_bs,
                   state_ws, C, state_len, eff_spec_qlen, state_width,
                   null_state_id);
+          C10_CUDA_KERNEL_LAUNCH_CHECK();
         }
       } else {
         ple_conv_fwd_vec8_kernel<T, 2>
@@ -1437,6 +1443,7 @@ void ple_conv_rdna2(torch::Tensor inputs, torch::Tensor residual,
                 has_init_stride, token_idx_ptr, token_idx_is_i64, num_reqs,
                 state_idx_stride, state_bs, state_ws, C, state_len,
                 (int32_t)dilation, K, eff_spec_qlen, null_state_id);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
         if (num_reqs > 0) {
           ple_conv_writeback_vec8_kernel<T, 2>
               <<<wb_grid, kThreads, 0, stream.stream()>>>(
@@ -1445,6 +1452,7 @@ void ple_conv_rdna2(torch::Tensor inputs, torch::Tensor residual,
                   token_idx_ptr, token_idx_is_i64, state_idx_stride, state_bs,
                   state_ws, C, state_len, eff_spec_qlen, state_width,
                   null_state_id);
+          C10_CUDA_KERNEL_LAUNCH_CHECK();
         }
       }
       return;
@@ -1456,6 +1464,7 @@ void ple_conv_rdna2(torch::Tensor inputs, torch::Tensor residual,
           token_idx_ptr, token_idx_is_i64, num_reqs, state_idx_stride, state_bs,
           state_ws, state_cs, C, state_len, (int32_t)dilation, K, eff_spec_qlen,
           null_state_id);
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
     } else if (mode_id == 1) {
       ple_conv_fwd_kernel<T, 1><<<fwd_grid, kThreads, 0, stream.stream()>>>(
           x_p, st_p, w_p, res_p, out_p, state_indices.data_ptr(),
@@ -1463,6 +1472,7 @@ void ple_conv_rdna2(torch::Tensor inputs, torch::Tensor residual,
           token_idx_ptr, token_idx_is_i64, num_reqs, state_idx_stride, state_bs,
           state_ws, state_cs, C, state_len, (int32_t)dilation, K, eff_spec_qlen,
           null_state_id);
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
       if (num_reqs > 0) {
         ple_conv_writeback_kernel<T, 1>
             <<<wb_grid, kThreads, 0, stream.stream()>>>(
@@ -1471,6 +1481,7 @@ void ple_conv_rdna2(torch::Tensor inputs, torch::Tensor residual,
                 token_idx_is_i64, state_idx_stride, state_bs, state_ws,
                 state_cs, C, state_len, eff_spec_qlen, state_width,
                 null_state_id);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
       }
     } else {
       ple_conv_fwd_kernel<T, 2><<<fwd_grid, kThreads, 0, stream.stream()>>>(
@@ -1479,6 +1490,7 @@ void ple_conv_rdna2(torch::Tensor inputs, torch::Tensor residual,
           token_idx_ptr, token_idx_is_i64, num_reqs, state_idx_stride, state_bs,
           state_ws, state_cs, C, state_len, (int32_t)dilation, K, eff_spec_qlen,
           null_state_id);
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
       if (num_reqs > 0) {
         ple_conv_writeback_kernel<T, 2>
             <<<wb_grid, kThreads, 0, stream.stream()>>>(
@@ -1487,6 +1499,7 @@ void ple_conv_rdna2(torch::Tensor inputs, torch::Tensor residual,
                 token_idx_is_i64, state_idx_stride, state_bs, state_ws,
                 state_cs, C, state_len, eff_spec_qlen, state_width,
                 null_state_id);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
       }
     }
   };
@@ -1498,5 +1511,4 @@ void ple_conv_rdna2(torch::Tensor inputs, torch::Tensor residual,
                 "ple_conv_rdna2: only fp16/bf16 supported");
     dispatch_mode(__hip_bfloat16{});
   }
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

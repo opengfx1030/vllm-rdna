@@ -1027,11 +1027,13 @@ void gather_initial_states_rdna2(torch::Tensor state, torch::Tensor indices,
           <<<grid, kThreads, 0, stream.stream()>>>(
               state_ptr, idx_ptr, has_ptr, out_ptr, stride_state_bytes,
               indices.stride(0), has_initial_state.stride(0), row_bytes, batch);
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
     } else {
       gather_initial_states_bytes_kernel<int32_t, false>
           <<<grid, kThreads, 0, stream.stream()>>>(
               state_ptr, idx_ptr, has_ptr, out_ptr, stride_state_bytes,
               indices.stride(0), has_initial_state.stride(0), row_bytes, batch);
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
   } else {
     const auto* idx_ptr = indices.data_ptr<int64_t>();
@@ -1040,14 +1042,15 @@ void gather_initial_states_rdna2(torch::Tensor state, torch::Tensor indices,
           <<<grid, kThreads, 0, stream.stream()>>>(
               state_ptr, idx_ptr, has_ptr, out_ptr, stride_state_bytes,
               indices.stride(0), has_initial_state.stride(0), row_bytes, batch);
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
     } else {
       gather_initial_states_bytes_kernel<int64_t, false>
           <<<grid, kThreads, 0, stream.stream()>>>(
               state_ptr, idx_ptr, has_ptr, out_ptr, stride_state_bytes,
               indices.stride(0), has_initial_state.stride(0), row_bytes, batch);
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
   }
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void scatter_states_rdna2(torch::Tensor state, torch::Tensor src,
@@ -1094,11 +1097,13 @@ void scatter_states_rdna2(torch::Tensor state, torch::Tensor src,
             <<<grid, kThreads, 0, stream.stream()>>>(
                 state_ptr, src_ptr, idx_ptr, stride_state_bytes,
                 stride_src_bytes, indices.stride(0), row_bytes, batch);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
       } else {
         scatter_states_bytes_kernel<int32_t, false>
             <<<grid, kThreads, 0, stream.stream()>>>(
                 state_ptr, src_ptr, idx_ptr, stride_state_bytes,
                 stride_src_bytes, indices.stride(0), row_bytes, batch);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
       }
     } else {
       const auto* idx_ptr = indices.data_ptr<int64_t>();
@@ -1107,14 +1112,15 @@ void scatter_states_rdna2(torch::Tensor state, torch::Tensor src,
             <<<grid, kThreads, 0, stream.stream()>>>(
                 state_ptr, src_ptr, idx_ptr, stride_state_bytes,
                 stride_src_bytes, indices.stride(0), row_bytes, batch);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
       } else {
         scatter_states_bytes_kernel<int64_t, false>
             <<<grid, kThreads, 0, stream.stream()>>>(
                 state_ptr, src_ptr, idx_ptr, stride_state_bytes,
                 stride_src_bytes, indices.stride(0), row_bytes, batch);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
       }
     }
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
     return;
   }
 
@@ -1136,16 +1142,17 @@ void scatter_states_rdna2(torch::Tensor state, torch::Tensor src,
                         state.data_ptr<DstT>(), src.data_ptr<SrcT>(),
                         indices.data_ptr<int32_t>(), state.stride(0),
                         src.stride(0), indices.stride(0), row_size, batch);
+                C10_CUDA_KERNEL_LAUNCH_CHECK();
               } else {
                 scatter_states_cast_kernel<DstT, SrcT, int64_t>
                     <<<grid, kThreads, 0, stream.stream()>>>(
                         state.data_ptr<DstT>(), src.data_ptr<SrcT>(),
                         indices.data_ptr<int64_t>(), state.stride(0),
                         src.stride(0), indices.stride(0), row_size, batch);
+                C10_CUDA_KERNEL_LAUNCH_CHECK();
               }
             });
       });
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void mamba_align_block_table_rdna2(torch::Tensor out, torch::Tensor block_table,
@@ -1176,6 +1183,7 @@ void mamba_align_block_table_rdna2(torch::Tensor out, torch::Tensor block_table,
               out_p, bt_p, block_table.stride(0), block_table.stride(1),
               seq_lens.data_ptr<int32_t>(), seq_lens.stride(0), block_size,
               n_out, num_reqs);
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
     } else {
       TORCH_CHECK(seq_lens.scalar_type() == at::kLong,
                   "mamba_align_block_table_rdna2: seq_lens must be int32/64");
@@ -1184,6 +1192,7 @@ void mamba_align_block_table_rdna2(torch::Tensor out, torch::Tensor block_table,
               out_p, bt_p, block_table.stride(0), block_table.stride(1),
               seq_lens.data_ptr<int64_t>(), seq_lens.stride(0), block_size,
               n_out, num_reqs);
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
   };
   if (out.scalar_type() == at::kInt) {
@@ -1193,5 +1202,4 @@ void mamba_align_block_table_rdna2(torch::Tensor out, torch::Tensor block_table,
                 "mamba_align_block_table_rdna2: block_table must be int32/64");
     launch_with_seq(out.data_ptr<int64_t>(), block_table.data_ptr<int64_t>());
   }
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

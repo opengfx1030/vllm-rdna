@@ -860,25 +860,29 @@ void gdn_prefill_conv_prep_rdna2(
   auto stream = at::cuda::getCurrentCUDAStream();
   dim3 grid((unsigned int)(2 * H + HV), (unsigned int)NT);
 
-#define CONV_PREP_LAUNCH(AT, DT, APTR, DPTR)                                   \
-  gdn_prefill_conv_prep_rdna2_kernel<AT, DT>                                   \
-      <<<grid, PREP_THREADS, 0, stream>>>(                                     \
-          reinterpret_cast<const __half*>(x.data_ptr()),                       \
-          reinterpret_cast<const __half*>(conv_weight.data_ptr()), conv_b_ptr, \
-          reinterpret_cast<__half*>(conv_state.data_ptr()),                    \
-          reinterpret_cast<const __half*>(a.data_ptr()),                       \
-          reinterpret_cast<const __half*>(b.data_ptr()), APTR, DPTR,           \
-          reinterpret_cast<__half*>(q.data_ptr()),                             \
-          reinterpret_cast<__half*>(k_out.data_ptr()),                         \
-          reinterpret_cast<__half*>(v.data_ptr()), g_cumsum.data_ptr<float>(), \
-          beta.data_ptr<float>(), x.stride(0), a.stride(0), b.stride(0),       \
-          q.stride(0), k_out.stride(0), v.stride(0), stride_istate_seq,        \
-          stride_istate_dim, stride_istate_tok, cache_indices.stride(0),       \
-          static_cast<int>(conv_state.size(0)), H, HV,                         \
-          cu_seqlens.data_ptr<int>(), chunk_indices.data_ptr<int>(),           \
-          cache_indices.data_ptr<int32_t>(), has_init_ptr, silu_activation,    \
-          static_cast<int>(null_block_id), static_cast<int>(pad_slot_id),      \
-          has_null_block, vec_state)
+#define CONV_PREP_LAUNCH(AT, DT, APTR, DPTR)                                  \
+  do {                                                                        \
+    gdn_prefill_conv_prep_rdna2_kernel<AT, DT>                                \
+        <<<grid, PREP_THREADS, 0, stream>>>(                                  \
+            reinterpret_cast<const __half*>(x.data_ptr()),                    \
+            reinterpret_cast<const __half*>(conv_weight.data_ptr()),          \
+            conv_b_ptr, reinterpret_cast<__half*>(conv_state.data_ptr()),     \
+            reinterpret_cast<const __half*>(a.data_ptr()),                    \
+            reinterpret_cast<const __half*>(b.data_ptr()), APTR, DPTR,        \
+            reinterpret_cast<__half*>(q.data_ptr()),                          \
+            reinterpret_cast<__half*>(k_out.data_ptr()),                      \
+            reinterpret_cast<__half*>(v.data_ptr()),                          \
+            g_cumsum.data_ptr<float>(), beta.data_ptr<float>(), x.stride(0),  \
+            a.stride(0), b.stride(0), q.stride(0), k_out.stride(0),           \
+            v.stride(0), stride_istate_seq, stride_istate_dim,                \
+            stride_istate_tok, cache_indices.stride(0),                       \
+            static_cast<int>(conv_state.size(0)), H, HV,                      \
+            cu_seqlens.data_ptr<int>(), chunk_indices.data_ptr<int>(),        \
+            cache_indices.data_ptr<int32_t>(), has_init_ptr, silu_activation, \
+            static_cast<int>(null_block_id), static_cast<int>(pad_slot_id),   \
+            has_null_block, vec_state);                                       \
+    C10_CUDA_KERNEL_LAUNCH_CHECK();                                           \
+  } while (0)
 
   if (a_ty == at::kFloat && d_ty == at::kFloat) {
     CONV_PREP_LAUNCH(float, float, A_log.data_ptr<float>(),
@@ -896,5 +900,4 @@ void gdn_prefill_conv_prep_rdna2(
                      reinterpret_cast<const __half*>(dt_bias.data_ptr()));
   }
 #undef CONV_PREP_LAUNCH
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

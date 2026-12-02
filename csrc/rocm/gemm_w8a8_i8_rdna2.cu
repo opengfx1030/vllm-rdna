@@ -1505,12 +1505,14 @@ static inline void launch_hc_up_mix_prefill_i8(
     hc_up_mix_prefill_i8_k<4, 64><<<grid, dim3(256), 0, stream>>>(
         lora_i8, lora_scale, lora_base, w_up_i8, w_colsum, w_up_scale, bias, xn,
         out, static_cast<int>(M), static_cast<int>(H), static_cast<int>(R));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
   } else {
     const dim3 grid(static_cast<unsigned>(H / 32),
                     static_cast<unsigned>((M + 127) / 128));
     hc_up_mix_prefill_i8_k<8, 32><<<grid, dim3(256), 0, stream>>>(
         lora_i8, lora_scale, lora_base, w_up_i8, w_colsum, w_up_scale, bias, xn,
         out, static_cast<int>(M), static_cast<int>(H), static_cast<int>(R));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
 }
 
@@ -2688,20 +2690,22 @@ at::Tensor se_prefill_w8a8_rdna2(const at::Tensor& x, const at::Tensor& w1_i8,
               part, x_sc, w1_abase, cs1_ptr, s1_ptr, b1_ptr, z2_ptr,
               act_i8.data_ptr<int8_t>(), act_sc, act_base, static_cast<int>(M),
               static_cast<int>(I), k_splits, asym2);
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
     } else if (I <= 1024) {
       se_splitk_silu_mul_quant_i8_k<4>
           <<<dim3(static_cast<unsigned>(M)), dim3(256), 0, stream>>>(
               part, x_sc, w1_abase, cs1_ptr, s1_ptr, b1_ptr, z2_ptr,
               act_i8.data_ptr<int8_t>(), act_sc, act_base, static_cast<int>(M),
               static_cast<int>(I), k_splits, asym2);
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
     } else {
       se_splitk_silu_mul_quant_i8_k<0>
           <<<dim3(static_cast<unsigned>(M)), dim3(256), 0, stream>>>(
               part, x_sc, w1_abase, cs1_ptr, s1_ptr, b1_ptr, z2_ptr,
               act_i8.data_ptr<int8_t>(), act_sc, act_base, static_cast<int>(M),
               static_cast<int>(I), k_splits, asym2);
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
   } else {
     torch::Tensor gu = at::empty({M, N1}, x_c.options());
     _Float16* gu_ptr = reinterpret_cast<_Float16*>(gu.data_ptr());
@@ -2821,6 +2825,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> gdn_gated_rms_norm_quant_rdna2(
             static_cast<int>(M), static_cast<int>(HV), z_tok_stride,
             static_cast<float>(eps), static_cast<int>(act_is_sigmoid), asym,
             vec_z);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
   } else if (HV <= 64) {
     gdn_gated_rms_norm_quant_k<4>
         <<<dim3(static_cast<unsigned>(M)), dim3(256), 0, stream>>>(
@@ -2829,6 +2834,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> gdn_gated_rms_norm_quant_rdna2(
             static_cast<int>(M), static_cast<int>(HV), z_tok_stride,
             static_cast<float>(eps), static_cast<int>(act_is_sigmoid), asym,
             vec_z);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
   } else {
     gdn_gated_rms_norm_quant_k<0>
         <<<dim3(static_cast<unsigned>(M)), dim3(256), 0, stream>>>(
@@ -2837,8 +2843,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> gdn_gated_rms_norm_quant_rdna2(
             static_cast<int>(M), static_cast<int>(HV), z_tok_stride,
             static_cast<float>(eps), static_cast<int>(act_is_sigmoid), asym,
             vec_z);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
   return {y_i8, y_scale, y_base};
 }
 
@@ -3076,26 +3082,29 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> qsa_gate_mul_quant_rdna2(
             x_ptr, g_ptr, shift_ptr, y_i8.data_ptr<int8_t>(),
             y_scale.data_ptr<float>(), y_base.data_ptr<float>(),
             static_cast<int>(M), static_cast<int>(K), asym);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
   } else if (nvec <= 256) {
     qsa_gate_mul_quant_k<1>
         <<<dim3(static_cast<unsigned>(M)), dim3(256), 0, stream>>>(
             x_ptr, g_ptr, shift_ptr, y_i8.data_ptr<int8_t>(),
             y_scale.data_ptr<float>(), y_base.data_ptr<float>(),
             static_cast<int>(M), static_cast<int>(K), asym);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
   } else if (nvec <= 512) {
     qsa_gate_mul_quant_k<2>
         <<<dim3(static_cast<unsigned>(M)), dim3(256), 0, stream>>>(
             x_ptr, g_ptr, shift_ptr, y_i8.data_ptr<int8_t>(),
             y_scale.data_ptr<float>(), y_base.data_ptr<float>(),
             static_cast<int>(M), static_cast<int>(K), asym);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
   } else {
     qsa_gate_mul_quant_k<0>
         <<<dim3(static_cast<unsigned>(M)), dim3(256), 0, stream>>>(
             x_ptr, g_ptr, shift_ptr, y_i8.data_ptr<int8_t>(),
             y_scale.data_ptr<float>(), y_base.data_ptr<float>(),
             static_cast<int>(M), static_cast<int>(K), asym);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
   return {y_i8, y_scale, y_base};
 }
 

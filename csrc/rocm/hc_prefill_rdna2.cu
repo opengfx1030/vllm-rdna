@@ -178,9 +178,8 @@ __global__ void __launch_bounds__(TY * 16)
           const int32_t v = q[j];
           Bs[b_j[i] * 8 + 2 * j][b_n[i]] =
               i8x2_to_h2((int8_t)(v & 0xff), (int8_t)((v >> 8) & 0xff));
-          Bs[b_j[i] * 8 + 2 * j + 1][b_n[i]] =
-              i8x2_to_h2((int8_t)((v >> 16) & 0xff),
-                         (int8_t)((v >> 24) & 0xff));
+          Bs[b_j[i] * 8 + 2 * j + 1][b_n[i]] = i8x2_to_h2(
+              (int8_t)((v >> 16) & 0xff), (int8_t)((v >> 24) & 0xff));
         }
       } else {
         const half2* hv = reinterpret_cast<const half2*>(&rb[i]);
@@ -252,7 +251,8 @@ __global__ void __launch_bounds__(TY * 16)
 #pragma unroll
     for (int c = 0; c < kHC; c++)
 #pragma unroll
-      for (int e = 0; e < HH; e++) wsc[c][e] = __half2float(w_scale[c * H + h + e]);
+      for (int e = 0; e < HH; e++)
+        wsc[c][e] = __half2float(w_scale[c * H + h + e]);
   }
 #pragma unroll
   for (int i = 0; i < TM; i++) {
@@ -466,9 +466,8 @@ __global__ void __launch_bounds__(TY * 16)
           const int32_t v = q[j];
           Bs[b_j[i] * 8 + 2 * j][b_n[i]] =
               i8x2_to_h2((int8_t)(v & 0xff), (int8_t)((v >> 8) & 0xff));
-          Bs[b_j[i] * 8 + 2 * j + 1][b_n[i]] =
-              i8x2_to_h2((int8_t)((v >> 16) & 0xff),
-                         (int8_t)((v >> 24) & 0xff));
+          Bs[b_j[i] * 8 + 2 * j + 1][b_n[i]] = i8x2_to_h2(
+              (int8_t)((v >> 16) & 0xff), (int8_t)((v >> 24) & 0xff));
         }
       } else {
         const half2* hv = reinterpret_cast<const half2*>(&rb[i]);
@@ -664,6 +663,7 @@ void launch_up_mix(cudaStream_t st, const TA* dai, int ld, const TW* w,
   const dim3 grid(H / BH, (M + BM - 1) / BM);
   hc_up_mix_prefill_k<TA, TY, TM, HH, TW><<<grid, TY * 16, 0, st>>>(
       dai, ld, w, xn, out, inj, n_inj, M, H, R, w_scale);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 template <typename TA, typename TW = half>
@@ -724,20 +724,22 @@ DownPlan plan_down(int M, int N, int K, int target_blocks, int max_splits,
 template <typename OutT, int TY, int TM, int NC, typename TW = half>
 void launch_down(cudaStream_t st, const DownPlan& p, const half* A, int lda,
                  const TW* B, int ldb, OutT* C, float* ws, int* tickets, int M,
-                 int N, int K, const SeArgs& se,
-                 const half* B_scale = nullptr, const half* bias = nullptr) {
-  gemm_tn_splitk_k<OutT, TY, TM, NC, false, TW><<<p.grid, TY * 16, 0, st>>>(
-      A, lda, B, ldb, C, ws, tickets, M, N, K, p.k_per_split, se, B_scale,
-      bias);
+                 int N, int K, const SeArgs& se, const half* B_scale = nullptr,
+                 const half* bias = nullptr) {
+  gemm_tn_splitk_k<OutT, TY, TM, NC, false, TW>
+      <<<p.grid, TY * 16, 0, st>>>(A, lda, B, ldb, C, ws, tickets, M, N, K,
+                                   p.k_per_split, se, B_scale, bias);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 template <int TY, int TM, int NC, typename TW = half>
 void launch_se(cudaStream_t st, const DownPlan& p, const half* x, const TW* w,
                const SeArgs& se, float* ws, int* tickets, int M, int N, int K,
                const half* B_scale = nullptr) {
-  gemm_tn_splitk_k<half, TY, TM, NC, true, TW><<<p.grid, TY * 16, 0, st>>>(
-      x, K, w, K, nullptr, ws, tickets, M, N, K, p.k_per_split, se, B_scale,
-      nullptr);
+  gemm_tn_splitk_k<half, TY, TM, NC, true, TW>
+      <<<p.grid, TY * 16, 0, st>>>(x, K, w, K, nullptr, ws, tickets, M, N, K,
+                                   p.k_per_split, se, B_scale, nullptr);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 // ---------------------------------------------------------------------------
@@ -1713,16 +1715,15 @@ std::tuple<at::Tensor, at::Tensor> rdna_se_gate_up_tile_i8(
 at::Tensor rdna_se_down_tile_i8(const at::Tensor& act, const at::Tensor& w_i8,
                                 const at::Tensor& scale,
                                 const at::Tensor& gate) {
-  TORCH_CHECK(act.dim() == 2 && w_i8.dim() == 2 &&
-                  act.scalar_type() == at::kHalf &&
-                  w_i8.scalar_type() == at::kChar &&
-                  scale.scalar_type() == at::kHalf &&
-                  gate.scalar_type() == at::kFloat && act.is_contiguous() &&
-                  w_i8.is_contiguous() && scale.is_contiguous() &&
-                  gate.is_contiguous() && act.size(1) == w_i8.size(1) &&
-                  scale.numel() == w_i8.size(0) && gate.numel() == act.size(0),
-              "rdna_se_down_tile_i8: act fp16 [M, I], w_i8 int8 [H, I], "
-              "scale fp16 [H], gate fp32 [M] must be contiguous");
+  TORCH_CHECK(
+      act.dim() == 2 && w_i8.dim() == 2 && act.scalar_type() == at::kHalf &&
+          w_i8.scalar_type() == at::kChar && scale.scalar_type() == at::kHalf &&
+          gate.scalar_type() == at::kFloat && act.is_contiguous() &&
+          w_i8.is_contiguous() && scale.is_contiguous() &&
+          gate.is_contiguous() && act.size(1) == w_i8.size(1) &&
+          scale.numel() == w_i8.size(0) && gate.numel() == act.size(0),
+      "rdna_se_down_tile_i8: act fp16 [M, I], w_i8 int8 [H, I], "
+      "scale fp16 [H], gate fp32 [M] must be contiguous");
   const int64_t M = act.size(0), I = act.size(1), H = w_i8.size(0);
   TORCH_CHECK(M <= 64 && I % kKT == 0 && I >= kKT && H % 4 == 0 &&
                   reinterpret_cast<uintptr_t>(act.const_data_ptr()) % 16 == 0 &&

@@ -351,13 +351,13 @@ Key controller behaviors:
   prefill, and 1-token-left running prompts trigger the mixed-step cap so
   `reverse` arrivals finish cleanly.
 - **Fit mode (`MixedStepController.fit_all_steps_default`).**
-  - **MoE (Flash-Next): mixed steps only.** Prefill-only steps (deep-context
+    - **MoE (Flash-Next): mixed steps only.** Prefill-only steps (deep-context
     chunks, prompt-logprob steps) carry high fixed cost that would push the fit
     above budget.
-  - **Dense (27B): all prefill-carrying steps.** Mixed-only drifted up on
+    - **Dense (27B): all prefill-carrying steps.** Mixed-only drifted up on
     deep-context mixed chunks (16k inject max gap 775–793 ms vs 394 ms with
     all-steps fit).
-  - The fit keeps the last 64 eligible observations, reduced to per-bucket
+    - The fit keeps the last 64 eligible observations, reduced to per-bucket
     medians over the last 8 samples per bucket, including the smallest
     selectable chunk so cold fits recover; negative intercepts refit through
     the origin.
@@ -459,7 +459,7 @@ upward cliff guard):
 | `c=6` `periodic:busy` (2 rep) | `96.0 ms` / `220 ms` / `512` | `97` / `220` / **`221 ms`** (`retain 0.89`, `jain 0.99`) | `2.31–2.39 s` |
 | `c=6` `reverse:16384` (2 rep) | `96.4 ms` / `220 ms` / `512` | `211` / `1659` / **`1659 ms`** (`min/dec 40`, `jain 0.99`) | `6.33 s` (`1.50×` solo) |
 
-   - Bulk cells (0-eviction cells): `1k/512 c=1` TTFT `0.32 s`, decode `111.6 tok/s`,
+- Bulk cells (0-eviction cells): `1k/512 c=1` TTFT `0.32 s`, decode `111.6 tok/s`,
      ITL `23.8 ms`; `16k/1k c=1` TTFT `4.33 s`, prefill `3,784 tok/s`, decode
      `111.0 tok/s`, ITL `24.2 ms`; `16k/1k c=8` prefill agg `2,401 tok/s`,
      decode `19.1 tok/s/req` (`101.5` agg), TTFT `23.74 s`, ITL med `104.6 ms`.
