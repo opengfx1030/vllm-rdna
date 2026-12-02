@@ -246,6 +246,7 @@ def test_arrivals_admitted_next_to_running_prefill():
     (long_req,) = create_requests(num_requests=1, num_tokens=16000, req_ids=["long"])
     scheduler.add_request(long_req)
     out = scheduler.schedule()
+    assert scheduler.should_drain_before_next_schedule(out)
     scheduler.update_from_output(out, _output(["long"], [[]]))
     arrivals = create_requests(
         num_requests=3, num_tokens=128, req_ids=["a0", "a1", "a2"]
@@ -253,10 +254,47 @@ def test_arrivals_admitted_next_to_running_prefill():
     for r in arrivals:
         scheduler.add_request(r)
     out = scheduler.schedule()
-    # Room was left for the three short prompts in the same step.
+    # Short arrivals are all admitted immediately in a compact step: the long
+    # running prefill yields so newcomers don't ride a 2048-token eager step.
     for rid in ("a0", "a1", "a2"):
         assert out.num_scheduled_tokens[rid] == 128
-    assert out.num_scheduled_tokens["long"] == 2048 - 3 * 128
+    assert out.num_scheduled_tokens.get("long", 0) == 0
+
+
+def test_long_arrivals_keep_full_budget_next_to_running_prefill():
+    scheduler = _scheduler_with_bound()
+    (long0,) = create_requests(num_requests=1, num_tokens=16000, req_ids=["long0"])
+    scheduler.add_request(long0)
+    out = scheduler.schedule()
+    scheduler.update_from_output(out, _output(["long0"], [[]]))
+    (long1,) = create_requests(num_requests=1, num_tokens=4096, req_ids=["long1"])
+    scheduler.add_request(long1)
+    out = scheduler.schedule()
+    # Long-prompt arrivals share the full 2048-token budget via _waiting_reserve.
+    assert out.num_scheduled_tokens["long0"] == 1024
+    assert out.num_scheduled_tokens["long1"] == 1024
+
+
+def test_should_drain_before_next_schedule_prefill_only():
+    scheduler = _scheduler_with_bound()
+    (dec,) = create_requests(num_requests=1, num_tokens=8, req_ids=["dec0"])
+    scheduler.add_request(dec)
+    out_init = scheduler.schedule()
+    # Small 8-token prefill (<= initial_cap) does not drain.
+    assert not scheduler.should_drain_before_next_schedule(out_init)
+    scheduler.update_from_output(out_init, _output(["dec0"], [[0]]))
+
+    # Pure decode keeps full async pipelining.
+    out_dec = scheduler.schedule()
+    assert not scheduler.should_drain_before_next_schedule(out_dec)
+    scheduler.update_from_output(out_dec, _output(["dec0"], [[1]]))
+
+    # Mixed step (with decoders) keeps full async pipelining.
+    (long_req,) = create_requests(num_requests=1, num_tokens=8000, req_ids=["long"])
+    scheduler.add_request(long_req)
+    out_mix = scheduler.schedule()
+    assert out_mix.num_scheduled_tokens["long"] == 384
+    assert not scheduler.should_drain_before_next_schedule(out_mix)
 
 
 def test_off_by_default_in_config():
