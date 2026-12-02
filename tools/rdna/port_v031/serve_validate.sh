@@ -36,21 +36,24 @@
 # QUIET_DIR=/path (default ~/w4a8_runs/lanes/quiet; QUIET_SKIP=1 opts out): the
 # quiet windows of ~/w4a8_runs/lanes/lease/README.md.
 # Booter side: before the server is launched, wait until no file in that
-# directory except QUIET_OWN* (default QUIET_NAME, else EvictFix) was touched in the last
-# QUIET_MIN minutes (default 6; polling every QUIET_POLL seconds, 30), take
+# directory except QUIET_OWN* (default QUIET_NAME, else EvictFix) and
+# .boot-waiting.* was touched in the last
+# QUIET_MIN minutes (default 6; polling every QUIET_POLL seconds, 10), touching
+# .boot-waiting.<pid> while blocked so any active measurer yields early, then take
 # BOOT_LOCK, look again under it and, if a window opened meanwhile, let go of the
 # lock and wait again. Measurer side, with QUIET_HOLD=1: the bench cells are one
 # window: wait for any docker buildx build, touch $QUIET_DIR/$QUIET_OWN (touched
 # again every QUIET_TOUCH seconds, 60, for at most QUIET_CAP, 900, and not once
 # this script is gone), wait until BOOT_LOCK is free (a boot that began before
-# the touch still runs; QUIET_SETTLE seconds, 30, more after a wait) and again
+# the touch still runs; QUIET_SETTLE seconds, 15, more after a wait) and again
 # before every cell, run the cells, remove the file, and sleep QUIET_GAP seconds
-# (120) before the LOAD_HOOK,
+# (35) before the LOAD_HOOK,
 # which opens a window of its own for each load.
 # QUIET_WIN_MAX=SECONDS (unset by default) keeps a long run inside the README's
-# 15 minute cap: when the open window is older than that as a cell is about to
-# start, it is closed, QUIET_GAP seconds pass without one and a new one opens
-# (a cell is never split, so leave room for the longest cell).
+# 15 minute cap: when the open window is older than that (or a .boot-waiting.*
+# marker exists) as a cell is about to start, it is closed, QUIET_GAP seconds
+# pass without one and a new one opens (a cell is never split, so leave room
+# for the longest cell).
 #
 # STOP_GRACE=SECONDS (default 10): how long a server that is still shutting down
 # gets after the SIGTERM before the SIGKILL. A TP4 worker holding 24 GiB of
@@ -120,16 +123,21 @@ else
     QUIET_DIR=${QUIET_DIR:-$HOME/w4a8_runs/lanes/quiet}
 fi
 QUIET_OWN=${QUIET_OWN:-${QUIET_NAME:-EvictFix}}
+BOOT_WAIT_FILE=""
 quiet_recent() {
     [[ -n ${QUIET_DIR:-} ]] || return 0
     find "$QUIET_DIR" -maxdepth 1 -type f -mmin "-${QUIET_MIN:-6}" \
-        ! -name "${QUIET_OWN}*" -print -quit 2> /dev/null
+        ! -name "${QUIET_OWN}*" ! -name '.boot-waiting.*' -print -quit 2> /dev/null
 }
 [[ -n ${BOOT_LOCK:-} ]] && exec 9> "$BOOT_LOCK"
 while :; do
     while q=$(quiet_recent) && [[ -n $q ]]; do
+        if [[ -n ${QUIET_DIR:-} ]]; then
+            BOOT_WAIT_FILE=$QUIET_DIR/.boot-waiting.$$
+            touch "$BOOT_WAIT_FILE"
+        fi
         log "quiet window (${q##*/}): waiting"
-        sleep "${QUIET_POLL:-30}"
+        sleep "${QUIET_POLL:-10}"
     done
     if [[ -n ${BOOT_LOCK:-} ]]; then
         log "waiting for boot lock $BOOT_LOCK"
@@ -143,6 +151,10 @@ while :; do
     fi
     break
 done
+if [[ -n $BOOT_WAIT_FILE ]]; then
+    rm -f "$BOOT_WAIT_FILE"
+    BOOT_WAIT_FILE=""
+fi
 if [[ -n ${SO_BUILD_DIR:-} ]]; then
     bash "$TREE/tools/rdna/port_v031/attach_so.sh" "$SO_BUILD_DIR" "$SERVE_TREE" \
         ${SO_FORCE:+--force} || exit 1
@@ -183,10 +195,10 @@ quiet_lock_wait() {
             exit 1
         fi
         log "$BOOT_LOCK is held (a boot is in flight): waiting"
-        sleep "${QUIET_POLL:-30}"
+        sleep "${QUIET_POLL:-10}"
         waited=1
     done
-    (( waited )) && sleep "${QUIET_SETTLE:-30}"
+    (( waited )) && sleep "${QUIET_SETTLE:-15}"
     return 0
 }
 # QUIET_HOLD=1: open the window of the bench cells (see the header).
@@ -196,11 +208,12 @@ quiet_begin() {
     # anchored: another agent's waiter carries the words in its own command line
     while pgrep -f "${BUILDX_PAT:-^(/usr/sbin/|/usr/bin/)?docker buildx build}" > /dev/null 2>&1; do
         log "a docker buildx build is running: measured windows wait"
-        sleep "${QUIET_POLL:-30}"
+        sleep "${QUIET_POLL:-10}"
     done
     QUIET_FILE=$QUIET_DIR/${QUIET_OWN:-EvictFix}
     touch "$QUIET_FILE"
     QUIET_T0=$(date +%s)
+    _QUIET_RAN=0
     (
         stop=$(( $(date +%s) + ${QUIET_CAP:-900} ))
         while sleep "${QUIET_TOUCH:-60}" && (( $(date +%s) < stop )) \
@@ -214,8 +227,7 @@ quiet_begin() {
 }
 stop_server() {
     kill -- -"$SPID" 2>/dev/null
-    sleep 10
-    local waited=10
+    local waited=0
     while (( waited < STOP_GRACE )) && kill -0 -- -"$SPID" 2>/dev/null; do
         sleep 2
         waited=$(( waited + 2 ))
@@ -223,6 +235,10 @@ stop_server() {
     kill -9 -- -"$SPID" 2>/dev/null
 }
 cleanup() {
+    if [[ -n ${BOOT_WAIT_FILE:-} ]]; then
+        rm -f "$BOOT_WAIT_FILE"
+        BOOT_WAIT_FILE=""
+    fi
     quiet_end
     stop_server
 }
@@ -312,14 +328,27 @@ if [[ ${WARMUP:-1} == 1 ]]; then
 fi
 
 # Measured steps share the quiet window: before each one, re-check the boot lock
-# and renew a window that has outlived QUIET_WIN_MAX (a no-op while none is open).
+# and renew a window that has outlived QUIET_WIN_MAX or when another booter is
+# actively waiting (a no-op while none is open).
+boot_waiting() {
+    [[ -n ${QUIET_DIR:-} ]] || return 0
+    find "$QUIET_DIR" -maxdepth 1 -type f -name '.boot-waiting.*' \
+        -mmin "-${QUIET_MIN:-6}" -print -quit 2> /dev/null
+}
 quiet_renew() {
     [[ -n $QUIET_FILE ]] && quiet_lock_wait
-    if [[ -n $QUIET_FILE && -n ${QUIET_WIN_MAX:-} ]] \
-        && (( $(date +%s) - QUIET_T0 > QUIET_WIN_MAX )); then
+    local waiter=""
+    [[ -n $QUIET_FILE ]] && (( ${_QUIET_RAN:-0} )) && waiter=$(boot_waiting)
+    if [[ -n $QUIET_FILE ]] && {
+        [[ -n $waiter ]] || { [[ -n ${QUIET_WIN_MAX:-} ]] && (( $(date +%s) - QUIET_T0 > QUIET_WIN_MAX )); }
+    }; then
         quiet_end
-        log "quiet gap: ${QUIET_GAP:-120} s without a window between cells"
-        sleep "${QUIET_GAP:-120}"
+        if [[ -n $waiter ]]; then
+            log "quiet gap: ${QUIET_GAP:-35} s without a window between cells (booter waiting)"
+        else
+            log "quiet gap: ${QUIET_GAP:-35} s without a window between cells"
+        fi
+        sleep "${QUIET_GAP:-35}"
         quiet_begin
     fi
 }
@@ -381,6 +410,7 @@ for cell in $CELLS; do
     python3 "$TREE/tools/rdna/port_v031/bench_metrics.py" "$OUT/$name.json" \
         | sed 's/^/    /' | tee -a "$SUM"
     evict --since "$OUT/evicted-$name.json" | sed 's/^/    /' | tee -a "$SUM"
+    _QUIET_RAN=1
     if ! kill -0 "$SPID" 2>/dev/null; then
         log "SERVER DIED during $name"
         break
@@ -402,8 +432,8 @@ fi
 quiet_end
 if [[ -n ${LOAD_HOOK:-} && -n ${QUIET_DIR:-} && ${QUIET_HOLD:-0} == 1 ]] \
     && kill -0 "$SPID" 2>/dev/null; then
-    log "quiet gap: ${QUIET_GAP:-120} s without a window before the load hook"
-    sleep "${QUIET_GAP:-120}"
+    log "quiet gap: ${QUIET_GAP:-35} s without a window before the load hook"
+    sleep "${QUIET_GAP:-35}"
 fi
 if [[ -n ${LOAD_HOOK:-} ]] && kill -0 "$SPID" 2>/dev/null; then
     log "load hook: $LOAD_HOOK"

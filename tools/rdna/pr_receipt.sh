@@ -66,7 +66,8 @@
 # cell, capture-ladder warm-up after boot, KFD evictions invalidate cells: all
 # serve_validate.sh. It takes BOOT_LOCK and waits for other agents' quiet windows;
 # the cells are measured inside quiet windows that are renewed (after QUIET_GAP
-# seconds without one) once they are QUIET_WIN_MAX (240) seconds old, so that the
+# seconds without one) once they are QUIET_WIN_MAX (480) seconds old (or when a
+# waiting booter signals via .boot-waiting.*), so that the
 # longest cell of the matrix (about 10 minutes) ends inside the 15 minute cap.
 # Taking the GPU lease is the caller's job. A GPU holding more than MAX_USED_MIB
 # (4096) of VRAM stops the run; TEMPWATCH=1 (default) runs tp8pp2/tempwatch.py.
@@ -186,7 +187,7 @@ else
     export QUIET_SKIP=${QUIET_SKIP-1}
 fi
 export QUIET_OWN=$OWNER
-export QUIET_WIN_MAX=${QUIET_WIN_MAX-240}
+export QUIET_WIN_MAX=${QUIET_WIN_MAX-480}
 export HIP_VISIBLE_DEVICES=$GPUS
 unset ROCR_VISIBLE_DEVICES CUDA_VISIBLE_DEVICES PYTHONPATH
 LIMIT=()
