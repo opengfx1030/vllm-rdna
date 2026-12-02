@@ -428,3 +428,178 @@ def test_state_offset_past_2_pow_31_elements():
         assert torch.equal(out_big, out_small), f"step {step}"
     for b, s in zip(slots_big, slots_small):
         assert torch.equal(big_pages[b], small_pages[s])
+
+
+def test_standalone_mono_gdn_decode_and_verify_matches_reference(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Standalone mono_gdn_rdna2 (without --monokernel) matches the unfused
+    decode/verify path, drops core_attn_out.zero_() (6 -> 4 launches/layer),
+    records into FULL CUDA graphs, skips prefill, and honors rollback."""
+    from torch.profiler import ProfilerActivity, profile
+
+    from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+
+    if not (
+        hasattr(torch.ops, "_rocm_C")
+        and hasattr(torch.ops._rocm_C, "mono_gdn_rdna2")
+        and hasattr(torch.ops._rocm_C, "mono_gdn_rdna2_scratch_bytes")
+    ):
+        pytest.skip("mono_gdn_rdna2 not built")
+
+    monkeypatch.setenv("VLLM_RDNA_MONO_GDN_DECODE", "1")
+    ref = GdnDecodeRig(inplace=True, num_blocks=NUM_BLOCKS, seed=13)
+    mono = GdnDecodeRig(inplace=True, num_blocks=NUM_BLOCKS, seed=13)
+    layer = mono.layers[0]
+    layer._standalone_mono_gdn_cache = None
+    assert layer._can_use_standalone_mono_gdn() is True
+    layer._standalone_mono_gdn_enabled = True
+
+    # Rollback knob disables standalone mono_gdn_rdna2.
+    monkeypatch.setenv("VLLM_RDNA_MONO_GDN_DECODE", "0")
+    assert layer._can_use_standalone_mono_gdn() is False
+    monkeypatch.setenv("VLLM_RDNA_MONO_GDN_DECODE", "1")
+
+    # 1. Pure non-spec decode parity + launch-count regression guard (4 vs 6).
+    gen = torch.Generator(DEVICE).manual_seed(41)
+    slots = _slots(4, NUM_BLOCKS, seed=41)
+    hidden = mono.random_hidden(4, gen)
+    out_ref = ref.forward(hidden, ref.build_md(slots))
+    out_mono = mono.forward(hidden, mono.build_md(slots))
+    torch.accelerator.synchronize()
+    torch.testing.assert_close(out_mono, out_ref, atol=5e-3, rtol=2e-2)
+    assert torch.allclose(mono.convs[0][slots], ref.convs[0][slots], atol=2e-3)
+    assert torch.allclose(mono.ssms[0][slots], ref.ssms[0][slots], atol=2e-3)
+
+    md_m = mono.build_md(slots)
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        mono.forward(hidden, md_m)
+        torch.accelerator.synchronize()
+    mono_launches = sum(
+        1 for e in prof.events() if e.device_type == torch.autograd.DeviceType.CUDA
+    )
+    # 3 stand-in projection GEMMs + 1 fused mono_gdn_rdna2 (0 core_attn_out.zero_).
+    assert mono_launches == 4, mono_launches
+
+    # 2. Prefill batches fall through (return None) so W8A8 prefill stays intact.
+    prefill_md = GDNAttentionMetadata(
+        num_prefills=1,
+        num_prefill_tokens=4,
+        num_decodes=0,
+        num_decode_tokens=0,
+        num_spec_decodes=0,
+        num_spec_decode_tokens=0,
+        num_actual_tokens=4,
+    )
+    qkvz_dummy = torch.zeros((4, hz.QKVZ_DIM), dtype=torch.float16, device=DEVICE)
+    ba_dummy = torch.zeros((4, 2 * hz.HV), dtype=torch.float16, device=DEVICE)
+    with set_forward_context(
+        {layer.prefix: prefill_md}, mono.vllm_config, num_tokens=4
+    ):
+        assert layer._try_standalone_mono_gdn(qkvz_dummy, ba_dummy) is None
+
+    # 3. FULL CUDA graph capture + padded replay (NULL_BLOCK_ID tail zeroed).
+    md_cap = mono.build_md([1, 2, 3, 4], pad_to=4)
+    h_buf = mono.random_hidden(4, gen)
+    mono.forward(h_buf, md_cap)  # warm up
+    torch.accelerator.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with (
+        mono._env(),
+        set_forward_context({layer.prefix: md_cap}, mono.vllm_config, num_tokens=4),
+        torch.cuda.graph(graph),
+    ):
+        y_cap = layer.forward_cuda(h_buf)
+    # Replay with only 2 active requests padded to 4 (tail slots = NULL_BLOCK_ID).
+    mono.build_md([5, 6], pad_to=4)
+    h_buf.copy_(mono.random_hidden(4, gen))
+    graph.replay()
+    torch.accelerator.synchronize()
+    assert torch.all(torch.isfinite(y_cap))
+
+    # 4. Pure MTP-verify batch parity (q_len=3, 2 requests, M=6).
+    ref_v = GdnDecodeRig(inplace=True, num_blocks=NUM_BLOCKS, seed=19)
+    mono_v = GdnDecodeRig(inplace=True, num_blocks=NUM_BLOCKS, seed=19)
+    lv = mono_v.layers[0]
+    lv._standalone_mono_gdn_cache = None
+    lv._standalone_mono_gdn_enabled = True
+    # Ensure spec conv state has room for (conv_w - 1) + (tmax - 1) = 5.
+    for rig in (ref_v, mono_v):
+        conv_spec = (
+            torch.randn(
+                (NUM_BLOCKS, 5, hz.CONV_DIM), dtype=torch.float16, device=DEVICE
+            )
+            * 0.25
+        )
+        ssm_spec = (
+            torch.randn(
+                (NUM_BLOCKS, hz.HV, hz.V, hz.K), dtype=torch.float32, device=DEVICE
+            )
+            * 0.05
+        )
+        rig.layers[0].kv_cache = [conv_spec.clone(), ssm_spec.clone()]
+    mono_v.layers[0].kv_cache[0].copy_(ref_v.layers[0].kv_cache[0])
+    mono_v.layers[0].kv_cache[1].copy_(ref_v.layers[0].kv_cache[1])
+    spec_sidx = torch.tensor([[1, 2, 3], [4, 5, 6]], dtype=torch.int32, device=DEVICE)
+    spec_qsl = torch.tensor([0, 3, 6], dtype=torch.int32, device=DEVICE)
+    spec_nacc = torch.tensor([2, 1], dtype=torch.int32, device=DEVICE)
+    spec_mask = torch.tensor([True, True], dtype=torch.bool, device=DEVICE)
+    md_spec = GDNAttentionMetadata(
+        num_prefills=0,
+        num_prefill_tokens=0,
+        num_decodes=0,
+        num_decode_tokens=0,
+        num_spec_decodes=2,
+        num_spec_decode_tokens=6,
+        num_actual_tokens=6,
+        spec_sequence_masks=spec_mask,
+        spec_state_indices_tensor=spec_sidx,
+        spec_query_start_loc=spec_qsl,
+        num_accepted_tokens=spec_nacc,
+        spec_token_indx=torch.arange(6, dtype=torch.int32, device=DEVICE),
+        non_spec_token_indx=torch.empty(0, dtype=torch.int32, device=DEVICE),
+    )
+    h_spec = mono_v.random_hidden(6, gen)
+    out_v_ref = ref_v.forward(h_spec, md_spec)
+    out_v_mono = mono_v.forward(h_spec, md_spec)
+    torch.accelerator.synchronize()
+    torch.testing.assert_close(out_v_mono, out_v_ref, atol=5e-3, rtol=2e-2)
+
+    # 5. FULL CUDA graph padded MTP-verify replay: 1 active req (3 tok) in a
+    # 2-req (6 tok) graph leaves tail rows [3..5] deterministically zero.
+    sidx_pad = torch.tensor([[1, 2, 3], [4, 5, 6]], dtype=torch.int32, device=DEVICE)
+    qsl_pad = torch.tensor([0, 3, 6], dtype=torch.int32, device=DEVICE)
+    nacc_pad = torch.tensor([1, 1], dtype=torch.int32, device=DEVICE)
+    mask_pad = torch.tensor([True, True], dtype=torch.bool, device=DEVICE)
+    md_spec_cap = GDNAttentionMetadata(
+        num_prefills=0,
+        num_prefill_tokens=0,
+        num_decodes=0,
+        num_decode_tokens=0,
+        num_spec_decodes=2,
+        num_spec_decode_tokens=6,
+        num_actual_tokens=6,
+        spec_sequence_masks=mask_pad,
+        spec_state_indices_tensor=sidx_pad,
+        spec_query_start_loc=qsl_pad,
+        num_accepted_tokens=nacc_pad,
+        spec_token_indx=torch.arange(6, dtype=torch.int32, device=DEVICE),
+        non_spec_token_indx=torch.empty(0, dtype=torch.int32, device=DEVICE),
+    )
+    h_pad = mono_v.random_hidden(6, gen)
+    mono_v.forward(h_pad, md_spec_cap)  # warm up
+    torch.accelerator.synchronize()
+    g_spec = torch.cuda.CUDAGraph()
+    with (
+        mono_v._env(),
+        set_forward_context({lv.prefix: md_spec_cap}, mono_v.vllm_config, num_tokens=6),
+        torch.cuda.graph(g_spec),
+    ):
+        y_spec_cap = lv.forward_cuda(h_pad)
+    # Replay with only 1 active request (qsl=[0, 3, 3], padded row slot=0).
+    sidx_pad[1].zero_()
+    qsl_pad.copy_(torch.tensor([0, 3, 3], dtype=torch.int32, device=DEVICE))
+    g_spec.replay()
+    torch.accelerator.synchronize()
+    assert torch.all(torch.isfinite(y_spec_cap))
+    assert torch.all(y_spec_cap[3:] == 0)

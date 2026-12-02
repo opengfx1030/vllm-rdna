@@ -31,6 +31,7 @@ import torch
 from vllm.platforms.rdna import on_rdna2
 from vllm.triton_utils import triton
 from vllm.v1.worker.gpu.sample import bad_words as bw_mod
+from vllm.v1.worker.gpu.sample import batch_shard as bs_mod
 from vllm.v1.worker.gpu.sample import gumbel as gb_mod
 from vllm.v1.worker.gpu.sample import logit_bias as lb_mod
 from vllm.v1.worker.gpu.sample import logprob as lp_mod
@@ -38,6 +39,13 @@ from vllm.v1.worker.gpu.sample import min_p as mp_mod
 from vllm.v1.worker.gpu.sample import penalties as pen_mod
 from vllm.v1.worker.gpu.sample import prompt_logprob as plp_mod
 from vllm.v1.worker.gpu.sample.bad_words import _bad_words_kernel
+from vllm.v1.worker.gpu.sample.batch_shard import (
+    _build_shard_plan_kernel,
+    _pack_logprobs_kernel,
+    _pack_sampler_output_kernel,
+    _unpack_gathered_output_kernel,
+    _unpack_logprobs_kernel,
+)
 from vllm.v1.worker.gpu.sample.gumbel import (
     _gumbel_sample_kernel,
     _temperature_kernel,
@@ -1351,6 +1359,436 @@ def test_prompt_logprobs_token_ids_parity(query_lens):
     got_b = triton_prompt_logprobs(*b)
     sync()
     assert_bitexact(got_a, got_b, "prompt_logprobs token_ids")
+
+
+# ---------------------------------------------------------------------------
+# batch_shard.py kernels (5 HIP ports)
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "logits_per_req,tp_rank",
+    [
+        ([5, 5, 5, 5, 5, 5, 5, 5], 0),
+        ([5, 5, 5, 5, 5, 5, 5, 5], 3),
+        ([1, 4, 2, 5, 3, 1], 1),
+        ([1, 2048], 1),
+        ([5], 3),  # rank 3 owns 0 requests: local_cu_num_logits[0] must be 0
+    ],
+)
+@pytest.mark.parametrize("use_owners", [False, True])
+def test_build_shard_plan_parity(logits_per_req, tp_rank, use_owners):
+    tp_size = 4
+    num_reqs = len(logits_per_req)
+    idx_mapping_list = [(i * 3 + 2) % 32 for i in range(num_reqs)]
+    idx_mapping = torch.tensor(idx_mapping_list, dtype=torch.int32, device=DEVICE)
+    cu = [0]
+    qsl = [0]
+    for n in logits_per_req:
+        cu.append(cu[-1] + n)
+        qsl.append(qsl[-1] + n + 2)
+    cu_num_logits = torch.tensor(cu, dtype=torch.int32, device=DEVICE)
+    query_start_loc = torch.tensor(qsl, dtype=torch.int32, device=DEVICE)
+    seq_lens = torch.arange(10, 10 + num_reqs, dtype=torch.int32, device=DEVICE)
+
+    if use_owners:
+        owners = torch.arange(32, dtype=torch.int32, device=DEVICE) % tp_size
+        owners_per_req = [int(owners[s].item()) for s in idx_mapping_list]
+    else:
+        owners = None
+        owners_per_req = [i % tp_size for i in range(num_reqs)]
+
+    num_logits_per_rank = [0] * tp_size
+    num_reqs_per_rank = [0] * tp_size
+    for o, n in zip(owners_per_req, logits_per_req):
+        num_logits_per_rank[o] += n
+        num_reqs_per_rank[o] += 1
+    num_logits = sum(logits_per_req)
+    num_local_reqs = num_reqs_per_rank[tp_rank]
+    num_local_logits = num_logits_per_rank[tp_rank]
+    local_logits_start = sum(num_logits_per_rank[:tp_rank])
+    max_num_reqs_per_rank = max(num_reqs_per_rank)
+
+    def alloc():
+        return (
+            torch.full((num_logits,), -7, dtype=torch.int64, device=DEVICE),
+            torch.full((num_reqs,), -7, dtype=torch.int64, device=DEVICE),
+            torch.full((num_local_reqs,), -7, dtype=torch.int32, device=DEVICE),
+            torch.full((num_local_reqs + 1,), -7, dtype=torch.int32, device=DEVICE),
+            torch.full((num_local_logits,), -7, dtype=torch.int64, device=DEVICE),
+            torch.full((num_local_logits,), -7, dtype=torch.int32, device=DEVICE),
+            torch.full((num_local_logits,), -7, dtype=torch.int32, device=DEVICE),
+            torch.full((num_local_reqs,), -7, dtype=torch.int32, device=DEVICE),
+        )
+
+    hip_out = alloc()
+    OP.build_shard_plan_rdna2(
+        idx_mapping,
+        cu_num_logits,
+        query_start_loc,
+        seq_lens,
+        *hip_out,
+        owners,
+        num_reqs,
+        local_logits_start,
+        max_num_reqs_per_rank,
+        tp_size,
+        tp_rank,
+    )
+
+    triton_out = alloc()
+    padded_reqs = triton.next_power_of_2(num_reqs)
+    padded_logits = triton.next_power_of_2(max(logits_per_req))
+    _build_shard_plan_kernel[(num_reqs,)](
+        idx_mapping,
+        cu_num_logits,
+        query_start_loc,
+        seq_lens,
+        *triton_out,
+        owners,
+        num_reqs,
+        local_logits_start,
+        max_num_reqs_per_rank,
+        TP_SIZE=tp_size,
+        TP_RANK=tp_rank,
+        PADDED_NUM_REQS=padded_reqs,
+        PADDED_NUM_LOGITS_PER_REQ=padded_logits,
+    )
+    sync()
+    names = (
+        "sorted_logits_indices",
+        "gathered_src_indices",
+        "local_idx_mapping",
+        "local_cu_num_logits",
+        "local_logits_indices",
+        "local_expanded_idx_mapping",
+        "local_expanded_local_pos",
+        "local_seq_lens",
+    )
+    for name, got, ref in zip(names, hip_out, triton_out):
+        assert_bitexact(got, ref, f"build_shard_plan {name}")
+    assert hip_out[3][0].item() == 0
+
+
+@pytest.mark.parametrize("gather_num_nans", [False, True])
+@pytest.mark.parametrize("tok_dtype", [torch.int64, torch.int32])
+@pytest.mark.parametrize(
+    "max_num_logits_per_req,num_src_cols,req_logits",
+    [
+        (5, 5, [5, 3, 1, 4]),
+        (8, 3, [2, 8, 1, 5]),
+        (4, 4, [1, 2048, 3]),
+    ],
+)
+def test_pack_and_unpack_sampler_output_parity(
+    gather_num_nans, tok_dtype, max_num_logits_per_req, num_src_cols, req_logits
+):
+    torch.manual_seed(31)
+    num_local_reqs = len(req_logits)
+    max_num_reqs_per_rank = num_local_reqs + 1
+    num_packed_cols = max_num_logits_per_req + 2 + int(gather_num_nans)
+
+    sampled_src = torch.randint(
+        0, VOCAB, (num_local_reqs, num_src_cols), dtype=tok_dtype, device=DEVICE
+    )
+    num_sampled_src = torch.randint(
+        1,
+        max_num_logits_per_req + 1,
+        (num_local_reqs,),
+        dtype=torch.int32,
+        device=DEVICE,
+    )
+    num_rejected_src = torch.randint(
+        0, max_num_logits_per_req, (num_local_reqs,), dtype=torch.int32, device=DEVICE
+    )
+    cu = [0]
+    for n in req_logits:
+        cu.append(cu[-1] + n)
+    local_cu = torch.tensor(cu, dtype=torch.int32, device=DEVICE)
+    num_nans_src = (
+        torch.randint(0, 5, (cu[-1],), dtype=torch.int32, device=DEVICE)
+        if gather_num_nans
+        else None
+    )
+
+    packed_hip = torch.full(
+        (max_num_reqs_per_rank, num_packed_cols), -99, dtype=torch.int64, device=DEVICE
+    )
+    packed_ref = packed_hip.clone()
+
+    OP.pack_sampler_output_rdna2(
+        packed_hip,
+        sampled_src,
+        num_sampled_src,
+        num_rejected_src,
+        num_nans_src,
+        local_cu if gather_num_nans else None,
+        num_local_reqs,
+        max_num_logits_per_req,
+        num_src_cols,
+    )
+    block_size = triton.next_power_of_2(max(max_num_logits_per_req, max(req_logits)))
+    _pack_sampler_output_kernel[(num_local_reqs,)](
+        packed_ref,
+        packed_ref.stride(0),
+        sampled_src,
+        sampled_src.stride(0),
+        num_sampled_src,
+        num_rejected_src,
+        num_nans_src,
+        local_cu if gather_num_nans else None,
+        max_num_logits_per_req,
+        num_src_cols,
+        BLOCK_SIZE=block_size,
+    )
+    sync()
+    assert_bitexact(packed_hip, packed_ref, "pack_sampler_output")
+
+    # Unpack from a simulated 2-rank gathered buffer.
+    gathered = torch.cat([packed_hip, packed_hip + 1], dim=0).contiguous()
+    gathered_src_indices = torch.tensor(
+        [max_num_reqs_per_rank + i if i % 2 else i for i in range(num_local_reqs)],
+        dtype=torch.int64,
+        device=DEVICE,
+    )
+    num_reqs = gathered_src_indices.numel()
+
+    def alloc_unpack():
+        return (
+            torch.full(
+                (num_reqs, max_num_logits_per_req), -5, dtype=torch.int64, device=DEVICE
+            ),
+            torch.full((num_reqs,), -5, dtype=torch.int32, device=DEVICE),
+            torch.full((num_reqs,), -5, dtype=torch.int32, device=DEVICE),
+            torch.full((num_reqs,), -5, dtype=torch.int32, device=DEVICE)
+            if gather_num_nans
+            else None,
+        )
+
+    u_hip = alloc_unpack()
+    u_ref = alloc_unpack()
+    OP.unpack_gathered_output_rdna2(
+        gathered,
+        gathered_src_indices,
+        u_hip[0],
+        u_hip[1],
+        u_hip[2],
+        u_hip[3],
+        max_num_logits_per_req,
+    )
+    _unpack_gathered_output_kernel[(num_reqs,)](
+        gathered,
+        gathered.stride(0),
+        gathered_src_indices,
+        u_ref[0],
+        u_ref[1],
+        u_ref[2],
+        u_ref[3],
+        max_num_logits_per_req,
+        BLOCK_SIZE=triton.next_power_of_2(max_num_logits_per_req),
+    )
+    sync()
+    for name, got, ref in zip(
+        ("sampled_token_ids", "num_sampled", "num_rejected", "num_nans"), u_hip, u_ref
+    ):
+        if ref is not None:
+            assert_bitexact(got, ref, f"unpack_gathered_output {name}")
+
+
+@pytest.mark.parametrize("ids_dtype", [torch.int64, torch.int32])
+@pytest.mark.parametrize("lp_dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("num_src_cols,num_logprob_cols", [(6, 6), (2, 6), (8, 4)])
+def test_pack_and_unpack_logprobs_parity(
+    ids_dtype, lp_dtype, num_src_cols, num_logprob_cols
+):
+    torch.manual_seed(37)
+    req_logits = [5, 2, 0, 4]
+    num_local_reqs = len(req_logits)
+    max_num_logits_per_req = max(req_logits)
+    max_num_reqs_per_rank = num_local_reqs + 1
+    cu = [0]
+    for n in req_logits:
+        cu.append(cu[-1] + n)
+    local_cu = torch.tensor(cu, dtype=torch.int32, device=DEVICE)
+    total_logits = cu[-1]
+
+    src_ids = torch.randint(
+        0, VOCAB, (total_logits, num_src_cols), dtype=ids_dtype, device=DEVICE
+    )
+    src_lps = torch.randn(total_logits, num_src_cols, dtype=lp_dtype, device=DEVICE)
+    src_ranks = torch.randint(0, VOCAB, (total_logits,), dtype=ids_dtype, device=DEVICE)
+
+    num_send_rows = max_num_reqs_per_rank * max_num_logits_per_req
+    send_ids_hip = torch.full(
+        (num_send_rows, num_logprob_cols + 1), -11, dtype=torch.int64, device=DEVICE
+    )
+    send_lps_hip = torch.full(
+        (num_send_rows, num_logprob_cols), 123.0, dtype=torch.float32, device=DEVICE
+    )
+    send_ids_ref = send_ids_hip.clone()
+    send_lps_ref = send_lps_hip.clone()
+
+    OP.pack_logprobs_rdna2(
+        send_ids_hip,
+        send_lps_hip,
+        src_ids,
+        src_lps,
+        src_ranks,
+        local_cu,
+        num_local_reqs,
+        max_num_logits_per_req,
+        num_logprob_cols,
+    )
+    block_size = triton.next_power_of_2(max(num_logprob_cols, num_src_cols))
+    _pack_logprobs_kernel[(num_local_reqs, max_num_logits_per_req)](
+        send_ids_ref,
+        send_ids_ref.stride(0),
+        send_lps_ref,
+        send_lps_ref.stride(0),
+        src_ids,
+        src_ids.stride(0),
+        src_lps,
+        src_lps.stride(0),
+        src_ranks,
+        local_cu,
+        max_num_logits_per_req,
+        num_logprob_cols,
+        num_src_cols,
+        BLOCK_SIZE=block_size,
+    )
+    sync()
+    assert_bitexact(send_ids_hip, send_ids_ref, "pack_logprobs ids_ranks")
+    assert_bitexact(send_lps_hip, send_lps_ref, "pack_logprobs logprobs")
+
+    # Unpack round-trip from gathered buffers.
+    gathered_ids = torch.cat([send_ids_hip, send_ids_hip + 3], dim=0).contiguous()
+    gathered_lps = torch.cat([send_lps_hip, send_lps_hip - 1.0], dim=0).contiguous()
+    gathered_src_indices = torch.tensor(
+        [0, max_num_reqs_per_rank + 1, 2, max_num_reqs_per_rank + 3],
+        dtype=torch.int64,
+        device=DEVICE,
+    )
+
+    def alloc_u():
+        return (
+            torch.full(
+                (total_logits, num_logprob_cols), -3, dtype=torch.int64, device=DEVICE
+            ),
+            torch.full(
+                (total_logits, num_logprob_cols),
+                77.0,
+                dtype=torch.float32,
+                device=DEVICE,
+            ),
+            torch.full((total_logits,), -3, dtype=torch.int64, device=DEVICE),
+        )
+
+    u_hip = alloc_u()
+    u_ref = alloc_u()
+    OP.unpack_logprobs_rdna2(
+        gathered_ids,
+        gathered_lps,
+        gathered_src_indices,
+        local_cu,
+        u_hip[0],
+        u_hip[1],
+        u_hip[2],
+        max_num_logits_per_req,
+        num_logprob_cols,
+    )
+    _unpack_logprobs_kernel[(num_local_reqs, max_num_logits_per_req)](
+        gathered_ids,
+        gathered_ids.stride(0),
+        gathered_lps,
+        gathered_lps.stride(0),
+        gathered_src_indices,
+        local_cu,
+        u_ref[0],
+        u_ref[1],
+        u_ref[2],
+        max_num_logits_per_req,
+        num_logprob_cols,
+        BLOCK_SIZE=triton.next_power_of_2(num_logprob_cols),
+    )
+    sync()
+    assert_bitexact(u_hip[0], u_ref[0], "unpack_logprobs token_ids")
+    assert_bitexact(u_hip[1], u_ref[1], "unpack_logprobs logprobs")
+    assert_bitexact(u_hip[2], u_ref[2], "unpack_logprobs selected_token_ranks")
+
+
+def test_batch_shard_wrappers_do_not_fall_back_to_triton(monkeypatch):
+    for name in (
+        "_build_shard_plan_kernel",
+        "_pack_sampler_output_kernel",
+        "_unpack_gathered_output_kernel",
+        "_pack_logprobs_kernel",
+        "_unpack_logprobs_kernel",
+    ):
+        monkeypatch.setattr(bs_mod, name, _NoLaunch())
+
+    assert bs_mod._ON_RDNA2
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from tests.v1.worker.test_gpu_batch_shard import _make_batch
+    from vllm.v1.outputs import LogprobsTensors
+    from vllm.v1.worker.gpu.sample.output import SamplerOutput
+
+    batch = _make_batch(
+        np.random.default_rng(0), num_reqs=8, max_num_reqs=16, max_spec=4
+    )
+    fake_group = SimpleNamespace(rank_in_group=0, world_size=2)
+    monkeypatch.setattr(bs_mod, "get_tp_group", lambda: fake_group)
+    monkeypatch.setattr(
+        bs_mod,
+        "tensor_model_parallel_all_gather",
+        lambda t, dim=0: torch.cat([t, t], dim=dim),
+    )
+    sharder = bs_mod.BatchSharder(
+        max_num_reqs=16,
+        max_num_logits_per_req=5,
+        device=DEVICE,
+        adaptive_verification_enabled=False,
+    )
+    local_batch, sorted_idx, _, meta = sharder.shard_sampler_inputs(batch, None)
+    assert sorted_idx.numel() == int(batch.cu_num_logits_np[-1])
+
+    num_local_logits = meta.num_local_logits
+    local_out = SamplerOutput(
+        sampled_token_ids=torch.zeros(
+            (meta.num_local_reqs, meta.max_num_logits_per_req),
+            dtype=torch.int64,
+            device=DEVICE,
+        ),
+        logprobs_tensors=LogprobsTensors(
+            logprob_token_ids=torch.zeros(
+                (num_local_logits, 3), dtype=torch.int64, device=DEVICE
+            ),
+            logprobs=torch.zeros(
+                (num_local_logits, 3), dtype=torch.float32, device=DEVICE
+            ),
+            selected_token_ranks=torch.zeros(
+                num_local_logits, dtype=torch.int64, device=DEVICE
+            ),
+        ),
+        num_nans=torch.zeros(num_local_logits, dtype=torch.int32, device=DEVICE),
+        num_sampled=torch.ones(meta.num_local_reqs, dtype=torch.int32, device=DEVICE),
+        num_rejected=torch.zeros(meta.num_local_reqs, dtype=torch.int32, device=DEVICE),
+    )
+    gathered = bs_mod.gather_sampler_output(
+        local_out,
+        meta,
+        DEVICE,
+        batch,
+        local_batch,
+        gather_num_nans=True,
+        logprobs_dims=(2, 1),
+    )
+    sync()
+    assert gathered.sampled_token_ids.shape == (
+        batch.num_reqs,
+        meta.max_num_logits_per_req,
+    )
+    assert gathered.logprobs_tensors is not None
 
 
 # ---------------------------------------------------------------------------

@@ -1308,11 +1308,211 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         self._mono_gdn_op, self._mono_gdn = mono if mono else (None, None)
         self._lq_layout = self._init_leapquant(vllm_config)
         self._lq_group: _LqNormalizeGroup | None = None
+        self._standalone_mono_gdn_enabled = (
+            self._mono_gdn_op is None
+            and self._rdna_opaque_forward
+            and self._can_use_standalone_mono_gdn()
+        )
+        self._standalone_mono_gdn_cache: tuple | None = None
 
         compilation_config = get_current_vllm_config().compilation_config
         if prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
+
+    def _can_use_standalone_mono_gdn(self) -> bool:
+        """Whether this layer can run ``_rocm_C.mono_gdn_rdna2`` standalone
+        for pure decode / MTP-verify batches without ``--monokernel``."""
+        if not current_platform.is_rocm():
+            return False
+        if os.environ.get("VLLM_RDNA_MONO_GDN_DECODE", "1") == "0":
+            return False
+        from vllm.platforms.rocm import on_gfx10x
+
+        if not (
+            on_gfx10x()
+            and hasattr(torch.ops, "_rocm_C")
+            and hasattr(torch.ops._rocm_C, "mono_gdn_rdna2")
+            and hasattr(torch.ops._rocm_C, "mono_gdn_rdna2_scratch_bytes")
+        ):
+            return False
+        if self._lq_layout is not None and not hasattr(
+            torch.ops._rocm_C, "mono_gdn_lq_rdna2"
+        ):
+            return False
+        return (
+            not self.gqa_interleaved_layout
+            and not self.disable_tp_for_ba_proj
+            and self.head_k_dim == 128
+            and self.head_v_dim == 128
+            and self.conv_kernel_size == 4
+            and self.activation in ("silu", "swish")
+            and self.norm.activation in ("silu", "swish", "sigmoid")
+            and self.norm.group_size is None
+            and self.norm.norm_before_gate
+        )
+
+    def _setup_standalone_mono_gdn(self, device: torch.device) -> tuple:
+        """Pre-allocate fp32 gating vectors, 2D conv weights, and zeroed
+        scratch outside CUDA graph capture."""
+        if self._standalone_mono_gdn_cache is None:
+            H = self.num_k_heads // self.tp_size
+            HV = self.num_v_heads // self.tp_size
+            nbytes = int(torch.ops._rocm_C.mono_gdn_rdna2_scratch_bytes(64, HV, H))
+            conv_w = self.conv1d.weight.view(
+                self.conv1d.weight.size(0), self.conv1d.weight.size(2)
+            )
+            conv_b = (
+                self.conv1d.bias.contiguous()
+                if self.conv1d.bias is not None
+                else torch.empty(0, dtype=torch.float16, device=device)
+            )
+            self._standalone_mono_gdn_cache = (
+                self.A_log.detach().float().contiguous(),
+                self.dt_bias.detach().float().contiguous(),
+                conv_w.contiguous() if not conv_w.is_contiguous() else conv_w,
+                conv_b,
+                torch.zeros(nbytes, dtype=torch.uint8, device=device),
+                torch.empty(0, dtype=torch.int32, device=device),
+                H,
+                1 if self.norm.activation == "sigmoid" else 0,
+            )
+        return self._standalone_mono_gdn_cache
+
+    def _try_standalone_mono_gdn(
+        self, mixed_qkvz: torch.Tensor, ba: torch.Tensor
+    ) -> torch.Tensor | None:
+        """Run fused ``mono_gdn_rdna2`` (conv1d + GDN + gated RMSNorm) for
+        pure decode / MTP-verify batches (M <= 64), returning the normalized
+        ``out_proj`` input ``y`` with zero ``core_attn_out.zero_()`` fill.
+        Returns ``None`` on prefill/mixed/ineligible batches so callers fall
+        through to the standard (W8A8 prefill-fused) path."""
+        capturing = bool(
+            mixed_qkvz.is_cuda
+            and torch.cuda.is_available()
+            and torch.cuda.is_current_stream_capturing()
+        )
+        if self._standalone_mono_gdn_cache is None:
+            if capturing:
+                return None
+            self._setup_standalone_mono_gdn(mixed_qkvz.device)
+        if not is_forward_context_available():
+            return None
+        raw = get_forward_context().attn_metadata
+        md = raw.get(self.prefix) if isinstance(raw, dict) else None
+        if not isinstance(md, GDNAttentionMetadata) or md.num_prefills > 0:
+            return None
+
+        M = mixed_qkvz.shape[0] if capturing else md.num_actual_tokens
+        if M <= 0 or M > 64:
+            return None
+        if (
+            mixed_qkvz.dtype != torch.float16
+            or ba.dtype != torch.float16
+            or self.kv_cache[0].dtype != torch.float16
+            or self.kv_cache[1].dtype
+            != (torch.float32 if self._lq_layout is None else torch.uint8)
+            or self.norm.weight.dtype != torch.float16
+            or self.conv1d.weight.dtype != torch.float16
+        ):
+            return None
+
+        assert self._standalone_mono_gdn_cache is not None
+        alog, dtb, conv_w, conv_b, scratch, empty, H, sig = (
+            self._standalone_mono_gdn_cache
+        )
+        if md.spec_sequence_masks is None:
+            idx = md.non_spec_state_indices_tensor
+            if (
+                md.num_decodes <= 0
+                or idx is None
+                or idx.dtype != torch.int32
+                or idx.shape[0] < M
+            ):
+                return None
+            if (
+                capturing
+                and md.use_state_arenas
+                and md.num_decodes != mixed_qkvz.shape[0]
+            ):
+                return None
+            sidx, nacc, qsl = idx[:M], empty, empty
+        else:
+            idx = md.spec_state_indices_tensor
+            if (
+                md.num_decodes != 0
+                or md.num_spec_decodes <= 0
+                or idx is None
+                or idx.dtype != torch.int32
+                or idx.size(1) > 8
+                or md.num_accepted_tokens is None
+                or md.spec_query_start_loc is None
+            ):
+                return None
+            n = idx.shape[0] if capturing else md.num_spec_decodes
+            if (
+                n <= 0
+                or n > 64
+                or md.num_accepted_tokens.shape[0] < n
+                or md.spec_query_start_loc.shape[0] < n + 1
+            ):
+                return None
+            sidx = idx[:n]
+            nacc = md.num_accepted_tokens[:n]
+            qsl = md.spec_query_start_loc[: n + 1]
+
+        logger.info_once(
+            "RDNA2 standalone mono_gdn_rdna2 enabled (fused conv1d+GDN+gated_norm)"
+        )
+        num_tokens = mixed_qkvz.shape[0]
+        # mono_gdn_rdna2 deterministically writes every row of y[:M], including
+        # zeroing padded tail rows [qsl[N], M) and NULL_BLOCK_ID slots.
+        y = mixed_qkvz.new_empty((num_tokens, self.value_dim // self.tp_size))
+        conv_state = (
+            self.kv_cache[0]
+            if is_conv_state_dim_first()
+            else self.kv_cache[0].transpose(-1, -2)
+        )
+        ssm_state = self.kv_cache[1]
+        paged = (conv_state, ssm_state)
+        conv_state, ssm_state = self._bind_decode_state_arenas(
+            conv_state, ssm_state, md, md.num_decodes
+        )
+        args = (
+            mixed_qkvz[:M],
+            ba[:M],
+            conv_w,
+            conv_b,
+            conv_state,
+            ssm_state,
+            alog,
+            dtb,
+            self.norm.weight,
+            sidx,
+            nacc,
+            qsl,
+            y[:M],
+            scratch,
+            H,
+            self.head_k_dim**-0.5,
+            self.norm.eps,
+            sig,
+        )
+        lq = self._lq_layout
+        if lq is None:
+            torch.ops._rocm_C.mono_gdn_rdna2(*args)
+        else:
+            spec = md.spec_sequence_masks is not None
+            self._lq_normalize(
+                ssm_state, sidx[:, 0] if spec else sidx, nacc if spec else None
+            )
+            torch.ops._rocm_C.mono_gdn_lq_rdna2(
+                *args, lq.num_comp, lq.capacity, lq.window
+            )
+        self._unbind_decode_state_arenas(*paged, md, md.num_decodes)
+        if num_tokens > M:
+            y[M:].zero_()
+        return y
 
     def _init_leapquant(self, vllm_config: VllmConfig) -> LeapQuantLayout | None:
         """LeapQuant GDN state (``--replayssm-state-dtype leapquant``): the
@@ -2080,6 +2280,12 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             )
             output, _ = self.out_proj(y)
             return output
+
+        if getattr(self, "_standalone_mono_gdn_enabled", False):
+            y = self._try_standalone_mono_gdn(mixed_qkvz, ba)
+            if y is not None:
+                output, _ = self.out_proj(y)
+                return output
 
         if self.gqa_interleaved_layout:
             # Qwen3-Next: unpack the interleaved GQA layout

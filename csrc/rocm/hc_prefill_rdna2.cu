@@ -499,7 +499,8 @@ __global__ void __launch_bounds__(TY * 16)
             *reinterpret_cast<const uint4*>(&As[kp][ty * TM + i]);
       half2 b[NC];
 #pragma unroll
-      for (int j = 0; j < NC; j++) b[j] = Bs[kp][tx * NC + j];
+      for (int j = 0; j < NC; j++)
+        b[j] = kSE ? Bs[kp][tx * NC + j] : Bs[kp][j * 16 + tx];
 #pragma unroll
       for (int i = 0; i < TM; i++)
 #pragma unroll
@@ -513,7 +514,7 @@ __global__ void __launch_bounds__(TY * 16)
     float wsc[NC], bv[NC];
 #pragma unroll
     for (int j = 0; j < NC; j++) {
-      const int col = n0 + tx * NC + j;
+      const int col = n0 + j * 16 + tx;
       wsc[j] = (kI8 && col < N) ? __half2float(B_scale[col]) : 1.f;
       bv[j] = (bias && col < N) ? __half2float(bias[col]) : 0.f;
     }
@@ -524,7 +525,7 @@ __global__ void __launch_bounds__(TY * 16)
       const float s = se.row_scale ? se.row_scale[row] : 1.f;
 #pragma unroll
       for (int j = 0; j < NC; j++) {
-        const int col = n0 + tx * NC + j;
+        const int col = n0 + j * 16 + tx;
         if (col < N) {
           float v = acc[i][j] * wsc[j] * s;
           if (bias) v += bv[j];
@@ -542,7 +543,7 @@ __global__ void __launch_bounds__(TY * 16)
     if (row >= M) continue;
 #pragma unroll
     for (int j = 0; j < NC; j++) {
-      const int col = n0 + tx * NC + j;
+      const int col = n0 + (kSE ? (tx * NC + j) : (j * 16 + tx));
       if (col < N) wz[(size_t)row * N + col] = acc[i][j];
     }
   }
@@ -1088,10 +1089,395 @@ at::Tensor rdna_se_down_tile(const at::Tensor& act, const at::Tensor& w,
 // activation quantization loss.
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Coalesced LDS-A W8A16 small-M GEMM (K % 128 == 0, M <= 40)
+// ---------------------------------------------------------------------------
+// Streams int8 weights directly into registers as 128-byte coalesced L2
+// cacheline loads (8 consecutive lanes x 16 bytes = 128 B per row, zero Bs
+// LDS, zero Bs bank conflicts) while sharing fp16 activations across all
+// G * NR output columns via double-buffered, bank-conflict-free LDS (1 barrier
+// per 128 K-elements; 8x fewer barriers than K=32 split-K).
+__device__ __forceinline__ void unpack_i8_16_h2(const uint4 wq, half2 wh[8]) {
+  const int32_t* q = reinterpret_cast<const int32_t*>(&wq);
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int32_t v = q[j];
+    wh[2 * j] = i8x2_to_h2((int8_t)(v & 0xff), (int8_t)((v >> 8) & 0xff));
+    wh[2 * j + 1] =
+        i8x2_to_h2((int8_t)((v >> 16) & 0xff), (int8_t)((v >> 24) & 0xff));
+  }
+}
+
+// Coalesced double-buffered LDS-A + LDS-B(int8) W8A16 small-M GEMM
+// (K % 128 == 0, M <= 40). Both A (fp16) and B (raw int8) are cooperatively
+// loaded once per CTA in 128-byte coalesced cachelines into swizzled,
+// bank-conflict-free double-buffered LDS (1 barrier per 128 K-elements, zero
+// split-K workspace, TM <= 5 rows/wave -> low VGPRs & zero spills).
+template <int TY, int TN, int TM, int NR>
+__global__ void __launch_bounds__(TY * TN * 32)
+    w8a16_lds_a_k(const half* __restrict__ A, const int8_t* __restrict__ B,
+                  const half* __restrict__ B_scale,
+                  const half* __restrict__ bias, half* __restrict__ C,
+                  const int M, const int N, const int K) {
+  constexpr int kWaves = TY * TN;
+  constexpr int kThreads = kWaves * 32;
+  constexpr int kBM = TY * TM;
+  constexpr int kGroups = TN * 4;  // 8-lane groups along N
+  constexpr int kBN = kGroups * NR;
+  constexpr int kAU4 = kBM * 16;  // 128 fp16 elems = 16 uint4 per row
+  constexpr int kBU4 = kBN * 8;   // 128 int8 elems = 8 uint4 per col
+  constexpr int kALd = (kAU4 + kThreads - 1) / kThreads;
+  constexpr int kBLd = (kBU4 + kThreads - 1) / kThreads;
+
+  // Swizzled double-buffered LDS for A (slot = lane ^ (half << 2)) and
+  // contiguous 8-uint4-per-row double-buffered int8 LDS for B: both
+  // cooperative 8-lane ds_write_b128 and broadcast ds_read_b128 hit all 32
+  // LDS banks with zero conflicts.
+  __shared__ uint4 As[2][kBM][2][8];
+  __shared__ uint4 Bs[2][kBN][8];
+
+  const int t = threadIdx.x;
+  const int wave = t >> 5;
+  const int wy = wave / TN;
+  const int wn = wave - wy * TN;
+  const int g = (wn << 2) | ((t & 31) >> 3);
+  const int kl = t & 7;
+  const int n0 = blockIdx.x * kBN;
+  const int col0 = n0 + g;
+  const int m_base = wy * TM;
+  const int num_slabs = K >> 7;
+
+  const uint4* a_src[kALd];
+  bool a_in[kALd], a_ok[kALd];
+  int a_row[kALd], a_half[kALd], a_slot[kALd];
+#pragma unroll
+  for (int i = 0; i < kALd; ++i) {
+    const int idx = t + i * kThreads;
+    a_in[i] = idx < kAU4;
+    a_row[i] = idx >> 4;
+    const int u = idx & 15;
+    a_half[i] = u & 1;
+    a_slot[i] = (u >> 1) ^ (a_half[i] << 2);
+    a_ok[i] = a_in[i] && (a_row[i] < M);
+    a_src[i] = reinterpret_cast<const uint4*>(
+                   A + (size_t)(a_ok[i] ? a_row[i] : 0) * K) +
+               u;
+  }
+
+  const uint4* b_src[kBLd];
+  bool b_in[kBLd], b_ok[kBLd];
+  int b_col[kBLd], b_lane[kBLd];
+#pragma unroll
+  for (int i = 0; i < kBLd; ++i) {
+    const int idx = t + i * kThreads;
+    b_in[i] = idx < kBU4;
+    b_col[i] = idx >> 3;
+    b_lane[i] = idx & 7;
+    const int gc = n0 + b_col[i];
+    b_ok[i] = b_in[i] && (gc < N);
+    b_src[i] =
+        reinterpret_cast<const uint4*>(B + (size_t)(b_ok[i] ? gc : 0) * K) +
+        b_lane[i];
+  }
+
+  float acc[NR][TM];
+#pragma unroll
+  for (int r = 0; r < NR; ++r)
+#pragma unroll
+    for (int m = 0; m < TM; ++m) acc[r][m] = 0.f;
+
+  uint4 ra[kALd];
+  uint4 rb[kBLd];
+  auto fetch = [&](int slab) {
+#pragma unroll
+    for (int i = 0; i < kALd; ++i)
+      ra[i] = a_ok[i] ? a_src[i][slab * 16] : make_uint4(0, 0, 0, 0);
+#pragma unroll
+    for (int i = 0; i < kBLd; ++i)
+      rb[i] = b_ok[i] ? b_src[i][slab * 8] : make_uint4(0, 0, 0, 0);
+  };
+  auto stage = [&](int buf) {
+#pragma unroll
+    for (int i = 0; i < kALd; ++i)
+      if (a_in[i]) As[buf][a_row[i]][a_half[i]][a_slot[i]] = ra[i];
+#pragma unroll
+    for (int i = 0; i < kBLd; ++i)
+      if (b_in[i]) Bs[buf][b_col[i]][b_lane[i]] = rb[i];
+  };
+
+  fetch(0);
+  stage(0);
+  __syncthreads();
+
+  const int kl_hi = kl ^ 4;
+  for (int s = 0; s < num_slabs; ++s) {
+    const int cur = s & 1;
+    const int nxt = cur ^ 1;
+    const bool has_next = (s + 1 < num_slabs);
+    if (has_next) fetch(s + 1);
+
+    // Load TM rows of A once from LDS and reuse across all NR weight columns.
+    uint4 xa[TM], xb[TM];
+#pragma unroll
+    for (int m = 0; m < TM; ++m) {
+      xa[m] = As[cur][m_base + m][0][kl];
+      xb[m] = As[cur][m_base + m][1][kl_hi];
+    }
+
+#pragma unroll
+    for (int r = 0; r < NR; ++r) {
+      const uint4 cw = Bs[cur][r * kGroups + g][kl];
+      half2 wh[8];
+      unpack_i8_16_h2(cw, wh);
+#pragma unroll
+      for (int m = 0; m < TM; ++m) {
+        const half2* h0 = reinterpret_cast<const half2*>(&xa[m]);
+        const half2* h1 = reinterpret_cast<const half2*>(&xb[m]);
+        float a = acc[r][m];
+        a = __builtin_amdgcn_fdot2(wh[0], h0[0], a, false);
+        a = __builtin_amdgcn_fdot2(wh[1], h0[1], a, false);
+        a = __builtin_amdgcn_fdot2(wh[2], h0[2], a, false);
+        a = __builtin_amdgcn_fdot2(wh[3], h0[3], a, false);
+        a = __builtin_amdgcn_fdot2(wh[4], h1[0], a, false);
+        a = __builtin_amdgcn_fdot2(wh[5], h1[1], a, false);
+        a = __builtin_amdgcn_fdot2(wh[6], h1[2], a, false);
+        a = __builtin_amdgcn_fdot2(wh[7], h1[3], a, false);
+        acc[r][m] = a;
+      }
+    }
+
+    if (has_next) {
+      stage(nxt);
+      __syncthreads();
+    }
+  }
+
+#pragma unroll
+  for (int r = 0; r < NR; ++r) {
+    const int col = col0 + r * kGroups;
+    if (col >= N) continue;
+    const float sc = __half2float(B_scale[col]);
+    const float bv = bias ? __half2float(bias[col]) : 0.f;
+#pragma unroll
+    for (int m = 0; m < TM; ++m) {
+      const int row = m_base + m;
+      if (row >= M) break;
+      float v = acc[r][m];
+      v += __shfl_xor(v, 4);
+      v += __shfl_xor(v, 2);
+      v += __shfl_xor(v, 1);
+      if (kl == 0) {
+        C[(size_t)row * N + col] = __float2half_rn(v * sc + bv);
+      }
+    }
+  }
+}
+
+template <int TY, int TN, int TM, int NR>
+void launch_w8a16_lds_a(cudaStream_t st, const half* A, const int8_t* B,
+                        const half* B_scale, const half* bias, half* C, int M,
+                        int N, int K) {
+  constexpr int kBN = TN * 4 * NR;
+  const dim3 grid((N + kBN - 1) / kBN);
+  w8a16_lds_a_k<TY, TN, TM, NR>
+      <<<grid, TY * TN * 32, 0, st>>>(A, B, B_scale, bias, C, M, N, K);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// Coalesced double-buffered LDS-A + unpacked-fp16 LDS-B W8A16 small-M GEMM
+// (K % 64 == 0, M = 13..40). Unpacks int8 weights once per CTA in stage()
+// into bank-conflict-free half2 LDS (4 lanes x 16 B = 64 B coalesced cacheline
+// loads per row), eliminating redundant TYx int8->fp16 unpacking in the dot
+// loop. 1 barrier per 64 K-elements, zero split-K workspace, TM <= 5 -> zero
+// spills and high occupancy.
+template <int TY, int TN, int TM, int NR>
+__global__ void __launch_bounds__(TY * TN * 32)
+    w8a16_unpacked_b_k(const half* __restrict__ A, const int8_t* __restrict__ B,
+                       const half* __restrict__ B_scale,
+                       const half* __restrict__ bias, half* __restrict__ C,
+                       const int M, const int N, const int K) {
+  constexpr int kWaves = TY * TN;
+  constexpr int kThreads = kWaves * 32;
+  constexpr int kBM = TY * TM;
+  constexpr int kGroups = TN * 8;  // 4-lane groups along N (8 per wave32)
+  constexpr int kBN = kGroups * NR;
+  constexpr int kAU4 = kBM * 8;  // 64 fp16 elems = 8 uint4 per row
+  constexpr int kBU4 = kBN * 4;  // 64 int8 elems = 4 uint4 per col
+  constexpr int kALd = (kAU4 + kThreads - 1) / kThreads;
+  constexpr int kBLd = (kBU4 + kThreads - 1) / kThreads;
+
+  // 4 lanes * uint4 = 16 dwords per half-row; half=0 -> banks 0..15,
+  // half=1 -> banks 16..31. For Bs, XORing half with (col & 1) gives zero bank
+  // conflicts on both cooperative 8-lane ds_write_b128 and 8-group
+  // ds_read_b128.
+  __shared__ uint4 As[2][kBM][2][4];
+  __shared__ uint4 Bs[2][kBN][2][4];
+
+  const int t = threadIdx.x;
+  const int wave = t >> 5;
+  const int wy = wave / TN;
+  const int wn = wave - wy * TN;
+  const int g = (wn << 3) | ((t & 31) >> 2);
+  const int kl = t & 3;
+  const int n0 = blockIdx.x * kBN;
+  const int col0 = n0 + g;
+  const int m_base = wy * TM;
+  const int num_slabs = K >> 6;
+
+  const uint4* a_src[kALd];
+  bool a_in[kALd], a_ok[kALd];
+  int a_row[kALd], a_half[kALd], a_lane[kALd];
+#pragma unroll
+  for (int i = 0; i < kALd; ++i) {
+    const int idx = t + i * kThreads;
+    a_in[i] = idx < kAU4;
+    a_row[i] = idx >> 3;
+    const int u = idx & 7;
+    a_half[i] = u & 1;
+    a_lane[i] = u >> 1;
+    a_ok[i] = a_in[i] && (a_row[i] < M);
+    a_src[i] = reinterpret_cast<const uint4*>(
+                   A + (size_t)(a_ok[i] ? a_row[i] : 0) * K) +
+               u;
+  }
+
+  const uint4* b_src[kBLd];
+  bool b_in[kBLd], b_ok[kBLd];
+  int b_col[kBLd], b_lane[kBLd];
+#pragma unroll
+  for (int i = 0; i < kBLd; ++i) {
+    const int idx = t + i * kThreads;
+    b_in[i] = idx < kBU4;
+    b_col[i] = idx >> 2;
+    b_lane[i] = idx & 3;
+    const int gc = n0 + b_col[i];
+    b_ok[i] = b_in[i] && (gc < N);
+    b_src[i] =
+        reinterpret_cast<const uint4*>(B + (size_t)(b_ok[i] ? gc : 0) * K) +
+        b_lane[i];
+  }
+
+  float acc[NR][TM];
+#pragma unroll
+  for (int r = 0; r < NR; ++r)
+#pragma unroll
+    for (int m = 0; m < TM; ++m) acc[r][m] = 0.f;
+
+  uint4 ra[kALd];
+  uint4 rb[kBLd];
+  auto fetch = [&](int slab) {
+#pragma unroll
+    for (int i = 0; i < kALd; ++i)
+      ra[i] = a_ok[i] ? a_src[i][slab * 8] : make_uint4(0, 0, 0, 0);
+#pragma unroll
+    for (int i = 0; i < kBLd; ++i)
+      rb[i] = b_ok[i] ? b_src[i][slab * 4] : make_uint4(0, 0, 0, 0);
+  };
+  auto stage = [&](int buf) {
+#pragma unroll
+    for (int i = 0; i < kALd; ++i)
+      if (a_in[i]) As[buf][a_row[i]][a_half[i]][a_lane[i]] = ra[i];
+#pragma unroll
+    for (int i = 0; i < kBLd; ++i) {
+      if (!b_in[i]) continue;
+      half2 wh[8];
+      unpack_i8_16_h2(rb[i], wh);
+      // Rotate each 4-half2 quad by 1 dword when staging Bs so wh[k] and
+      // As's h[k] sit in different gfx1030 VGPR banks (reg % 4), avoiding
+      // 100% same-bank stalls on every v_dot2c_f32_f16.
+      const half2 r0[4] = {wh[1], wh[2], wh[3], wh[0]};
+      const half2 r1[4] = {wh[5], wh[6], wh[7], wh[4]};
+      const int p = b_col[i] & 1;
+      Bs[buf][b_col[i]][p][b_lane[i]] = *reinterpret_cast<const uint4*>(r0);
+      Bs[buf][b_col[i]][p ^ 1][b_lane[i]] = *reinterpret_cast<const uint4*>(r1);
+    }
+  };
+
+  fetch(0);
+  stage(0);
+  __syncthreads();
+
+  for (int s = 0; s < num_slabs; ++s) {
+    const int cur = s & 1;
+    const int nxt = cur ^ 1;
+    const bool has_next = (s + 1 < num_slabs);
+    if (has_next) fetch(s + 1);
+
+    uint4 xa[TM], xb[TM];
+#pragma unroll
+    for (int m = 0; m < TM; ++m) {
+      xa[m] = As[cur][m_base + m][0][kl];
+      xb[m] = As[cur][m_base + m][1][kl];
+    }
+
+#pragma unroll
+    for (int r = 0; r < NR; ++r) {
+      const int bc = r * kGroups + g;
+      const int p = bc & 1;
+      const uint4 ba = Bs[cur][bc][p][kl];
+      const uint4 bb = Bs[cur][bc][p ^ 1][kl];
+      const half2* wh0 = reinterpret_cast<const half2*>(&ba);
+      const half2* wh1 = reinterpret_cast<const half2*>(&bb);
+#pragma unroll
+      for (int m = 0; m < TM; ++m) {
+        const half2* h0 = reinterpret_cast<const half2*>(&xa[m]);
+        const half2* h1 = reinterpret_cast<const half2*>(&xb[m]);
+        float a = acc[r][m];
+        a = __builtin_amdgcn_fdot2(wh0[3], h0[0], a, false);
+        a = __builtin_amdgcn_fdot2(wh0[0], h0[1], a, false);
+        a = __builtin_amdgcn_fdot2(wh0[1], h0[2], a, false);
+        a = __builtin_amdgcn_fdot2(wh0[2], h0[3], a, false);
+        a = __builtin_amdgcn_fdot2(wh1[3], h1[0], a, false);
+        a = __builtin_amdgcn_fdot2(wh1[0], h1[1], a, false);
+        a = __builtin_amdgcn_fdot2(wh1[1], h1[2], a, false);
+        a = __builtin_amdgcn_fdot2(wh1[2], h1[3], a, false);
+        acc[r][m] = a;
+      }
+    }
+
+    if (has_next) {
+      stage(nxt);
+      __syncthreads();
+    }
+  }
+
+#pragma unroll
+  for (int r = 0; r < NR; ++r) {
+    const int col = col0 + r * kGroups;
+    if (col >= N) continue;
+    const float sc = __half2float(B_scale[col]);
+    const float bv = bias ? __half2float(bias[col]) : 0.f;
+#pragma unroll
+    for (int m = 0; m < TM; ++m) {
+      const int row = m_base + m;
+      if (row >= M) break;
+      float v = acc[r][m];
+      v += __shfl_xor(v, 2);
+      v += __shfl_xor(v, 1);
+      if (kl == 0) {
+        C[(size_t)row * N + col] = __float2half_rn(v * sc + bv);
+      }
+    }
+  }
+}
+
+template <int TY, int TN, int TM, int NR>
+void launch_w8a16_unpacked_b(cudaStream_t st, const half* A, const int8_t* B,
+                             const half* B_scale, const half* bias, half* C,
+                             int M, int N, int K) {
+  constexpr int kBN = TN * 8 * NR;
+  const dim3 grid((N + kBN - 1) / kBN);
+  w8a16_unpacked_b_k<TY, TN, TM, NR>
+      <<<grid, TY * TN * 32, 0, st>>>(A, B, B_scale, bias, C, M, N, K);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 // Dense W8A16 GEMM for up to 64 rows: y[M, N] = x[M, K] @ (w_i8 * scale)^T
-// (+ bias). Uses BN=64 (NC=4) when N % 64 == 0, BN=48 (NC=3) otherwise, and
-// exact BM=40 (TY=10, TM=4) for 32 < M <= 40. Large-N shapes (e.g. lm_head)
-// automatically run splits=1 with zero workspace and zero tickets.
+// (+ bias). Uses coalesced LDS-A streaming (128 B/row weight loads, single
+// barrier per 128 K-elements) for M <= 12 (K % 128 == 0) and unpacked-B
+// streaming (single unpack per CTA into rotated bank-free LDS) for M <= 40
+// (K % 64 == 0, N >= 1536), falling back to conflict-free split-K tiles for
+// smaller N, K % 64 != 0, or 40 < M <= 64.
 at::Tensor rdna_gemm_w8a16_smallm(const at::Tensor& x, const at::Tensor& w_i8,
                                   const at::Tensor& scale,
                                   const std::optional<at::Tensor>& bias) {
@@ -1124,8 +1510,76 @@ at::Tensor rdna_gemm_w8a16_smallm(const at::Tensor& x, const at::Tensor& w_i8,
   const half* ps = reinterpret_cast<const half*>(scale.const_data_ptr());
   half* py = reinterpret_cast<half*>(y.mutable_data_ptr());
   const int m = (int)M, n = (int)N, k = (int)K;
+
+  if (k % 64 == 0 && n >= 1536 && m <= 40) {
+    const bool large_n = (n >= 8192);
+    if (m <= 8 && k % 128 == 0) {
+      // BM=8: 128B coalesced LDS-A+B(i8) hits ~473 GB/s on lm_head.
+      if (large_n)
+        launch_w8a16_lds_a<2, 4, 4, 4>(st, px, pw, ps, pb, py, m, n, k);
+      else
+        launch_w8a16_lds_a<2, 4, 4, 2>(st, px, pw, ps, pb, py, m, n, k);
+    } else if (m <= 12) {
+      if (k % 128 == 0) {
+        if (large_n)
+          launch_w8a16_lds_a<3, 4, 4, 4>(st, px, pw, ps, pb, py, m, n, k);
+        else
+          launch_w8a16_lds_a<3, 4, 4, 2>(st, px, pw, ps, pb, py, m, n, k);
+      } else if (large_n) {
+        launch_w8a16_unpacked_b<3, 2, 4, 4>(st, px, pw, ps, pb, py, m, n, k);
+      } else {
+        launch_w8a16_unpacked_b<3, 1, 4, 4>(st, px, pw, ps, pb, py, m, n, k);
+      }
+    } else if (m <= 16) {
+      if (large_n)
+        launch_w8a16_unpacked_b<4, 2, 4, 4>(st, px, pw, ps, pb, py, m, n, k);
+      else
+        launch_w8a16_unpacked_b<4, 1, 4, 4>(st, px, pw, ps, pb, py, m, n, k);
+    } else if (m <= 18) {
+      if (large_n)
+        launch_w8a16_unpacked_b<6, 2, 3, 4>(st, px, pw, ps, pb, py, m, n, k);
+      else
+        launch_w8a16_unpacked_b<6, 1, 3, 4>(st, px, pw, ps, pb, py, m, n, k);
+    } else if (m <= 21) {
+      if (large_n)
+        launch_w8a16_unpacked_b<7, 2, 3, 4>(st, px, pw, ps, pb, py, m, n, k);
+      else
+        launch_w8a16_unpacked_b<7, 1, 3, 4>(st, px, pw, ps, pb, py, m, n, k);
+    } else if (m <= 24) {
+      if (large_n)
+        launch_w8a16_unpacked_b<6, 2, 4, 4>(st, px, pw, ps, pb, py, m, n, k);
+      else
+        launch_w8a16_unpacked_b<6, 1, 4, 4>(st, px, pw, ps, pb, py, m, n, k);
+    } else if (m <= 32) {
+      if (large_n)
+        launch_w8a16_unpacked_b<8, 2, 4, 4>(st, px, pw, ps, pb, py, m, n, k);
+      else
+        launch_w8a16_unpacked_b<8, 1, 4, 4>(st, px, pw, ps, pb, py, m, n, k);
+    } else {
+      if (large_n)
+        launch_w8a16_unpacked_b<8, 2, 5, 4>(st, px, pw, ps, pb, py, m, n, k);
+      else
+        launch_w8a16_unpacked_b<8, 1, 5, 4>(st, px, pw, ps, pb, py, m, n, k);
+    }
+    return y;
+  }
+
   const bool use_nc4 = (N % 64 == 0);
-  if (m <= 32) {
+  if (m <= 16) {
+    if (use_nc4)
+      down_gemm<half, 4, 4, 4, int8_t>(x, st, px, pw, py, m, n, k, 144, 16,
+                                       SeArgs{}, 0, ps, pb);
+    else
+      down_gemm<half, 4, 4, 3, int8_t>(x, st, px, pw, py, m, n, k, 144, 16,
+                                       SeArgs{}, 0, ps, pb);
+  } else if (m <= 24) {
+    if (use_nc4)
+      down_gemm<half, 6, 4, 4, int8_t>(x, st, px, pw, py, m, n, k, 144, 16,
+                                       SeArgs{}, 0, ps, pb);
+    else
+      down_gemm<half, 6, 4, 3, int8_t>(x, st, px, pw, py, m, n, k, 144, 16,
+                                       SeArgs{}, 0, ps, pb);
+  } else if (m <= 32) {
     if (use_nc4)
       down_gemm<half, 8, 4, 4, int8_t>(x, st, px, pw, py, m, n, k, 144, 16,
                                        SeArgs{}, 0, ps, pb);

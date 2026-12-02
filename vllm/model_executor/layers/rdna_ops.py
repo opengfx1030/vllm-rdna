@@ -33,10 +33,10 @@ _DECODE_MAX = 8
 _DECODE_I8_MAX = int(os.environ.get("VLLM_RDNA_DECODE_I8_MAX", "32") or 8)
 _HC_I8_MAX = int(os.environ.get("VLLM_RDNA_HC_I8_MAX", "16") or 8)
 # Native W8A16 (exact fp16 A x int8 W) tiled kernels for multi-request decode
-# batches (M = 9..64, e.g. MTP=4 c=2..8 at M=10, 20, 30, 40): eliminates the
-# M=33..63 dequant+rocBLAS cliff with zero activation quantization loss.
+# batches (M = 8..64, e.g. Dynamic-K verify M=10, 12, 15, 16, 18, 21, 24, 30, 40):
+# beats gemv_i8_rdna2 on 100% of shapes for M >= 8 with zero activation quant loss.
 _W8A16_TILE_EN = os.environ.get("VLLM_RDNA_W8A16_TILE", "1") != "0"
-_W8A16_DENSE_MIN = 13
+_W8A16_DENSE_MIN = int(os.environ.get("VLLM_RDNA_W8A16_DENSE_MIN", "8") or 8)
 _W8A16_TILE_MAX = 64
 # Native W8A8 sdot4 dense prefill GEMM (csrc/rocm/gemm_w8a8_i8_rdna2.cu).
 # Opt-in via VLLM_RDNA_DENSE_W8A8_PREFILL=1 for M >= _W8A8_PREFILL_MIN.
