@@ -68,12 +68,26 @@ at::Tensor gemm_w8a8_i8_prequant_act_rdna2(
     const at::Tensor& w_i8, const at::Tensor& w_scale,
     const std::optional<at::Tensor>& bias, int64_t design,
     const std::optional<at::Tensor>& w_colsum, bool asym);
+std::tuple<at::Tensor, at::Tensor, at::Tensor> w8a8_quant_act_rdna2(
+    const at::Tensor& x, bool asym,
+    const std::optional<at::Tensor>& shift = std::nullopt);
 at::Tensor rdna_hc_up_gate_mix_prefill_i8(
     const at::Tensor& dai, const at::Tensor& w_up_i8,
     const at::Tensor& w_up_scale, const at::Tensor& xn, int64_t lora_rank,
     int64_t hc_count, const std::optional<at::Tensor>& w_colsum, bool asym,
     const std::optional<at::Tensor>& shift,
     const std::optional<at::Tensor>& bias, int64_t rot,
+    const std::optional<at::Tensor>& inj_out = std::nullopt);
+at::Tensor rdna_hc_down_up_mix_prefill_i8(
+    const at::Tensor& y_i8, const at::Tensor& y_scale, const at::Tensor& y_base,
+    const at::Tensor& w_down_i8, const at::Tensor& w_down_scale,
+    const std::optional<at::Tensor>& w_down_bias,
+    const std::optional<at::Tensor>& w_down_colsum, bool asym_down,
+    const at::Tensor& w_up_i8, const at::Tensor& w_up_scale,
+    const at::Tensor& xn, int64_t lora_rank, int64_t hc_count,
+    const std::optional<at::Tensor>& w_up_colsum, bool asym_up,
+    const std::optional<at::Tensor>& up_shift,
+    const std::optional<at::Tensor>& up_bias, int64_t rot,
     const std::optional<at::Tensor>& inj_out = std::nullopt);
 // int8 shadow -> fp16 weight, bit-identical to torch.mul(w, scale[:, None]).
 void dequant_i8_f16_rdna2(const at::Tensor& weight_i8, const at::Tensor& scale,
@@ -88,7 +102,9 @@ at::Tensor se_prefill_w8a8_rdna2(
     const at::Tensor& s2, const std::optional<at::Tensor>& b2,
     const std::optional<at::Tensor>& w2_colsum,
     const std::optional<at::Tensor>& shift2, const at::Tensor& w_gate,
-    bool asym);
+    bool asym, const std::optional<at::Tensor>& x_i8_out = std::nullopt,
+    const std::optional<at::Tensor>& x_scale_out = std::nullopt,
+    const std::optional<at::Tensor>& x_base_out = std::nullopt);
 at::Tensor gemm_skinny_n_f16_rdna2(const at::Tensor& x, const at::Tensor& w,
                                    const std::optional<at::Tensor>& bias);
 std::tuple<at::Tensor, at::Tensor> rdna_gemv_act(

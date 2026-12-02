@@ -136,6 +136,10 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
   rocm_ops.impl("gemm_w8a8_i8_prequant_act_rdna2", torch::kCUDA,
                 &gemm_w8a8_i8_prequant_act_rdna2);
   rocm_ops.def(
+      "w8a8_quant_act_rdna2(Tensor x, bool asym=False, "
+      "Tensor? shift=None) -> (Tensor, Tensor, Tensor)");
+  rocm_ops.impl("w8a8_quant_act_rdna2", torch::kCUDA, &w8a8_quant_act_rdna2);
+  rocm_ops.def(
       "rdna_hc_up_gate_mix_prefill_i8(Tensor dai, Tensor w_up_i8, "
       "Tensor w_up_scale, Tensor xn, int lora_rank, int hc_count, "
       "Tensor? w_colsum=None, bool asym=False, Tensor? shift=None, "
@@ -143,13 +147,24 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
   rocm_ops.impl("rdna_hc_up_gate_mix_prefill_i8", torch::kCUDA,
                 &rdna_hc_up_gate_mix_prefill_i8);
   rocm_ops.def(
+      "rdna_hc_down_up_mix_prefill_i8(Tensor y_i8, Tensor y_scale, "
+      "Tensor y_base, Tensor w_down_i8, Tensor w_down_scale, "
+      "Tensor? w_down_bias, Tensor? w_down_colsum, bool asym_down, "
+      "Tensor w_up_i8, Tensor w_up_scale, Tensor xn, int lora_rank, "
+      "int hc_count, Tensor? w_up_colsum=None, bool asym_up=False, "
+      "Tensor? up_shift=None, Tensor? up_bias=None, int rot=0, "
+      "Tensor(a!)? inj_out=None) -> Tensor");
+  rocm_ops.impl("rdna_hc_down_up_mix_prefill_i8", torch::kCUDA,
+                &rdna_hc_down_up_mix_prefill_i8);
+  rocm_ops.def(
       "se_gate_mul_f16_rdna2(Tensor x, Tensor w_gate, Tensor(a!) out) -> ()");
   rocm_ops.impl("se_gate_mul_f16_rdna2", torch::kCUDA, &se_gate_mul_f16_rdna2);
   rocm_ops.def(
       "se_prefill_w8a8_rdna2(Tensor x, Tensor w1_i8, Tensor s1, Tensor? b1, "
       "Tensor? w1_colsum, Tensor? shift1, Tensor w2_i8, Tensor s2, "
       "Tensor? b2, Tensor? w2_colsum, Tensor? shift2, Tensor w_gate, "
-      "bool asym=False) -> Tensor");
+      "bool asym=False, Tensor(a!)? x_i8_out=None, "
+      "Tensor(b!)? x_scale_out=None, Tensor(c!)? x_base_out=None) -> Tensor");
   rocm_ops.impl("se_prefill_w8a8_rdna2", torch::kCUDA, &se_prefill_w8a8_rdna2);
   rocm_ops.def(
       "gemm_skinny_n_f16_rdna2(Tensor x, Tensor w, Tensor? bias=None) -> "

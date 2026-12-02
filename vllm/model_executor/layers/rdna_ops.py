@@ -116,6 +116,43 @@ def _ntok(x: torch.Tensor) -> int:
 
 
 # ---------------------------------------------------------------- dense int8 shadow
+# Per-(capturing, stream) 1-entry cache of pre-quantized W8A8 activations for
+# shared block_input consumers (MLP shared_expert -> router gate; QSA qkv_proj
+# -> index_qk_proj). Cleared at every HC boundary to prevent stale data_ptr
+# reuse across layers; gated on shift is None and x._version match.
+_PREQUANT_CACHE: dict[
+    tuple[bool, int],
+    tuple[
+        torch.Tensor,
+        int,
+        int,
+        int,
+        int,
+        bool,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        bool,
+    ],
+] = {}
+
+
+def _prequant_key(device: torch.device) -> tuple[bool, int]:
+    return (
+        torch.cuda.is_current_stream_capturing(),
+        torch.cuda.current_stream(device).cuda_stream,
+    )
+
+
+def _tensor_version(t: torch.Tensor) -> int:
+    return -1 if t.is_inference() else t._version
+
+
+def _invalidate_prequant_cache(device: torch.device) -> None:
+    if _PREQUANT_CACHE:
+        _PREQUANT_CACHE.pop(_prequant_key(device), None)
+
+
 def _rdna_dense_gemm(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -146,13 +183,69 @@ def _rdna_dense_gemm(
         calib.observe(key, x2)
         z = calib.shift_for(key, weight_i8.device)
         b = calib.bias_for(key, weight_i8, scale, bias, torch.float16)
+        asym = _W8A8_ASYM and colsum is not None
+        if z is None and not calib.capture() and x.is_contiguous():
+            ck = _prequant_key(x2.device)
+            hit = _PREQUANT_CACHE.get(ck)
+            m, k = x2.shape
+            ver = _tensor_version(x2)
+            if (
+                hit is not None
+                and hit[1] == x2.data_ptr()
+                and hit[2] == ver
+                and hit[3] == m
+                and hit[4] == k
+                and hit[5] == asym
+            ):
+                if hit[9]:
+                    _PREQUANT_CACHE.pop(ck, None)
+                out = ops.gemm_w8a8_i8_prequant_act_rdna2(
+                    hit[6],
+                    hit[7],
+                    hit[8],
+                    weight_i8,
+                    scale,
+                    b,
+                    w_colsum=colsum,
+                    asym=asym,
+                )
+                return out.reshape(*x.shape[:-1], weight_i8.shape[0])
+            if (
+                not ck[0]
+                and k == 2560
+                and hasattr(torch.ops._rocm_C, "w8a8_quant_act_rdna2")
+            ):
+                a_i8, a_sc, a_base = ops.w8a8_quant_act_rdna2(x2, asym=asym)
+                _PREQUANT_CACHE[ck] = (
+                    x2,
+                    x2.data_ptr(),
+                    ver,
+                    m,
+                    k,
+                    asym,
+                    a_i8,
+                    a_sc,
+                    a_base,
+                    False,
+                )
+                out = ops.gemm_w8a8_i8_prequant_act_rdna2(
+                    a_i8,
+                    a_sc,
+                    a_base,
+                    weight_i8,
+                    scale,
+                    b,
+                    w_colsum=colsum,
+                    asym=asym,
+                )
+                return out.reshape(*x.shape[:-1], weight_i8.shape[0])
         out = ops.gemm_w8a8_i8_rdna2(
             x2,
             weight_i8,
             scale,
             b,
             w_colsum=colsum,
-            asym=_W8A8_ASYM and colsum is not None,
+            asym=asym,
             shift=z,
         )
         return out.reshape(*x.shape[:-1], weight_i8.shape[0])
@@ -197,6 +290,7 @@ def _rdna_hc_mix(
     have to copy (and which it specializes on the trace-time stride of).
     """
     n = _ntok(xn)
+    _invalidate_prequant_cache(xn.device)
     down_key = rdna_rot.key_for(w_down_i8, down_key)
     hc_max = _HC_I8_MAX if w_down_i8 is not None else _DECODE_MAX
     if 0 < n <= hc_max and xn.dtype == torch.float16 and xn.is_contiguous():
@@ -524,13 +618,21 @@ def _rdna_shared_expert(
             and w_gate.numel() == x2.size(-1)
             and hasattr(torch.ops._rocm_C, "se_prefill_w8a8_rdna2")
         ):
+            z1 = calib.shift_for(gu_key, w1_i8.device)
+            asym1 = _W8A8_ASYM and w1_colsum is not None
+            x_i8_out = x_sc_out = x_base_out = None
+            if z1 is None and x.is_contiguous() and x2.size(-1) == 2560:
+                m_se, k_se = x2.shape
+                x_i8_out = torch.empty((m_se, k_se), dtype=torch.int8, device=x2.device)
+                x_sc_out = torch.empty((m_se,), dtype=torch.float32, device=x2.device)
+                x_base_out = torch.empty((m_se,), dtype=torch.float32, device=x2.device)
             out = ops.se_prefill_w8a8_rdna2(
                 x2,
                 w1_i8,
                 s1,
                 calib.bias_for(gu_key, w1_i8, s1, None, torch.float16),
                 w1_colsum if _W8A8_ASYM else None,
-                calib.shift_for(gu_key, w1_i8.device),
+                z1,
                 w2_i8,
                 s2,
                 calib.bias_for(down_key, w2_i8, s2, None, torch.float16),
@@ -538,7 +640,23 @@ def _rdna_shared_expert(
                 calib.shift_for(down_key, w2_i8.device),
                 w_gate.reshape(-1).contiguous(),
                 _W8A8_ASYM,
+                x_i8_out,
+                x_sc_out,
+                x_base_out,
             )
+            if x_i8_out is not None:
+                _PREQUANT_CACHE[_prequant_key(x2.device)] = (
+                    x2,
+                    x2.data_ptr(),
+                    _tensor_version(x2),
+                    x2.shape[0],
+                    x2.shape[1],
+                    asym1,
+                    x_i8_out,
+                    x_sc_out,
+                    x_base_out,
+                    True,
+                )
             return out.reshape(*x.shape[:-1], out.shape[-1])
         if not _w8a8_excluded(gu_key):
             calib.observe(gu_key, x2)
@@ -665,6 +783,7 @@ def _rdna_hc_combine_mix(
     up_key: str = "",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     n = _ntok(residual)
+    _invalidate_prequant_cache(residual.device)
     if (
         _HC_COMBINE_QUANT_EN
         and _HC_W8A8_DOWN_EN
@@ -710,6 +829,42 @@ def _rdna_hc_combine_mix(
             eps,
             asym_down,
         )
+        inj_cols = _hc_inj_cols(w_down_i8, lora_rank, hc_count)
+        if (
+            _HC_W8A8_UP_EN
+            and w_up_i8 is not None
+            and s_up is not None
+            and hasattr(torch.ops._rocm_C, "rdna_hc_down_up_mix_prefill_i8")
+            and lora_rank % 64 == 0
+            and w_down_i8.shape[0] % 8 == 0
+            and w_up_i8.shape[1] == lora_rank
+            and w_up_i8.shape[0] == xn.shape[1]
+        ):
+            wu, su, cu, up_rot = rdna_rot.select(up_key, w_up_i8, s_up, w_up_colsum)
+            assert wu is not None and su is not None
+            inj = torch.empty((n, inj_cols), dtype=residual.dtype, device=residual.device)
+            block_input = ops.rdna_hc_down_up_mix_prefill_i8(
+                y_i8,
+                y_sc,
+                y_base,
+                w_down_i8,
+                s_down,
+                bd,
+                w_down_colsum if asym_down else None,
+                asym_down,
+                wu,
+                su,
+                xn,
+                lora_rank,
+                hc_count,
+                w_up_colsum=cu,
+                asym_up=_HC_UP_ASYM and cu is not None,
+                up_shift=calib.shift_for(up_key, wu.device),
+                up_bias=calib.bias_for(up_key, wu, su, None, torch.float32, up_rot),
+                rot=up_rot,
+                inj_out=inj if inj_cols > 0 else None,
+            )
+            return out, block_input, inj
         dai = ops.gemm_w8a8_i8_prequant_act_rdna2(
             y_i8,
             y_sc,
@@ -720,7 +875,6 @@ def _rdna_hc_combine_mix(
             w_colsum=w_down_colsum,
             asym=asym_down,
         )
-        inj_cols = _hc_inj_cols(w_down_i8, lora_rank, hc_count)
         if (
             _HC_W8A8_UP_EN
             and w_up_i8 is not None

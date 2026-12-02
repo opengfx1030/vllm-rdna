@@ -2721,8 +2721,58 @@ if hasattr(torch.ops, "_rocm_C") and hasattr(
         shift2: torch.Tensor | None,
         w_gate: torch.Tensor,
         asym: bool = False,
+        x_i8_out: torch.Tensor | None = None,
+        x_scale_out: torch.Tensor | None = None,
+        x_base_out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         return x.new_empty((x.shape[0], w2_i8.shape[0]))
+
+
+if hasattr(torch.ops, "_rocm_C") and hasattr(
+    torch.ops._rocm_C, "w8a8_quant_act_rdna2"
+):
+
+    @register_fake("_rocm_C::w8a8_quant_act_rdna2")
+    def _w8a8_quant_act_rdna2_fake(
+        x: torch.Tensor,
+        asym: bool = False,
+        shift: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        m, k = x.shape
+        return (
+            x.new_empty((m, k), dtype=torch.int8),
+            x.new_empty((m,), dtype=torch.float32),
+            x.new_empty((m,), dtype=torch.float32),
+        )
+
+
+if hasattr(torch.ops, "_rocm_C") and hasattr(
+    torch.ops._rocm_C, "rdna_hc_down_up_mix_prefill_i8"
+):
+
+    @register_fake("_rocm_C::rdna_hc_down_up_mix_prefill_i8")
+    def _rdna_hc_down_up_mix_prefill_i8_fake(
+        y_i8: torch.Tensor,
+        y_scale: torch.Tensor,
+        y_base: torch.Tensor,
+        w_down_i8: torch.Tensor,
+        w_down_scale: torch.Tensor,
+        w_down_bias: torch.Tensor | None,
+        w_down_colsum: torch.Tensor | None,
+        asym_down: bool,
+        w_up_i8: torch.Tensor,
+        w_up_scale: torch.Tensor,
+        xn: torch.Tensor,
+        lora_rank: int,
+        hc_count: int,
+        w_up_colsum: torch.Tensor | None = None,
+        asym_up: bool = False,
+        up_shift: torch.Tensor | None = None,
+        up_bias: torch.Tensor | None = None,
+        rot: int = 0,
+        inj_out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return xn.new_empty((y_i8.shape[0], xn.shape[1] // hc_count))
 
 
 if hasattr(torch.ops, "_rocm_C") and hasattr(
@@ -6366,6 +6416,60 @@ def se_gate_mul_f16_rdna2(
     torch.ops._rocm_C.se_gate_mul_f16_rdna2(x, w_gate, out)
 
 
+def w8a8_quant_act_rdna2(
+    x: torch.Tensor,
+    asym: bool = False,
+    shift: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """gfx1030 per-token int8 activation quantization for W8A8 prefill."""
+    return torch.ops._rocm_C.w8a8_quant_act_rdna2(x, asym, shift)
+
+
+def rdna_hc_down_up_mix_prefill_i8(
+    y_i8: torch.Tensor,
+    y_scale: torch.Tensor,
+    y_base: torch.Tensor,
+    w_down_i8: torch.Tensor,
+    w_down_scale: torch.Tensor,
+    w_down_bias: torch.Tensor | None,
+    w_down_colsum: torch.Tensor | None,
+    asym_down: bool,
+    w_up_i8: torch.Tensor,
+    w_up_scale: torch.Tensor,
+    xn: torch.Tensor,
+    lora_rank: int,
+    hc_count: int,
+    w_up_colsum: torch.Tensor | None = None,
+    asym_up: bool = False,
+    up_shift: torch.Tensor | None = None,
+    up_bias: torch.Tensor | None = None,
+    rot: int = 0,
+    inj_out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """gfx1030 fused HC down split-K + silu/rot/quant + HC up mix."""
+    return torch.ops._rocm_C.rdna_hc_down_up_mix_prefill_i8(
+        y_i8,
+        y_scale,
+        y_base,
+        w_down_i8,
+        w_down_scale,
+        w_down_bias,
+        w_down_colsum,
+        asym_down,
+        w_up_i8,
+        w_up_scale,
+        xn,
+        lora_rank,
+        hc_count,
+        w_up_colsum,
+        asym_up,
+        up_shift,
+        up_bias,
+        rot,
+        inj_out,
+    )
+
+
 def se_prefill_w8a8_rdna2(
     x: torch.Tensor,
     w1_i8: torch.Tensor,
@@ -6380,6 +6484,9 @@ def se_prefill_w8a8_rdna2(
     shift2: torch.Tensor | None,
     w_gate: torch.Tensor,
     asym: bool = False,
+    x_i8_out: torch.Tensor | None = None,
+    x_scale_out: torch.Tensor | None = None,
+    x_base_out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """gfx1030 fused W8A8 shared expert prefill."""
     return torch.ops._rocm_C.se_prefill_w8a8_rdna2(
@@ -6396,6 +6503,9 @@ def se_prefill_w8a8_rdna2(
         shift2,
         w_gate,
         asym,
+        x_i8_out,
+        x_scale_out,
+        x_base_out,
     )
 
 
