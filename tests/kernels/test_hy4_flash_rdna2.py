@@ -1428,3 +1428,21 @@ def test_indexpool_paged_mqa_prefill_q64_bit_exact(batch_size, page_size, block_
         f"q64 diverged vs decode kernel for B={batch_size}, "
         f"page={page_size}, flat={block_flat}"
     )
+
+
+def test_rocm_rms_norm_batch_invariant():
+    """Verify _rocm_C.rms_norm is bit-identical across M < 256 and M >= 256."""
+    if not hasattr(torch.ops._rocm_C, "rms_norm"):
+        pytest.skip("Requires _rocm_C::rms_norm")
+    torch.manual_seed(17)
+    for hidden_size in (128, 512, 1024, 3072):
+        x = torch.randn(1024, hidden_size, device="cuda", dtype=torch.float16) * 0.5
+        w = torch.randn(hidden_size, device="cuda", dtype=torch.float16)
+        ref = torch.empty_like(x)
+        torch.ops._rocm_C.rms_norm(ref, x, w, 1e-6)
+        for m in (1, 6, 11, 86, 161, 255, 256, 344, 1024):
+            out = torch.empty_like(x[:m])
+            torch.ops._rocm_C.rms_norm(out, x[:m], w, 1e-6)
+            assert torch.equal(out, ref[:m]), (
+                f"_rocm_C.rms_norm diverged at H={hidden_size}, M={m}"
+            )
