@@ -254,3 +254,116 @@ def test_target_dependent_ar_prefill_prune_below_32_tokens(
         assert pruned_calls == []
         assert unpruned_calls == [num_tokens]
     assert torch.all(spec.draft_tokens[:, 0] == 7)
+
+
+def test_draft_speculator_idx_mapping_is_int32_on_rdna2(
+    monkeypatch, default_vllm_config
+) -> None:
+    """DraftModelSpeculator allocates persistent int32 idx_mapping on RDNA2 so
+    fused multi-step decode graphs avoid per-step int64->int32 casts."""
+    from types import SimpleNamespace
+
+    from vllm.v1.worker.gpu.spec_decode import speculator as spec_mod
+
+    monkeypatch.setattr(spec_mod, "on_rdna2_hip", lambda: True)
+    monkeypatch.setattr(spec_mod, "_target_feeds_hc_residual", lambda _: False)
+
+    class _StubDraftSpec(spec_mod.DraftModelSpeculator):
+        def init_cudagraph_manager(self, cudagraph_mode):
+            pass
+
+        def capture(self):
+            pass
+
+        def propose(self, *args, **kwargs):
+            return torch.empty(0)
+
+        def load_draft_model(self):
+            return None
+
+    draft_cfg = SimpleNamespace(
+        max_model_len=128,
+        get_hidden_size=lambda: 64,
+        get_vocab_size=lambda: 128,
+        hf_config=SimpleNamespace(),
+    )
+    cfg = SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            method="mtp",
+            num_speculative_tokens=4,
+            draft_model_config=draft_cfg,
+            draft_decode_context_parallel_size=None,
+            use_local_argmax_reduction=True,
+            enable_adaptive_verification=False,
+            draft_sample_method="greedy",
+        ),
+        parallel_config=SimpleNamespace(
+            data_parallel_size=1,
+            data_parallel_rank=0,
+            decode_context_parallel_size=1,
+            use_ubatching=False,
+        ),
+        scheduler_config=SimpleNamespace(
+            max_num_seqs=8,
+            max_num_batched_tokens=64,
+        ),
+        model_config=SimpleNamespace(
+            dtype=torch.float16,
+            use_fp64_gumbel=False,
+            max_model_len=128,
+        ),
+        watermark_config=None,
+    )
+    spec = _StubDraftSpec(cfg, torch.device("cpu"))
+    assert spec.idx_mapping.dtype == torch.int32
+
+
+def test_target_dependent_ar_aliases_mtp_hidden_buffer_zero_copy(
+    monkeypatch,
+) -> None:
+    """load_model aliases target_model.get_mtp_target_hidden_states() so
+    propose() skips the redundant [M, hc_count*H] copy."""
+    from types import SimpleNamespace
+
+    from vllm.v1.worker.gpu.spec_decode.target_dependent_ar import (
+        speculator as td_spec_mod,
+    )
+
+    class _StubSpec(td_spec_mod.TargetDependentARSpeculator):
+        def load_draft_model(self):
+            return None
+
+    spec = _StubSpec.__new__(_StubSpec)
+    spec.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(use_ubatching=False)
+    )
+    spec.pcp_manager = None
+    spec.supports_mm_inputs = False
+    spec.hidden_states = torch.zeros((16, 32), dtype=torch.float16)
+
+    target_buf = torch.arange(16 * 32, dtype=torch.float16).view(16, 32)
+    target_model = SimpleNamespace(get_mtp_target_hidden_states=lambda: target_buf)
+
+    monkeypatch.setattr(
+        td_spec_mod.AutoRegressiveSpeculator, "load_model", lambda self, m: None
+    )
+    spec.load_model(target_model)
+    assert spec.hidden_states is target_buf
+    assert spec.hidden_states.data_ptr() == target_buf.data_ptr()
+    # A slice of target_buf shares data_ptr and requires no copy.
+    view = target_buf[:4]
+    assert view.data_ptr() == spec.hidden_states.data_ptr()
+    assert view.is_contiguous()
+
+
+def test_qwen4_exp_mtp_uses_replicated_fc_projections() -> None:
+    """Qwen4ExpMultiTokenPredictor uses ReplicatedLinear for fc_embedding and
+    fc_hidden instead of ColumnParallelLinear(gather_output=True)."""
+    import inspect
+
+    from vllm.models.qwen4_exp.amd import mtp as amd_mtp
+
+    src = inspect.getsource(amd_mtp.Qwen4ExpMultiTokenPredictor)
+    assert "self.fc_embedding = ReplicatedLinear(" in src
+    assert "self.fc_hidden = ReplicatedLinear(" in src
+    assert "ColumnParallelLinear" not in src

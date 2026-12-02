@@ -1871,7 +1871,8 @@ void preprocess_mamba_align_fused_rdna2(
     torch::Tensor num_accepted_tokens,  // [max_num_reqs] int32 (in/out)
     torch::Tensor src_col,              // [max_num_reqs] int32 (out)
     torch::Tensor src_off,              // [max_num_reqs] int32 (out)
-    int64_t num_reqs, int64_t mamba_block_size);
+    int64_t num_reqs, int64_t mamba_block_size,
+    const std::optional<torch::Tensor>& collapse_acceptance = std::nullopt);
 
 void scatter_num_accepted_rdna2(torch::Tensor idx_mapping,
                                 torch::Tensor num_sampled,
@@ -1890,7 +1891,8 @@ void precopy_mamba_align_fused_rdna2(
     torch::Tensor state_group_indices, torch::Tensor state_dim_row_count,
     torch::Tensor state_dim_row_stride,
     const std::optional<torch::Tensor>& idx_mapping, int64_t num_reqs,
-    bool conv_state_dim_first, int64_t temporal_tiles);
+    bool conv_state_dim_first, int64_t temporal_tiles,
+    const std::optional<torch::Tensor>& collapse_acceptance = std::nullopt);
 
 void postprocess_mamba_fused_rdna2(
     torch::Tensor num_accepted_tokens, torch::Tensor mamba_state_idx,

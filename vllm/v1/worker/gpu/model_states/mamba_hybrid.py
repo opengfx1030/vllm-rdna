@@ -57,11 +57,8 @@ def _preprocess_mamba_align_fused(
     mamba_block_size: int,
     collapse_acceptance: torch.Tensor | None = None,
 ) -> None:
-    """Emit the align pre-copy columns and advance state_idx in one launch.
-
-    The HIP kernel has no zero-draft collapse (dynamic speculation only): with
-    a collapse flag, the Triton kernel runs."""
-    if _ON_RDNA2 and collapse_acceptance is None:
+    """Emit the align pre-copy columns and advance state_idx in one launch."""
+    if _ON_RDNA2:
         torch.ops._rocm_C.preprocess_mamba_align_fused_rdna2(
             idx_mapping,
             state_idx,
@@ -72,6 +69,7 @@ def _preprocess_mamba_align_fused(
             src_off,
             num_reqs,
             mamba_block_size,
+            collapse_acceptance,
         )
         return
 
@@ -203,12 +201,32 @@ class MambaHybridModelState(DefaultModelState):
                 self.max_num_reqs, dtype=torch.int32, device=self.device
             )
             # Dynamic speculation only: commit the accepted-token state when a
-            # request drops to zero drafts (fixed K never takes this path).
+            # request can drop to zero drafts (schedules with K > 0 everywhere
+            # never take this path).
             spec_config = vllm_config.speculative_config
+            needs_zero_draft_collapse = False
+            if (
+                spec_config is not None
+                and spec_config.uses_dynamic_speculative_decoding()
+            ):
+                if getattr(
+                    spec_config.speculator_config, "uses_adaptive_num_tokens", False
+                ):
+                    needs_zero_draft_collapse = True
+                else:
+                    from vllm.v1.spec_decode.dynamic.utils import (
+                        build_dynamic_sd_schedule_lookup,
+                    )
+
+                    dense_schedule = build_dynamic_sd_schedule_lookup(
+                        spec_config.num_speculative_tokens_per_batch_size,
+                        vllm_max_batch_size=self.max_num_reqs,
+                        vllm_num_speculative_tokens=vllm_config.num_speculative_tokens,
+                    )
+                    needs_zero_draft_collapse = any(k == 0 for k in dense_schedule[1:])
             self._mamba_collapse_acceptance_gpu = (
                 torch.zeros(self.max_num_reqs, dtype=torch.bool, device=self.device)
-                if spec_config is not None
-                and spec_config.uses_dynamic_speculative_decoding()
+                if needs_zero_draft_collapse
                 else None
             )
 

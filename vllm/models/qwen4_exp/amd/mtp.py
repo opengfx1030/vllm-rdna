@@ -26,7 +26,7 @@ from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig, replace, set_current_vllm_config
 from vllm.distributed import get_pp_group
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
-from vllm.model_executor.layers.linear import ColumnParallelLinear
+from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.exl3_ple import exl3_side_weights
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -232,19 +232,19 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             # embedding, fc_hidden (shared across HC branches) projects the
             # backbone hidden; the embedding is added as a residual to every
             # branch (see mtp_residual_linear_shared.md).
-            self.fc_embedding = ColumnParallelLinear(
+            # ReplicatedLinear avoids two TP all-gathers per draft step while
+            # loading the identical full weights and keeping INT8 shadowing.
+            self.fc_embedding = ReplicatedLinear(
                 self.hidden_size,
                 self.hidden_size,
-                gather_output=True,
                 bias=False,
                 return_bias=False,
                 quant_config=draft_vllm_config.quant_config,
                 prefix=f"{prefix}.fc_embedding",
             )
-            self.fc_hidden = ColumnParallelLinear(
+            self.fc_hidden = ReplicatedLinear(
                 self.hidden_size,
                 self.hidden_size,
-                gather_output=True,
                 bias=False,
                 return_bias=False,
                 quant_config=draft_vllm_config.quant_config,

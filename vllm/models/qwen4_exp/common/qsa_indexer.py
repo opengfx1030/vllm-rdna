@@ -697,6 +697,8 @@ class QSAIndexerMetadata(AttentionMetadata):
     # Key rows per physical cache block.
     storage_block_size: int
     compress_ratio: int
+    # Runner slot-mapping view updated in place during fused draft decode.
+    common_slot_mapping: torch.Tensor | None = None
 
 
 class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
@@ -712,6 +714,7 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
         device: torch.device,
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        self.supports_draft_decode_metadata_update = on_rdna2_hip()
         self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
         assert self.reorder_batch_threshold is not None
         self.is_circular_buffer = isinstance(kv_cache_spec, CircularBufferSpec)
@@ -824,6 +827,54 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
             max_seq_len=common_attn_metadata.max_seq_len,
             storage_block_size=self.storage_block_size,
             compress_ratio=self.compress_ratio,
+            common_slot_mapping=common_attn_metadata.slot_mapping,
+        )
+
+    def update_draft_decode_metadata(self, metadata: QSAIndexerMetadata) -> None:
+        """Rebuild QSA indexer metadata in place on GPU for fused draft decode.
+
+        ``query_start_loc``, ``seq_lens``, ``block_table``, and
+        ``common_slot_mapping`` point into the runner's persistent buffers that
+        were updated in place before this call. Passing ``num_mapped_tokens=-1``
+        reads ``query_start_loc[num_reqs]`` on device with zero host syncs.
+        """
+        num_tokens = metadata.num_actual_tokens
+        max_num_work = metadata.k_work_metadata.shape[0]
+        if num_tokens == 0 and max_num_work == 0:
+            return
+        assert metadata.common_slot_mapping is not None
+        num_reqs = metadata.query_start_loc.shape[0] - 1
+        assert num_reqs > 0
+        k_work_buf = metadata.k_work_metadata if max_num_work > 0 else None
+        request_scan_size = (
+            1 << int(math.ceil(math.log2(self.request_capacity)))
+            if k_work_buf is not None
+            else 1
+        )
+        num_search_steps = int(math.ceil(math.log2(num_reqs)))
+        circular_buffer_size = (
+            self.kv_cache_spec.block_size if self.is_circular_buffer else 0
+        )
+        torch.ops._rocm_C.build_qsa_metadata_rdna2(
+            metadata.query_start_loc,
+            metadata.seq_lens,
+            metadata.common_slot_mapping,
+            metadata.block_table,
+            metadata.token_to_req,
+            metadata.logical_positions,
+            metadata.visible_blocks,
+            metadata.slot_mapping,
+            k_work_buf,
+            num_reqs,
+            -1,
+            num_tokens,
+            max_num_work,
+            num_search_steps,
+            num_search_steps,
+            request_scan_size,
+            metadata.storage_block_size,
+            metadata.compress_ratio,
+            circular_buffer_size,
         )
 
 

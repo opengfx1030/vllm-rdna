@@ -1289,9 +1289,7 @@ class MambaSpecDecodeGPUContext:
         if num_reqs == 0 or not self.is_initialized:
             return
         total_states = self.num_states
-        # The HIP kernel has no zero-draft collapse (dynamic speculation only):
-        # with a collapse flag, take the Triton kernel.
-        if _ON_RDNA2 and collapse_acceptance_gpu is None:
+        if _ON_RDNA2:
             torch.ops._rocm_C.precopy_mamba_align_fused_rdna2(
                 state_idx_gpu,
                 src_col_gpu,
@@ -1310,6 +1308,7 @@ class MambaSpecDecodeGPUContext:
                 num_reqs,
                 is_conv_state_dim_first(),
                 _TEMPORAL_TILES,
+                collapse_acceptance_gpu,
             )
             return
 

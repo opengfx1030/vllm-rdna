@@ -423,3 +423,244 @@ def test_rows_below_the_grouped_threshold_do_not_depend_on_batch():
     big, _ = _run(experts, x, w13, w2, ids, w, emap)
     small, _ = _run(experts, x[:20], w13, w2, ids[:20], w[:20], emap)
     assert torch.equal(small, big[:20])
+
+
+@pytest.mark.parametrize("m", [1, 4, 8])
+@pytest.mark.parametrize("alias_output", [False, True])
+def test_mtp_load_time_w4a16_quantizes_frees_fp16_and_matches_reference(
+    monkeypatch, m: int, alias_output: bool
+):
+    """MTP FP16 experts quantize to symmetric W4A16 (gs=32) at load time,
+    release FP16 weight storage, and match FP32 reference through
+    ``moe_gptq_gemm_rdna2`` with both separate and aliased workspace13/output."""
+    from types import SimpleNamespace
+
+    from vllm.model_executor.layers.fused_moe.experts import (
+        rdna2_unquantized_moe as m_mod,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        pack_quantized_values_into_int32,
+    )
+    from vllm.scalar_type import scalar_types
+
+    if not (
+        hasattr(torch.ops, "_rocm_C")
+        and hasattr(torch.ops._rocm_C, "moe_gptq_gemm_rdna2")
+    ):
+        pytest.skip("moe_gptq_gemm_rdna2 not built")
+
+    monkeypatch.setenv("VLLM_RDNA_MTP_MOE_QUANT", "w4a16")
+    e_local, e_global = 16, 64
+    x, w13_fp16, w2_fp16, ids, w, emap = _inputs(
+        m, e_local=e_local, e_global=e_global, seed=7
+    )
+    ref = _reference(x, w13_fp16, w2_fp16, ids, w, emap)
+
+    # Verify nibble packing matches pack_quantized_values_into_int32 + gptq_shuffle.
+    w_packed, scales, qzeros = m_mod.quantize_expert_weights_w4a16_rdna2(
+        w13_fp16[:2], group_size=32
+    )
+    assert w_packed.shape == (2, HIDDEN // 8, 2 * INTER)
+    assert w_packed.dtype == torch.int32
+    assert scales.shape == (2, HIDDEN // 32, 2 * INTER)
+    assert scales.dtype == torch.float16
+    assert qzeros.shape == (2, HIDDEN // 32, (2 * INTER) // 8)
+    assert torch.all(qzeros == 0x77777777)
+
+    min_scale = torch.finfo(torch.float16).tiny
+    w_grp = w13_fp16[:2].transpose(1, 2).reshape(2, HIDDEN // 32, 32, 2 * INTER).float()
+    s_ref = (w_grp.abs().amax(dim=2) / 7.0).clamp_min(min_scale).to(torch.float16)
+    q_ref = (
+        torch.round(w_grp / s_ref.float().unsqueeze(2)).clamp_(-8, 7).to(torch.int32)
+        + 8
+    ).reshape(2, HIDDEN, 2 * INTER)
+    p_ref = pack_quantized_values_into_int32(
+        q_ref, scalar_types.uint4b8, packed_dim=1
+    ).contiguous()
+    for e in range(2):
+        m_mod.ops.gptq_shuffle(p_ref[e], 4)
+    assert torch.equal(w_packed, p_ref)
+    assert torch.equal(scales, s_ref)
+
+    # Run process_weights_after_loading on an MTP layer stub.
+    experts = _experts()
+    orig_bytes = (
+        w13_fp16.numel() * w13_fp16.element_size()
+        + w2_fp16.numel() * w2_fp16.element_size()
+    )
+    layer = SimpleNamespace(
+        layer_name="mtp.layers.48.mlp.experts",
+        w13_weight=torch.nn.Parameter(w13_fp16.clone(), requires_grad=False),
+        w2_weight=torch.nn.Parameter(w2_fp16.clone(), requires_grad=False),
+    )
+    experts.process_weights_after_loading(layer)
+    assert experts._w4a16_enabled is True
+    assert layer.w13_weight.dtype == torch.int32
+    assert layer.w2_weight.dtype == torch.int32
+    new_bytes = (
+        layer.w13_weight.numel() * layer.w13_weight.element_size()
+        + layer.w2_weight.numel() * layer.w2_weight.element_size()
+        + layer.w13_w4a16_scale.numel() * layer.w13_w4a16_scale.element_size()
+        + layer.w2_w4a16_scale.numel() * layer.w2_w4a16_scale.element_size()
+        + layer.w13_w4a16_qzeros.numel() * layer.w13_w4a16_qzeros.element_size()
+        + layer.w2_w4a16_qzeros.numel() * layer.w2_w4a16_qzeros.element_size()
+    )
+    assert new_bytes < orig_bytes * 0.35
+
+    ws1_shape, ws2_shape, out_shape = experts.workspace_shapes(
+        m, 2 * INTER, HIDDEN, TOPK, e_global, e_local, None, MoEActivation.SILU
+    )
+
+    def _dequantize_sym_w4(w_fp16: torch.Tensor, group_size: int = 32) -> torch.Tensor:
+        e, n, k = w_fp16.shape
+        w_grp = (
+            w_fp16.transpose(1, 2).reshape(e, k // group_size, group_size, n).float()
+        )
+        scale = (w_grp.abs().amax(dim=2) / 7.0).clamp_min(min_scale).to(torch.float16)
+        q = torch.round(w_grp / scale.float().unsqueeze(2)).clamp_(-8, 7)
+        deq = (q * scale.float().unsqueeze(2)).reshape(e, k, n).transpose(1, 2)
+        return deq.to(torch.float16).contiguous()
+
+    ref_deq = _reference(
+        x,
+        _dequantize_sym_w4(w13_fp16),
+        _dequantize_sym_w4(w2_fp16),
+        ids,
+        w,
+        emap,
+    )
+
+    for route_hip in ("1", "0"):
+        monkeypatch.setenv("VLLM_RDNA_MOE_ROUTE_HIP", route_hip)
+        ws13 = torch.empty(ws1_shape, device=x.device, dtype=torch.float16)
+        ws2 = torch.empty(ws2_shape, device=x.device, dtype=torch.float16)
+        out = (
+            ws13.flatten()[: m * HIDDEN].view(out_shape)
+            if alias_output
+            else torch.empty(out_shape, device=x.device, dtype=torch.float16)
+        )
+        experts.apply(
+            output=out,
+            hidden_states=x,
+            w1=layer.w13_weight,
+            w2=layer.w2_weight,
+            topk_weights=w,
+            topk_ids=ids,
+            activation=MoEActivation.SILU,
+            global_num_experts=e_global,
+            expert_map=emap,
+            a1q_scale=None,
+            a2_scale=None,
+            workspace13=ws13,
+            workspace2=ws2,
+            expert_tokens_meta=None,
+            apply_router_weight_on_input=False,
+        )
+        # Exact parity against the dequantized W4A16 reference proves packing,
+        # gptq_shuffle, zero-point=8 (0x77777777), routing, and aliasing.
+        cos_deq = torch.nn.functional.cosine_similarity(
+            out.float().flatten(), ref_deq.flatten(), dim=0
+        ).item()
+        assert cos_deq > 0.9999, f"W4A16 deq cos too low (route={route_hip}): {cos_deq}"
+        torch.testing.assert_close(out.float(), ref_deq, atol=5e-3, rtol=2e-2)
+        # Two cascaded 4-bit symmetric RTN GEMMs on i.i.d. Gaussian weights
+        # retain > 0.98 cosine similarity against unquantized FP16.
+        cos_fp16 = torch.nn.functional.cosine_similarity(
+            out.float().flatten(), ref.flatten(), dim=0
+        ).item()
+        assert cos_fp16 > 0.98, (
+            f"W4A16 FP16 cos too low (route={route_hip}): {cos_fp16}"
+        )
+
+
+def test_mtp_load_time_w4a16_respects_rollback_and_non_mtp_layers(monkeypatch):
+    """VLLM_RDNA_MTP_MOE_QUANT=none and non-MTP layers stay in FP16."""
+    from types import SimpleNamespace
+
+    _, w13, w2, _, _, _ = _inputs(1, e_local=2, e_global=2, seed=1)
+
+    monkeypatch.setenv("VLLM_RDNA_MTP_MOE_QUANT", "none")
+    experts_none = _experts()
+    mtp_layer = SimpleNamespace(
+        layer_name="mtp.layers.48.mlp.experts",
+        w13_weight=torch.nn.Parameter(w13.clone(), requires_grad=False),
+        w2_weight=torch.nn.Parameter(w2.clone(), requires_grad=False),
+    )
+    experts_none.process_weights_after_loading(mtp_layer)
+    assert experts_none._w4a16_enabled is False
+    assert mtp_layer.w13_weight.dtype == torch.float16
+
+    monkeypatch.setenv("VLLM_RDNA_MTP_MOE_QUANT", "w4a16")
+    experts_target = _experts()
+    target_layer = SimpleNamespace(
+        layer_name="model.layers.0.mlp.experts",
+        w13_weight=torch.nn.Parameter(w13.clone(), requires_grad=False),
+        w2_weight=torch.nn.Parameter(w2.clone(), requires_grad=False),
+    )
+    experts_target.process_weights_after_loading(target_layer)
+    assert experts_target._w4a16_enabled is False
+    assert target_layer.w13_weight.dtype == torch.float16
+
+
+def test_mtp_load_time_w4a16_all_zero_group_no_nan(monkeypatch):
+    """All-zero 32-weight groups clamp scale to fp16 tiny (> 0) with no 0/0 NaN."""
+    from types import SimpleNamespace
+
+    from vllm.model_executor.layers.fused_moe.experts import (
+        rdna2_unquantized_moe as m_mod,
+    )
+
+    if not (
+        hasattr(torch.ops, "_rocm_C")
+        and hasattr(torch.ops._rocm_C, "moe_gptq_gemm_rdna2")
+    ):
+        pytest.skip("moe_gptq_gemm_rdna2 not built")
+
+    monkeypatch.setenv("VLLM_RDNA_MTP_MOE_QUANT", "w4a16")
+    x, w13_fp16, w2_fp16, ids, w, emap = _inputs(2, e_local=4, e_global=4, seed=11)
+    w13_zero = torch.zeros_like(w13_fp16)
+    w2_zero = torch.zeros_like(w2_fp16)
+
+    w_packed, scales, _ = m_mod.quantize_expert_weights_w4a16_rdna2(
+        w13_zero, group_size=32
+    )
+    assert torch.all(scales > 0)
+    assert torch.all(torch.isfinite(scales))
+    # Every quantized nibble is 0 + 8 = 0x8 (0x88888888 as signed int32).
+    assert torch.all(w_packed == -2004318072)
+
+    experts = _experts()
+    layer = SimpleNamespace(
+        layer_name="mtp.layers.48.mlp.experts",
+        w13_weight=torch.nn.Parameter(w13_zero.clone(), requires_grad=False),
+        w2_weight=torch.nn.Parameter(w2_zero.clone(), requires_grad=False),
+    )
+    experts.process_weights_after_loading(layer)
+    assert torch.all(layer.w13_w4a16_scale > 0)
+    assert torch.all(layer.w2_w4a16_scale > 0)
+
+    ws1_shape, ws2_shape, out_shape = experts.workspace_shapes(
+        2, 2 * INTER, HIDDEN, TOPK, 4, 4, None, MoEActivation.SILU
+    )
+    ws13 = torch.empty(ws1_shape, device=x.device, dtype=torch.float16)
+    ws2 = torch.empty(ws2_shape, device=x.device, dtype=torch.float16)
+    out = torch.empty(out_shape, device=x.device, dtype=torch.float16)
+    experts.apply(
+        output=out,
+        hidden_states=x,
+        w1=layer.w13_weight,
+        w2=layer.w2_weight,
+        topk_weights=w,
+        topk_ids=ids,
+        activation=MoEActivation.SILU,
+        global_num_experts=4,
+        expert_map=emap,
+        a1q_scale=None,
+        a2_scale=None,
+        workspace13=ws13,
+        workspace2=ws2,
+        expert_tokens_meta=None,
+        apply_router_weight_on_input=False,
+    )
+    assert torch.all(torch.isfinite(out))
+    assert torch.all(out == 0)

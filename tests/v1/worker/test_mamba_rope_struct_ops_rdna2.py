@@ -413,6 +413,132 @@ def test_preprocess_mamba_align_parity(num_reqs, mamba_block):
         assert torch.equal(a, b)
 
 
+@pytest.mark.parametrize("num_reqs", [0, 1, 8, 257])
+@pytest.mark.parametrize("mamba_block", [4, 1024])
+def test_preprocess_mamba_align_collapse_acceptance_parity(num_reqs, mamba_block):
+    max_reqs = max(num_reqs, 6) + 4
+    seed = 1000 + num_reqs + mamba_block
+    idx_mapping = (
+        torch.randperm(max_reqs, generator=torch.Generator().manual_seed(seed))[
+            :num_reqs
+        ]
+        .to(torch.int32)
+        .to(DEVICE)
+    )
+    if num_reqs >= 3:
+        idx_mapping[1] = -1
+
+    gen = torch.Generator().manual_seed(seed + 1)
+    q_lens = torch.randint(0, 5, (num_reqs,), generator=gen, dtype=torch.int32)
+    # Force query_len == 1 on several rows so collapse triggers deterministically.
+    if num_reqs >= 1:
+        q_lens[0] = 1
+    if num_reqs >= 5:
+        q_lens[2] = 1
+        q_lens[3] = 1
+        q_lens[4] = 3
+    qsl = torch.zeros(num_reqs + 1, dtype=torch.int32)
+    qsl[1:] = q_lens.cumsum(0)
+    query_start_loc = qsl.to(DEVICE)
+
+    state_idx = randint(-1, 4, (max_reqs,), torch.int32, seed + 2)
+    num_computed = randint(0, 3 * mamba_block, (max_reqs,), torch.int32, seed + 3)
+    num_accepted = randint(0, 5, (max_reqs,), torch.int32, seed + 4)
+
+    # Guarantee at least one same-block collapse (q=1, accepted>1, same block),
+    # one same-block non-collapse (q=1, accepted==1), and one block cross.
+    if num_reqs >= 5:
+        r0 = int(idx_mapping[0])
+        state_idx[r0] = 1
+        num_computed[r0] = mamba_block + 1
+        num_accepted[r0] = 3
+        r2 = int(idx_mapping[2])
+        state_idx[r2] = 1
+        num_computed[r2] = mamba_block + 1
+        num_accepted[r2] = 1
+        r3 = int(idx_mapping[3])
+        state_idx[r3] = 0
+        num_computed[r3] = mamba_block
+        num_accepted[r3] = 3
+        r4 = int(idx_mapping[4])
+        state_idx[r4] = 1
+        num_computed[r4] = mamba_block + 1
+        num_accepted[r4] = 3
+
+    inputs = {
+        "state_idx": state_idx,
+        "num_computed": num_computed,
+        "num_accepted": num_accepted,
+    }
+
+    def run_triton(with_collapse):
+        args = {k: v.clone() for k, v in inputs.items()}
+        src_col = torch.full((max_reqs,), -777, dtype=torch.int32, device=DEVICE)
+        src_off = torch.full((max_reqs,), -777, dtype=torch.int32, device=DEVICE)
+        collapse = (
+            torch.ones(max_reqs, dtype=torch.bool, device=DEVICE)
+            if with_collapse
+            else None
+        )
+        if num_reqs > 0:
+            block = 256
+            mu.preprocess_mamba_align_fused_kernel[(cdiv(num_reqs, block),)](
+                idx_mapping,
+                args["state_idx"],
+                args["num_computed"],
+                query_start_loc,
+                args["num_accepted"],
+                src_col,
+                src_off,
+                num_reqs,
+                BLOCK_SIZE=block,
+                MAMBA_BLOCK_SIZE=mamba_block,
+                collapse_acceptance_ptr=collapse,
+            )
+        return args["state_idx"], args["num_accepted"], src_col, src_off, collapse
+
+    def run_hip(with_collapse):
+        args = {k: v.clone() for k, v in inputs.items()}
+        src_col = torch.full((max_reqs,), -777, dtype=torch.int32, device=DEVICE)
+        src_off = torch.full((max_reqs,), -777, dtype=torch.int32, device=DEVICE)
+        collapse = (
+            torch.ones(max_reqs, dtype=torch.bool, device=DEVICE)
+            if with_collapse
+            else None
+        )
+        OP.preprocess_mamba_align_fused_rdna2(
+            idx_mapping,
+            args["state_idx"],
+            args["num_computed"],
+            query_start_loc,
+            args["num_accepted"],
+            src_col,
+            src_off,
+            num_reqs,
+            mamba_block,
+            collapse,
+        )
+        return args["state_idx"], args["num_accepted"], src_col, src_off, collapse
+
+    for with_collapse in (True, False):
+        ref = run_triton(with_collapse)
+        got = run_hip(with_collapse)
+        sync()
+        for a, b in zip(ref, got):
+            if a is None:
+                assert b is None
+            else:
+                assert torch.equal(a, b)
+        if with_collapse and num_reqs >= 5:
+            assert bool(got[4][int(idx_mapping[0])]) is True
+            assert int(got[1][int(idx_mapping[0])]) == 1
+            assert bool(got[4][int(idx_mapping[2])]) is False
+            assert bool(got[4][int(idx_mapping[3])]) is False
+            assert int(got[1][int(idx_mapping[3])]) == 1
+            assert bool(got[4][int(idx_mapping[4])]) is False
+            assert int(got[1][int(idx_mapping[4])]) == 3
+
+
 # ===========================================================================
 # _scatter_num_accepted_kernel / _fill_num_accepted_kernel
 # ===========================================================================
@@ -454,7 +580,14 @@ def test_scatter_and_fill_num_accepted_parity(num_reqs):
 # precopy_mamba_align_fused_kernel / postprocess_mamba_fused_kernel
 # ===========================================================================
 def _triton_precopy(
-    rig, num_reqs, idx_mapping, src_col, dst_col, token_bias, conv_state_dim_first
+    rig,
+    num_reqs,
+    idx_mapping,
+    src_col,
+    dst_col,
+    token_bias,
+    conv_state_dim_first,
+    collapse_acceptance=None,
 ):
     mu.precopy_mamba_align_fused_kernel[(num_reqs, len(rig.specs), TEMPORAL_TILES)](
         dst_col,
@@ -476,11 +609,19 @@ def _triton_precopy(
         CONV_STATE_DIM_FIRST=conv_state_dim_first,
         HAS_IDX_MAPPING=idx_mapping is not None,
         TEMPORAL_TILES=TEMPORAL_TILES,
+        collapse_acceptance_ptr=collapse_acceptance,
     )
 
 
 def _hip_precopy(
-    rig, num_reqs, idx_mapping, src_col, dst_col, token_bias, conv_state_dim_first
+    rig,
+    num_reqs,
+    idx_mapping,
+    src_col,
+    dst_col,
+    token_bias,
+    conv_state_dim_first,
+    collapse_acceptance=None,
 ):
     OP.precopy_mamba_align_fused_rdna2(
         dst_col,
@@ -490,6 +631,7 @@ def _hip_precopy(
         num_reqs=num_reqs,
         conv_state_dim_first=conv_state_dim_first,
         temporal_tiles=TEMPORAL_TILES,
+        collapse_acceptance=collapse_acceptance,
         **rig.meta(),
     )
 
@@ -726,6 +868,165 @@ def test_precopy_single_request():
     assert_copy_parity(
         "precopy", CopyCase(num_reqs=1, conv_dim=16, temporal_inner=256, seed=19)
     )
+
+
+@pytest.mark.parametrize("layout,dim_first", [("SD", False), ("DS", True)])
+@pytest.mark.parametrize("has_idx_mapping", [False, True])
+def test_precopy_collapse_acceptance_parity(layout, dim_first, has_idx_mapping):
+    """Same-column precopy runs iff collapse_acceptance[req] is True."""
+    num_reqs = 8
+    max_reqs = num_reqs + 4
+    seed = 200 + int(dim_first) * 10 + int(has_idx_mapping)
+    rig, base_src_col = make_rig(
+        layout=layout,
+        max_reqs=max_reqs,
+        conv_width=4,
+        conv_dim=128,
+        temporal_inner=1024,
+        num_groups=2,
+        seed=seed,
+        same_block=True,
+    )
+    hip_rig = rig.clone()
+    noop_rig = rig.clone()
+    sync()
+
+    if has_idx_mapping:
+        idx_mapping = (
+            torch.randperm(max_reqs, generator=torch.Generator().manual_seed(seed))[
+                :num_reqs
+            ]
+            .to(torch.int32)
+            .to(DEVICE)
+        )
+        idx_mapping[1] = -1
+    else:
+        idx_mapping = None
+
+    # Default to src_col == dst_col (same_block=True puts dst physical block
+    # at base_src_col and distinct source blocks at base_src_col + k for k > 0).
+    src_col = base_src_col.clone()
+    dst_col = base_src_col.clone()
+    token_bias = torch.full((max_reqs,), 2, dtype=torch.int32, device=DEVICE)
+    collapse = torch.zeros(max_reqs, dtype=torch.bool, device=DEVICE)
+
+    # Pick active slots covering:
+    # - collapse=True, src_col == dst_col -> must copy in-place conv + temporal
+    # - collapse=False, src_col == dst_col -> must skip
+    # - collapse=True, src_col == -1 (fresh) -> must skip
+    # - collapse=False, src_col != dst_col (block cross) -> must copy
+    slots = (
+        [int(idx_mapping[i]) for i in range(num_reqs) if int(idx_mapping[i]) >= 0]
+        if idx_mapping is not None
+        else list(range(num_reqs))
+    )
+    collapse[slots[0]] = True
+    collapse[slots[2]] = True
+    collapse[slots[3]] = True
+    src_col[slots[3]] = -1
+    dst_col[slots[4]] = 0  # distinct from base_src_col[slots[4]] >= max_reqs
+
+    _triton_precopy(
+        rig,
+        num_reqs,
+        idx_mapping,
+        src_col,
+        dst_col,
+        token_bias,
+        dim_first,
+        collapse_acceptance=collapse,
+    )
+    sync()
+    _hip_precopy(
+        hip_rig,
+        num_reqs,
+        idx_mapping,
+        src_col,
+        dst_col,
+        token_bias,
+        dim_first,
+        collapse_acceptance=collapse,
+    )
+    sync()
+    for i, (a, b) in enumerate(zip(rig.payload(), hip_rig.payload())):
+        assert torch.equal(a, b), f"state {i} differs on collapse precopy"
+
+    # Sanity-check that collapse=True actually mutated the state tensor (so a
+    # broken no-op in both kernels could not falsely pass).
+    assert not torch.equal(hip_rig.payload()[0], noop_rig.payload()[0])
+    assert not torch.equal(hip_rig.payload()[1], noop_rig.payload()[1])
+
+    # With collapse_acceptance=None and all src_col == dst_col, HIP is a no-op.
+    same_dst = base_src_col.clone()
+    before = [t.clone() for t in noop_rig.payload()]
+    _hip_precopy(
+        noop_rig,
+        num_reqs,
+        idx_mapping,
+        base_src_col,
+        same_dst,
+        token_bias,
+        dim_first,
+        collapse_acceptance=None,
+    )
+    sync()
+    for a, b in zip(before, noop_rig.payload()):
+        assert torch.equal(a, b)
+
+
+def test_precopy_leapquant_collapse_acceptance():
+    """LeapQuant (conv_width < 0) in-place collapse commits pending cursor cleanly."""
+    num_reqs = 4
+    num_heads = 4
+    head_int32s = 16
+    header_off = 0  # cursor=hdr[0], pending=hdr[1] at start of each head
+    blob_int32s = num_heads * head_int32s
+    blobs = randint(10, 1000, (num_reqs, blob_int32s), torch.int32, seed=404)
+    for r in range(num_reqs):
+        for h in range(num_heads):
+            blobs[r, h * head_int32s + 0] = 5 + r * 10 + h  # cursor
+            blobs[r, h * head_int32s + 1] = 4  # pending
+    before = blobs.clone()
+
+    bt = torch.arange(num_reqs, dtype=torch.int32, device=DEVICE).unsqueeze(1)
+    spec = StateSpec(
+        tensor=blobs,
+        block_stride=blobs.stride(0) * blobs.element_size(),
+        elem_size=blobs.element_size(),
+        inner_size=blob_int32s,
+        conv_width=-1,
+        group_idx=0,
+        dim_row_count=num_heads,
+        dim_row_stride=header_off,
+    )
+    meta = _build_meta([spec], [bt], bt.stride(0))
+    src_col = torch.zeros(num_reqs, dtype=torch.int32, device=DEVICE)
+    dst_col = torch.zeros(num_reqs, dtype=torch.int32, device=DEVICE)
+    token_bias = torch.tensor([2, 2, 0, 5], dtype=torch.int32, device=DEVICE)
+    collapse = torch.tensor([True, False, True, True], dtype=torch.bool, device=DEVICE)
+
+    OP.precopy_mamba_align_fused_rdna2(
+        dst_col,
+        src_col,
+        token_bias,
+        idx_mapping=None,
+        num_reqs=num_reqs,
+        conv_state_dim_first=False,
+        temporal_tiles=1,
+        collapse_acceptance=collapse,
+        **meta,
+    )
+    sync()
+
+    expected = before.clone()
+    for r, (do_col, bias) in enumerate(zip([True, False, True, True], [2, 2, 0, 5])):
+        if not do_col:
+            continue
+        commit = min(bias + 1, 4)
+        for h in range(num_heads):
+            expected[r, h * head_int32s + 0] += commit
+            expected[r, h * head_int32s + 1] = 0
+    assert torch.equal(blobs, expected)
 
 
 @pytest.mark.parametrize("precomputed", [False, True])

@@ -63,6 +63,25 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
 
     def load_model(self, target_model: nn.Module) -> None:
         super().load_model(target_model)
+        if (
+            self.pcp_manager is None
+            and not self.vllm_config.parallel_config.use_ubatching
+        ):
+            get_target_hidden = getattr(
+                target_model, "get_mtp_target_hidden_states", None
+            )
+            target_buf = get_target_hidden() if get_target_hidden is not None else None
+            if (
+                target_buf is not None
+                and target_buf.shape == self.hidden_states.shape
+                and target_buf.dtype == self.hidden_states.dtype
+                and target_buf.device == self.hidden_states.device
+                and target_buf.is_contiguous()
+            ):
+                # Alias the target's persistent MTP hidden buffer before graph
+                # capture to avoid a duplicate 40 MiB allocation and per-step
+                # [M, hc_count*H] copy.
+                self.hidden_states = target_buf
         if not self.supports_mm_inputs:
             return
 
@@ -187,7 +206,11 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             if prefill is not None:
                 num_tokens = prefill.num_tokens
                 num_tokens_padded = prefill.num_tokens_after_padding
-        self.hidden_states[:num_tokens_padded].copy_(hidden_states)
+        if (
+            hidden_states.data_ptr() != self.hidden_states.data_ptr()
+            or not hidden_states.is_contiguous()
+        ):
+            self.hidden_states[:num_tokens_padded].copy_(hidden_states)
 
         # When all requests are decoding (no true prefills), each has
         # num_speculative_steps + 1 tokens, enabling FULL graph replay.
