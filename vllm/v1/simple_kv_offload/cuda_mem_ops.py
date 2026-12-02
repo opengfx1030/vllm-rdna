@@ -125,8 +125,12 @@ def _load_hip_runtime() -> ctypes.CDLL:
     soname the process has loaded — torch loads HIP at import — so the
     versioned names resolve even when they are not on the loader search path.
     """
+    # Check versioned sonames first so dlopen returns the exact libamdhip64
+    # instance PyTorch already loaded (e.g. from _rocm_sdk_core/lib), rather
+    # than loading a second copy via an unversioned /opt/rocm devel symlink
+    # on LD_LIBRARY_PATH (which causes hipErrorInvalidResourceHandle=400).
     errors = []
-    for name in ("libamdhip64.so", "libamdhip64.so.7", "libamdhip64.so.6"):
+    for name in ("libamdhip64.so.7", "libamdhip64.so.6", "libamdhip64.so"):
         try:
             return ctypes.CDLL(name, mode=ctypes.RTLD_GLOBAL)
         except OSError as e:

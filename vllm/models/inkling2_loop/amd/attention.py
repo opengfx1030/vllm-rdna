@@ -257,7 +257,6 @@ class Inkling2Attention(nn.Module):
         v = v * torch.rsqrt(
             v.square().mean(-1, keepdim=True) + self.config.rms_norm_eps
         )
-        kv_write(kv_owner, k, v, kv_md)
 
         rb = self.relative_position_bias
         rel = rb.linear(hq).view(T, nh, self.config.d_rel)
@@ -267,7 +266,15 @@ class Inkling2Attention(nn.Module):
         rel_logits = torch.einsum("thd,dr->thr", rel.float(), rb.proj.float())
         sinks = self.sink_proj(hq).float()  # [T, nh]
 
-        attn = self._attend(q, rel_logits, sinks, positions, kv_owner, kv_md)
+        streamer = getattr(kv_owner, "_layerwise_streamer", None)
+        if streamer is not None:
+            streamer.before_layer(kv_owner.prefix)
+        try:
+            kv_write(kv_owner, k, v, kv_md)
+            attn = self._attend(q, rel_logits, sinks, positions, kv_owner, kv_md)
+        finally:
+            if streamer is not None:
+                streamer.after_layer(kv_owner.prefix)
 
         gate = torch.sigmoid(self.o_proj.gate_proj(hq).float()).view(T, nh, D)
         attn = (attn.float() * gate).to(hq.dtype).reshape(T, nh * D)
@@ -420,6 +427,22 @@ class Inkling2Attention(nn.Module):
         named = dict(zip(self._attn_in.names, outs))
         k_off = conv_owner.stream_ranges[STREAM_K][0]
         v_off = conv_owner.stream_ranges[STREAM_V][0]
+        attn = self._attn_out[:T]
+        if getattr(kv_owner, "_layerwise_streamer", None) is not None:
+            _layerwise_kv_prep_and_attend_hip(
+                self,
+                named,
+                positions,
+                kv_owner,
+                conv_owner,
+                kv_md,
+                conv_md,
+                attn,
+                k_off,
+                v_off,
+            )
+            self._o_pack([attn], [o_out])
+            return o_out
         # decode and short verify chunks (``q <= ring - (k - 1)``) write the conv
         # state inside the op without read/write overlap; longer prefill / piecewise
         # chunks write it after their history was read
@@ -460,7 +483,6 @@ class Inkling2Attention(nn.Module):
                     conv_owner.num_kv_heads,
                     conv_owner.block_size,
                 )
-        attn = self._attn_out[:T]
         attend_hip(self, named, positions, kv_owner, attn, kv_md)
         self._o_pack([attn], [o_out])
         return o_out
@@ -559,31 +581,16 @@ def attention_splits_hip(
     return splits_decode, splits_tile, None
 
 
-@eager_break_during_piecewise_capture
-def attend_hip(
+def _attend_hip_body(
     layer: Inkling2Attention,
     named: dict[str, torch.Tensor],
     positions: torch.Tensor,
     kv_owner: Inkling2KVOwner,
     out: torch.Tensor,
-    captured_md: Inkling2Metadata,
+    kv_md: Inkling2Metadata,
 ) -> None:
-    """Paged attention of one layer visit into ``out`` (the input of ``o_proj``).
-
-    The only op of the serving forward whose launch parameters depend on the batch
-    (request count, longest query and the split-K factors derived from them), so it is
-    the one break point of the PIECEWISE graphs: it runs eagerly between two graph
-    segments, and when a segment list is replayed ``captured_md`` is the dummy batch
-    the graph was captured with, so the metadata of the step that replays it is looked
-    up in the forward context.  Inside a FULL graph the op is recorded inline: the
-    graph was captured for the padded request count, the uniform query length and
-    ``max_seq_len = max_model_len``, which bound every batch it replays
-    (``docs/rdna2/inkling2-attn-kernels.md``).  Rows of ``out`` past the last request
-    (padded tokens) are not written.
-    """
     from vllm import _custom_ops as ops
 
-    kv_md = live_metadata(kv_owner.prefix, captured_md)
     uniform_multi_q = _is_uniform_multi_query(kv_md)
     key = (layer.num_kv_heads, layer._window)
     splits = kv_md.splits.get(key)
@@ -631,6 +638,97 @@ def attend_hip(
         splits[1],
         tile_impl=tile_impl,
     )
+
+
+@eager_break_during_piecewise_capture
+def attend_hip(
+    layer: Inkling2Attention,
+    named: dict[str, torch.Tensor],
+    positions: torch.Tensor,
+    kv_owner: Inkling2KVOwner,
+    out: torch.Tensor,
+    captured_md: Inkling2Metadata,
+) -> None:
+    """Paged attention of one layer visit into ``out`` (the input of ``o_proj``).
+
+    The only op of the serving forward whose launch parameters depend on the batch
+    (request count, longest query and the split-K factors derived from them), so it is
+    the one break point of the PIECEWISE graphs: it runs eagerly between two graph
+    segments, and when a segment list is replayed ``captured_md`` is the dummy batch
+    the graph was captured with, so the metadata of the step that replays it is looked
+    up in the forward context.  Inside a FULL graph the op is recorded inline: the
+    graph was captured for the padded request count, the uniform query length and
+    ``max_seq_len = max_model_len``, which bound every batch it replays
+    (``docs/rdna2/inkling2-attn-kernels.md``).  Rows of ``out`` past the last request
+    (padded tokens) are not written.
+    """
+    kv_md = live_metadata(kv_owner.prefix, captured_md)
+    _attend_hip_body(layer, named, positions, kv_owner, out, kv_md)
+
+
+@eager_break_during_piecewise_capture
+def _layerwise_kv_prep_and_attend_hip(
+    layer: Inkling2Attention,
+    named: dict[str, torch.Tensor],
+    positions: torch.Tensor,
+    kv_owner: Inkling2KVOwner,
+    conv_owner: Inkling2ConvOwner,
+    captured_kv_md: Inkling2Metadata,
+    captured_conv_md: Inkling2Metadata,
+    out: torch.Tensor,
+    k_off: int,
+    v_off: int,
+) -> None:
+    """Eager break wrapping conv/KV write + attention for LayerwiseKVStream."""
+    from vllm import _custom_ops as ops
+
+    kv_md = live_metadata(kv_owner.prefix, captured_kv_md)
+    conv_md = live_metadata(conv_owner.prefix, captured_conv_md)
+    streamer = getattr(kv_owner, "_layerwise_streamer", None)
+    write_state = conv_writes_in_op(
+        conv_md, conv_owner.ring_rows, conv_owner.kernel_size
+    )
+    if streamer is not None:
+        streamer.before_layer(kv_owner.prefix)
+    try:
+        ops.inkling2_kv_prep(
+            named["k"],
+            named["v"],
+            layer._k_weight,
+            layer._v_weight,
+            named.get("dyn_k"),
+            named.get("dyn_v"),
+            conv_owner.state,
+            conv_md.block_table,
+            conv_md.seq_idx,
+            conv_md.query_start_loc,
+            conv_md.seq_lens,
+            kv_owner.kv_cache,
+            kv_md.slot_mapping,
+            k_off,
+            v_off,
+            conv_owner.block_size,
+            write_state,
+            layer._q_clip,
+            layer._rms_eps,
+        )
+        if not write_state:
+            for stream, off in ((named["k"], k_off), (named["v"], v_off)):
+                ops.inkling2_conv_state_write(
+                    stream,
+                    conv_owner.state,
+                    conv_md.block_table,
+                    conv_md.seq_idx,
+                    conv_md.query_start_loc,
+                    conv_md.seq_lens,
+                    off,
+                    conv_owner.num_kv_heads,
+                    conv_owner.block_size,
+                )
+        _attend_hip_body(layer, named, positions, kv_owner, out, kv_md)
+    finally:
+        if streamer is not None:
+            streamer.after_layer(kv_owner.prefix)
 
 
 def static_conv_hip(

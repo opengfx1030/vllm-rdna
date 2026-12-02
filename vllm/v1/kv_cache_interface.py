@@ -1557,6 +1557,7 @@ class KVCacheGroupRole(StrEnum):
     DEFAULT = "default"
     HISPARSE_SOURCE = "hisparse_source"
     HISPARSE_INDEXER = "hisparse_indexer"
+    LAYERWISE_HOST = "layerwise_host"
 
 
 @dataclass
@@ -1612,6 +1613,18 @@ class KVCacheConfig:
 
     hisparse_shared_host_pool: bool = False
     """Whether local TP ranks share one physical HiSparse host pool."""
+
+    layerwise_host_num_blocks: int | None = None
+    """Capacity of the private host-block pool for LayerwiseKVStream."""
+
+    layerwise_stage_num_blocks: int | None = None
+    """Capacity (in blocks) per GPU ping-pong staging slot for LayerwiseKVStream."""
+
+    layerwise_num_slots: int = 2
+    """Number of GPU ping-pong staging slots per offloaded group."""
+
+    layerwise_hot_num_blocks: int = 0
+    """Per-layer GPU hot-block LRU cache capacity for LayerwiseKVStream."""
 
     kv_tp_replicas: int = 1
     """Consecutive TP ranks holding identical KV for every layer (1: none)."""
@@ -1692,8 +1705,13 @@ class KVCacheConfig:
         """Number of blocks addressable by the pool backing ``tensor``."""
         if not tensor.host_resident:
             return self.num_blocks
-        assert self.hisparse_host_num_blocks is not None
-        return self.hisparse_host_num_blocks
+        host_blocks = (
+            self.hisparse_host_num_blocks
+            if self.hisparse_host_num_blocks is not None
+            else self.layerwise_host_num_blocks
+        )
+        assert host_blocks is not None
+        return host_blocks
 
     @property
     def has_mamba_layers(self) -> bool:

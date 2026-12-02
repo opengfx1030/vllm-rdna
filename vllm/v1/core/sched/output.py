@@ -294,6 +294,9 @@ class SchedulerOutput:
     # CoW copies to apply after zeroing new blocks and before forward.
     kv_cache_block_copies: list[KVCacheBlockCopy] | None = None
 
+    # Host CoW copies for LayerwiseKVStream host-resident block pools.
+    layerwise_host_block_copies: list[KVCacheBlockCopy] | None = None
+
     # Scheduler-local; always None by the time this reaches a worker.
     kv_connector_block_state: KVConnectorBlockState | None = None
 

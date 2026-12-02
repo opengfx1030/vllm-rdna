@@ -48,6 +48,13 @@ from vllm.v1.kv_cache_interface import (
     replace_as,
 )
 from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
+from vllm.v1.kv_offload.layerwise_stream import (
+    build_layerwise_host_groups,
+    build_layerwise_host_kv_cache_config,
+    compute_layerwise_stage_plan,
+    has_layerwise_host_groups,
+    partition_layerwise_kv_cache_specs,
+)
 
 if TYPE_CHECKING:
     from vllm.v1.worker.worker_base import CompilationTimes
@@ -302,8 +309,11 @@ def _pool_bytes_per_block(
     `available_memory` into `num_blocks`. Used to compute the effective KV cache
     capacity once `num_gpu_blocks_override` is applied.
     """
+    device_groups = [group for group in kv_cache_groups if not group.host_resident]
+    if not device_groups:
+        return 0
     return _get_kv_cache_bytes_per_block(
-        [group for group in kv_cache_groups if not group.host_resident],
+        device_groups,
         vllm_config.cache_config.get_resolved_kv_cache_layout(),
     )
 
@@ -324,7 +334,10 @@ def _pool_bytes_per_block_from_builder(
     """
     if not kv_cache_groups:
         return 0
-    if vllm_config.attention_config.hisparse_config is not None:
+    if (
+        vllm_config.attention_config.hisparse_config is not None
+        or has_layerwise_host_groups(kv_cache_groups)
+    ):
         return _pool_bytes_per_block(vllm_config, kv_cache_groups)
     pool_bytes = builder._get_pool_bytes_per_block(vllm_config, kv_cache_groups)
     if pool_bytes is not None:
@@ -1186,31 +1199,10 @@ def _ensure_min_page_size(
     return scaled, common_page
 
 
-def get_kv_cache_groups(
+def _get_kv_cache_groups_standard(
     vllm_config: VllmConfig,
     kv_cache_spec: dict[str, KVCacheSpec],
 ) -> list[KVCacheGroupSpec]:
-    """Split the layers in the model into groups with the same KV cache spec.
-
-    Args:
-        vllm_config: The global VllmConfig
-        kv_cache_spec: The kv cache spec of each attention layer in the model
-
-    Returns:
-        The generated KVCacheGroups
-
-    """
-    if vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
-        unify_hybrid_kv_cache_specs(kv_cache_spec)
-
-    if is_kv_cache_type_attention_free(kv_cache_spec):
-        # This returns an empty list to allow for the KVCacheManager to handle
-        # attention free models.
-        return []
-
-    if hisparse_groups := get_hisparse_kv_cache_groups(vllm_config, kv_cache_spec):
-        return hisparse_groups
-
     if is_kv_cache_spec_uniform(kv_cache_spec):
         # KV cache of all layers are the same, which is true for
         # most models. Allocate the same amount of memory for
@@ -1274,6 +1266,44 @@ def get_kv_cache_groups(
             groups.append(KVCacheGroupSpec([name], aligned))
 
     return groups
+
+
+def get_kv_cache_groups(
+    vllm_config: VllmConfig,
+    kv_cache_spec: dict[str, KVCacheSpec],
+) -> list[KVCacheGroupSpec]:
+    """Split the layers in the model into groups with the same KV cache spec.
+
+    Args:
+        vllm_config: The global VllmConfig
+        kv_cache_spec: The kv cache spec of each attention layer in the model
+
+    Returns:
+        The generated KVCacheGroups
+
+    """
+    if vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
+        unify_hybrid_kv_cache_specs(kv_cache_spec)
+
+    if is_kv_cache_type_attention_free(kv_cache_spec):
+        # This returns an empty list to allow for the KVCacheManager to handle
+        # attention free models.
+        return []
+
+    if hisparse_groups := get_hisparse_kv_cache_groups(vllm_config, kv_cache_spec):
+        return hisparse_groups
+
+    offload_specs, remaining_specs = partition_layerwise_kv_cache_specs(
+        vllm_config, kv_cache_spec
+    )
+    if offload_specs:
+        host_groups = build_layerwise_host_groups(vllm_config, offload_specs)
+        if not remaining_specs:
+            return host_groups
+        dev_groups = _get_kv_cache_groups_standard(vllm_config, remaining_specs)
+        return host_groups + dev_groups
+
+    return _get_kv_cache_groups_standard(vllm_config, kv_cache_spec)
 
 
 def get_kv_cache_groups_from_builder(
@@ -1658,11 +1688,25 @@ def get_kv_cache_configs(
             )
             logger.info(
                 "Overriding num_gpu_blocks=%d with num_gpu_blocks_override=%d",
-                avail_mem // bytes_per_block,
+                avail_mem // bytes_per_block if bytes_per_block > 0 else override,
                 override,
             )
             adjusted_memory.append(override * bytes_per_block)
         available_memory = adjusted_memory
+
+    layerwise_stage_plan = None
+    if (
+        has_layerwise_host_groups(global_kv_cache_groups)
+        and vllm_config.model_config.original_max_model_len != -1
+    ):
+        layerwise_stage_plan = compute_layerwise_stage_plan(
+            vllm_config, global_kv_cache_groups, min(available_memory)
+        )
+        if layerwise_stage_plan is not None:
+            available_memory = [
+                max(0, m - layerwise_stage_plan.gpu_bytes_per_worker)
+                for m in available_memory
+            ]
 
     # Reserve the null block BlockPool permanently holds back, so auto-fit and
     # the capacity check both plan against usable blocks. Allocation below
@@ -1680,6 +1724,28 @@ def get_kv_cache_configs(
         _auto_fit_max_model_len(
             builder, vllm_config, projected_groups_per_worker, check_memory
         )
+        if has_layerwise_host_groups(global_kv_cache_groups):
+            layerwise_stage_plan = compute_layerwise_stage_plan(
+                vllm_config, global_kv_cache_groups, min(available_memory)
+            )
+            if layerwise_stage_plan is not None:
+                available_memory = [
+                    max(0, m - layerwise_stage_plan.gpu_bytes_per_worker)
+                    for m in available_memory
+                ]
+                check_memory = [
+                    (
+                        avail_mem
+                        - _pool_bytes_per_block_from_builder(
+                            builder, vllm_config, groups
+                        )
+                        if groups
+                        else avail_mem
+                    )
+                    for groups, avail_mem in zip(
+                        projected_groups_per_worker, available_memory
+                    )
+                ]
 
     # Check if the available memory is enough per worker.
     for groups, avail_mem in zip(projected_groups_per_worker, check_memory):
@@ -1703,14 +1769,31 @@ def get_kv_cache_configs(
         bytes_per_block = _pool_bytes_per_block_from_builder(
             builder, vllm_config, projected_groups
         )
-        num_blocks = (
-            available_memory_one_worker // bytes_per_block if projected_groups else 1
-        )
-        kv_cache_configs.append(
-            builder.get_kv_cache_config_from_groups(
-                vllm_config, projected_groups, num_blocks
+        if layerwise_stage_plan is not None:
+            dev_blocks = (
+                available_memory_one_worker // bytes_per_block
+                if bytes_per_block > 0
+                else layerwise_stage_plan.host_num_blocks
             )
-        )
+            kv_cache_configs.append(
+                build_layerwise_host_kv_cache_config(
+                    vllm_config,
+                    projected_groups,
+                    dev_blocks,
+                    layerwise_stage_plan,
+                )
+            )
+        else:
+            num_blocks = (
+                available_memory_one_worker // bytes_per_block
+                if projected_groups
+                else 1
+            )
+            kv_cache_configs.append(
+                builder.get_kv_cache_config_from_groups(
+                    vllm_config, projected_groups, num_blocks
+                )
+            )
 
     # Change the num_blocks of each rank to the smallest among all ranks.
     # We also need to shrink the tensor size proportionally to avoid
@@ -1721,13 +1804,21 @@ def get_kv_cache_configs(
     for i, kv_cache_config in enumerate(kv_cache_configs):
         if kv_cache_config.num_blocks == min_num_blocks:
             continue
-        # Re-plan with exactly the smallest rank's block count, so strides and
-        # offsets stay consistent with the shrunken allocation.
-        kv_cache_configs[i] = builder.get_kv_cache_config_from_groups(
-            vllm_config,
-            kv_cache_config.kv_cache_groups,
-            min_num_blocks,
-        )
+        if layerwise_stage_plan is not None:
+            kv_cache_configs[i] = build_layerwise_host_kv_cache_config(
+                vllm_config,
+                kv_cache_config.kv_cache_groups,
+                min_num_blocks,
+                layerwise_stage_plan,
+            )
+        else:
+            # Re-plan with exactly the smallest rank's block count, so strides and
+            # offsets stay consistent with the shrunken allocation.
+            kv_cache_configs[i] = builder.get_kv_cache_config_from_groups(
+                vllm_config,
+                kv_cache_config.kv_cache_groups,
+                min_num_blocks,
+            )
 
     for kv_cache_config in kv_cache_configs:
         kv_cache_config.kv_tp_replicas = kv_cache_groups_tp_replicas(

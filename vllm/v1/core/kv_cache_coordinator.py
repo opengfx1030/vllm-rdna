@@ -17,6 +17,7 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
+    LayerwiseHostAttentionManager,
     MambaManager,
     SingleTypeKVCacheManager,
     get_manager_for_kv_cache_spec,
@@ -178,6 +179,13 @@ class KVCacheCoordinator(ABC):
             )
             for i, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups)
         )
+        # Bind private host pools for LayerwiseKVStream host-resident groups.
+        for manager in self.single_type_managers:
+            if isinstance(manager, LayerwiseHostAttentionManager):
+                assert kv_cache_config.layerwise_host_num_blocks is not None
+                manager.bind_host_pool(
+                    kv_cache_config.layerwise_host_num_blocks, self.block_pool
+                )
         # Match Mamba checkpoints to Eagle's attention replay boundary.
         if use_eagle:
             for manager in self.single_type_managers:

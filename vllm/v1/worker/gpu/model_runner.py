@@ -84,6 +84,7 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
     get_block_table_width,
 )
+from vllm.v1.kv_offload.layerwise_stream import LayerwiseKVStreamer
 from vllm.v1.outputs import (
     DraftTokenIds,
     ECConnectorOutput,
@@ -243,6 +244,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Lazily initialized in _init_kv_zero_meta() when the KV cache needs
         # zeroing (e.g. hybrid models with fp8 KV cache).
         self.kv_block_zeroer: KVBlockZeroer | None = None
+        self.layerwise_kv_streamer: LayerwiseKVStreamer | None = None
 
         self.vocab_size = self.model_config.get_vocab_size()
         self.max_model_len = self.model_config.max_model_len
@@ -884,8 +886,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 ),
                 allocate=allocate_fn,
             )
+        self.layerwise_kv_streamer = self.block_tables._layerwise_streamer
+        handled_layers = (
+            set(self.layerwise_kv_streamer.layer_to_group)
+            if self.layerwise_kv_streamer is not None
+            else ()
+        )
         self.kv_caches = [
-            cache for cache in kv_caches_dict.values() if cache.device == self.device
+            cache
+            for layer_name, cache in kv_caches_dict.items()
+            if cache.device == self.device and layer_name not in handled_layers
         ]
         self.model_state.initialize_kv_cache(self.kv_cache_config, self.block_tables)
         self.replayssm_block_copy_tensors = get_replayssm_block_copy_tensors(
@@ -910,7 +920,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         """Build KV-block zeroing metadata; invoked from gpu_worker."""
         self.kv_block_zeroer = KVBlockZeroer(
             self.device,
-            attn_groups_iter=(g for groups in self.attn_groups for g in groups),
+            attn_groups_iter=(
+                g
+                for groups in self.attn_groups
+                for g in groups
+                if not self.kv_cache_config.kv_cache_groups[
+                    g.kv_cache_group_id
+                ].host_resident
+            ),
             kernel_block_sizes=self.kernel_block_sizes,
             static_forward_context=self.compilation_config.static_forward_context,
             num_blocks=self.kv_cache_config.num_blocks,
@@ -1412,6 +1429,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 [*self.kv_caches, *self.replayssm_block_copy_tensors],
                 self.kv_cache_config.num_blocks,
                 scheduler_output.kv_cache_block_copies,
+            )
+        if (
+            self.layerwise_kv_streamer is not None
+            and scheduler_output.layerwise_host_block_copies
+        ):
+            self.layerwise_kv_streamer.copy_host_blocks(
+                scheduler_output.layerwise_host_block_copies
             )
 
     def gather_batch_req_state(
@@ -2003,6 +2027,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 scheduler_output, batch_req_state, batch_desc, num_active_loras
             )
             block_tables, slot_mappings = self.prepare_attn(input_batch)
+            if self.layerwise_kv_streamer is not None:
+                self.layerwise_kv_streamer.prepare_step(
+                    dummy_run=False,
+                    num_reqs=input_batch.num_reqs,
+                    idx_mapping_np=input_batch.idx_mapping_np,
+                    num_computed_tokens_np=input_batch.num_computed_tokens_np,
+                    seq_lens_np=input_batch.seq_lens_cpu_upper_bound[
+                        : input_batch.num_reqs
+                    ].numpy(),
+                    query_start_loc_np=input_batch.query_start_loc_np,
+                    positions=input_batch.positions,
+                    num_tokens_padded=input_batch.num_tokens_after_padding,
+                    block_tables=self.block_tables,
+                    num_reqs_padded=input_batch.num_reqs_after_padding,
+                    max_spec_rollback=self.num_speculative_steps,
+                )
             # Mamba prefix-cache pre-copy: migrate recurrent state across block
             # boundaries before the forward. Runs only on real batches, and
             # before model_state.prepare_attn gathers num_accepted_tokens so the
@@ -2071,6 +2111,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         num_blocks,
                         self.max_model_len,
                         input_block_tables=block_tables,
+                    )
+                if self.layerwise_kv_streamer is not None:
+                    self.layerwise_kv_streamer.prepare_step(
+                        dummy_run=True,
+                        num_reqs=input_batch.num_reqs,
+                        idx_mapping_np=None,
+                        num_computed_tokens_np=None,
+                        seq_lens_np=None,
+                        query_start_loc_np=None,
+                        positions=None,
+                        num_tokens_padded=input_batch.num_tokens_after_padding,
+                        block_tables=self.block_tables,
+                        num_reqs_padded=input_batch.num_reqs_after_padding,
                     )
 
         if self.dcp_size > 1 and not (dummy_run and skip_attn_for_dummy_run):
@@ -2277,6 +2330,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self._ple_offload_connector.release_outputs()
 
         self.kv_connector.finish_forward()
+        if self.layerwise_kv_streamer is not None:
+            self.layerwise_kv_streamer.finish_step()
 
         if self.is_last_pp_rank:
             if self.use_aux_hidden_state_outputs:
@@ -2601,6 +2656,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self._ple_offload_connector is not None:
             self._ple_offload_connector.close()
             self._ple_offload_connector = None
+        if self.layerwise_kv_streamer is not None:
+            self.layerwise_kv_streamer.shutdown()
+            self.layerwise_kv_streamer = None
         torch.accelerator.synchronize()
         if current_platform.is_rocm():
             # RCCL's ncclCommAbort waits for live graphs that captured the comm:
