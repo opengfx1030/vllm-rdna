@@ -6575,9 +6575,27 @@ def rdna_hc_mix_prefill(
     return torch.ops._rocm_C.rdna_hc_mix_prefill(xn, w_down, w_up, lora_rank, hc_count)
 
 
+def rdna_hc_mix_prefill_i8(
+    xn, w_down_i8, s_down, w_up_i8, s_up, lora_rank, hc_count
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return torch.ops._rocm_C.rdna_hc_mix_prefill_i8(
+        xn, w_down_i8, s_down, w_up_i8, s_up, lora_rank, hc_count
+    )
+
+
 def rdna_gemm_smallm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     """fp16 y = x @ w.T for up to 32 rows through one ticketed split-K kernel."""
     return torch.ops._rocm_C.rdna_gemm_smallm(x, w)
+
+
+def rdna_gemm_w8a16_smallm(
+    x: torch.Tensor,
+    w_i8: torch.Tensor,
+    scale: torch.Tensor,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Exact fp16 A x int8 W tiled GEMM for up to 64 rows."""
+    return torch.ops._rocm_C.rdna_gemm_w8a16_smallm(x, w_i8, scale, bias)
 
 
 def rdna_se_gate_up_tile(x, w, w_gate) -> tuple[torch.Tensor, torch.Tensor]:
@@ -6585,9 +6603,21 @@ def rdna_se_gate_up_tile(x, w, w_gate) -> tuple[torch.Tensor, torch.Tensor]:
     return torch.ops._rocm_C.rdna_se_gate_up_tile(x, w, w_gate)
 
 
+def rdna_se_gate_up_tile_i8(
+    x, w_i8, scale, w_gate
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Shared-expert W8A16 gate_up tile for M <= 64."""
+    return torch.ops._rocm_C.rdna_se_gate_up_tile_i8(x, w_i8, scale, w_gate)
+
+
 def rdna_se_down_tile(act, w, gate) -> torch.Tensor:
     """Shared-expert down for 8 < M <= 32: gate[m] * (act[m] @ w.T), fp16."""
     return torch.ops._rocm_C.rdna_se_down_tile(act, w, gate)
+
+
+def rdna_se_down_tile_i8(act, w_i8, scale, gate) -> torch.Tensor:
+    """Shared-expert W8A16 down tile for M <= 64."""
+    return torch.ops._rocm_C.rdna_se_down_tile_i8(act, w_i8, scale, gate)
 
 
 def rdna_se_gate_up_silu(x, w, scale, w_gate) -> tuple[torch.Tensor, torch.Tensor]:

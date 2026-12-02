@@ -231,11 +231,24 @@ std::tuple<at::Tensor, at::Tensor> rdna_hc_mix_prefill(const at::Tensor& xn,
                                                        const at::Tensor& w_up,
                                                        int64_t lora_rank,
                                                        int64_t hc_count);
+std::tuple<at::Tensor, at::Tensor> rdna_hc_mix_prefill_i8(
+    const at::Tensor& xn, const at::Tensor& w_down_i8, const at::Tensor& s_down,
+    const at::Tensor& w_up_i8, const at::Tensor& s_up, int64_t lora_rank,
+    int64_t hc_count);
 at::Tensor rdna_gemm_smallm(const at::Tensor& x, const at::Tensor& w);
+at::Tensor rdna_gemm_w8a16_smallm(const at::Tensor& x, const at::Tensor& w_i8,
+                                  const at::Tensor& scale,
+                                  const std::optional<at::Tensor>& bias);
 std::tuple<at::Tensor, at::Tensor> rdna_se_gate_up_tile(
     const at::Tensor& x, const at::Tensor& w, const at::Tensor& w_gate);
+std::tuple<at::Tensor, at::Tensor> rdna_se_gate_up_tile_i8(
+    const at::Tensor& x, const at::Tensor& w_i8, const at::Tensor& scale,
+    const at::Tensor& w_gate);
 at::Tensor rdna_se_down_tile(const at::Tensor& act, const at::Tensor& w,
                              const at::Tensor& gate);
+at::Tensor rdna_se_down_tile_i8(const at::Tensor& act, const at::Tensor& w_i8,
+                                const at::Tensor& scale,
+                                const at::Tensor& gate);
 std::tuple<at::Tensor, at::Tensor> rdna_se_gate_up_silu(
     const at::Tensor& x, const at::Tensor& w,
     const std::optional<at::Tensor>& scale, const at::Tensor& w_gate);

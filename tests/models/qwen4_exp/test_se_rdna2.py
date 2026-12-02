@@ -293,3 +293,75 @@ def test_hip_prefill_gemm_rows_do_not_depend_on_batch(geom, monkeypatch):
     full = _se(x, w1, w2, wg)
     for m in (33, 64, 160, 300):
         assert torch.equal(_se(x[:m], w1, w2, wg), full[:m]), m
+
+
+@pytest.mark.parametrize("m", [9, 10, 20, 30, 32, 33, 40, 48, 64])
+def test_se_w8a16_tile_i8_matches_reference(m):
+    """W8A16 tiled SE kernels (M=9..64) match fp32 oracle and replay in CUDA graphs."""
+    i, k, h = 160, 2560, 2560
+    g = torch.Generator(device="cuda").manual_seed(300 + m)
+    x = torch.randn(m, k, device="cuda", generator=g).half() * 0.1
+    w1_i8 = torch.randint(-127, 127, (2 * i, k), device="cuda", dtype=torch.int8)
+    s1 = (torch.rand(2 * i, device="cuda", generator=g) + 0.1).half() * 0.01
+    w2_i8 = torch.randint(-127, 127, (h, i), device="cuda", dtype=torch.int8)
+    s2 = (torch.rand(h, device="cuda", generator=g) + 0.1).half() * 0.01
+    wg = (torch.randn(k, device="cuda", generator=g) * 0.05).half()
+
+    act, gate = torch.ops._rocm_C.rdna_se_gate_up_tile_i8(x, w1_i8, s1, wg)
+    out = torch.ops._rocm_C.rdna_se_down_tile_i8(act, w2_i8, s2, gate)
+
+    gu = (x.float() @ w1_i8.float().T) * s1.float()
+    ref_act = (F.silu(gu[:, :i]) * gu[:, i:]).half()
+    ref_gate = torch.sigmoid(x.float() @ wg.float())
+    ref = ((ref_act.float() @ w2_i8.float().T) * s2.float()) * ref_gate[:, None]
+    torch.testing.assert_close(gate, ref_gate, atol=2e-3, rtol=1e-2)
+    torch.testing.assert_close(out.float(), ref, atol=2e-2, rtol=1e-2)
+
+    if m in (30, 40):
+        cg = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(cg):
+            act_g, gate_g = torch.ops._rocm_C.rdna_se_gate_up_tile_i8(x, w1_i8, s1, wg)
+            out_g = torch.ops._rocm_C.rdna_se_down_tile_i8(act_g, w2_i8, s2, gate_g)
+        x.copy_(torch.randn_like(x) * 0.1)
+        cg.replay()
+        act_e, gate_e = torch.ops._rocm_C.rdna_se_gate_up_tile_i8(
+            x.clone(), w1_i8, s1, wg
+        )
+        out_e = torch.ops._rocm_C.rdna_se_down_tile_i8(act_e, w2_i8, s2, gate_e)
+        assert torch.equal(out_g, out_e)
+
+
+@pytest.mark.parametrize("m", [9, 10, 20, 30, 32, 33, 40, 48, 64])
+def test_hc_w8a16_mix_prefill_i8_matches_reference(m):
+    """W8A16 tiled HC mix (M=9..64) matches fp32 oracle and replays in CUDA graphs."""
+    hc, h, r, inj_cols = 4, 2560, 320, 4
+    k = hc * h
+    g = torch.Generator(device="cuda").manual_seed(400 + m)
+    xn = torch.randn(m, k, device="cuda", generator=g).half() * 0.1
+    wd_i8 = torch.randint(-127, 127, (r + inj_cols, k), device="cuda", dtype=torch.int8)
+    sd = (torch.rand(r + inj_cols, device="cuda", generator=g) + 0.1).half() * 0.01
+    wu_i8 = torch.randint(-127, 127, (k, r), device="cuda", dtype=torch.int8)
+    su = (torch.rand(k, device="cuda", generator=g) + 0.1).half() * 0.01
+
+    out, inj = torch.ops._rocm_C.rdna_hc_mix_prefill_i8(xn, wd_i8, sd, wu_i8, su, r, hc)
+
+    dai = (xn.float() @ wd_i8.float().T) * sd.float()
+    ref_inj = dai[:, r:]
+    ref_lora = F.silu(dai[:, :r] / hc).half()
+    gate = torch.sigmoid(((ref_lora.float() @ wu_i8.float().T) * su.float()).half().float())
+    ref_out = (gate.unflatten(-1, (hc, h)) * xn.float().unflatten(-1, (hc, h))).mean(-2)
+    torch.testing.assert_close(inj.float(), ref_inj, atol=2e-2, rtol=1e-2)
+    torch.testing.assert_close(out.float(), ref_out, atol=2e-2, rtol=1e-2)
+
+    if m in (30, 40):
+        cg = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(cg):
+            out_g, inj_g = torch.ops._rocm_C.rdna_hc_mix_prefill_i8(
+                xn, wd_i8, sd, wu_i8, su, r, hc
+            )
+        xn.copy_(torch.randn_like(xn) * 0.1)
+        cg.replay()
+        out_e, inj_e = torch.ops._rocm_C.rdna_hc_mix_prefill_i8(
+            xn.clone(), wd_i8, sd, wu_i8, su, r, hc
+        )
+        assert torch.equal(out_g, out_e) and torch.equal(inj_g, inj_e)
