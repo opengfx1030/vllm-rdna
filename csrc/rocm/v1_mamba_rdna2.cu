@@ -242,7 +242,9 @@ __device__ __forceinline__ void copy_mamba_state_block(
       pending = hdr[1];
     }
     __syncthreads();
-    memcpy_u64_tiled(src_addr, dst_addr, blob_bytes, 0, 1);
+    if (src_addr != dst_addr) {
+      memcpy_u64_tiled(src_addr, dst_addr, blob_bytes, 0, 1);
+    }
     __syncthreads();
     if ((int32_t)threadIdx.x < num_heads) {
       const int32_t bias = token_bias > 0 ? token_bias : 0;
@@ -265,8 +267,10 @@ __device__ __forceinline__ void copy_mamba_state_block(
       base + (uint64_t)(actual_src_block_id * block_stride);
   // Natural data size, not the page stride: the state tensor may be as_strided
   // with padded page strides.
-  memcpy_u64_tiled(src_addr, dst_addr, inner_size * (int64_t)elem_size,
-                   tile_idx, num_temporal_tiles);
+  if (src_addr != dst_addr) {
+    memcpy_u64_tiled(src_addr, dst_addr, inner_size * (int64_t)elem_size,
+                     tile_idx, num_temporal_tiles);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -281,10 +285,14 @@ __global__ void preprocess_mamba_align_fused_kernel(
     const int32_t* __restrict__ query_start_loc_ptr,
     int32_t* __restrict__ num_accepted_tokens_ptr,
     int32_t* __restrict__ src_col_ptr, int32_t* __restrict__ src_off_ptr,
-    int32_t num_reqs, int32_t mamba_block_size) {
+    bool* __restrict__ collapse_acceptance_ptr, int32_t num_reqs,
+    int32_t mamba_block_size) {
   for (int32_t row = blockIdx.x * blockDim.x + threadIdx.x; row < num_reqs;
        row += gridDim.x * blockDim.x) {
     const int32_t req = idx_mapping[row];
+    if (req < 0) {
+      continue;
+    }
     const int32_t state_idx = state_idx_ptr[req];
     const int32_t num_accepted = num_accepted_tokens_ptr[req];
 
@@ -300,7 +308,15 @@ __global__ void preprocess_mamba_align_fused_kernel(
         (computed_after + mamba_block_size - 1) / mamba_block_size - 1;
     state_idx_ptr[req] = new_state_idx;
 
-    if (state_idx >= 0 && state_idx != new_state_idx) {
+    bool should_reset = (state_idx >= 0 && state_idx != new_state_idx);
+    if (collapse_acceptance_ptr != nullptr) {
+      const bool collapse = (query_end - query_start == 1) &&
+                            (num_accepted > 1) && (state_idx >= 0) &&
+                            (state_idx == new_state_idx);
+      collapse_acceptance_ptr[req] = collapse;
+      should_reset = should_reset || collapse;
+    }
+    if (should_reset) {
       num_accepted_tokens_ptr[req] = 1;
     }
   }
@@ -348,7 +364,8 @@ __global__ void precopy_mamba_align_fused_kernel(
     const int32_t* __restrict__ mamba_state_idx,
     const int32_t* __restrict__ src_col_ptr,
     const int32_t* __restrict__ token_bias_ptr,
-    const int32_t* __restrict__ idx_mapping, int32_t num_reqs,
+    const int32_t* __restrict__ idx_mapping,
+    const bool* __restrict__ collapse_acceptance_ptr, int32_t num_reqs,
     int32_t num_temporal_tiles, MambaCopyMeta m) {
   const int32_t batch_idx = blockIdx.x;
   const int32_t state_idx = blockIdx.y;
@@ -368,10 +385,16 @@ __global__ void precopy_mamba_align_fused_kernel(
 
   const int32_t src_col = src_col_ptr[req_idx];
   const int32_t dst_col = mamba_state_idx[req_idx];
-  // Fresh state, or still writing the same block: the kernels locate the
-  // initial state in-block via num_accepted, so there is nothing to copy.
-  if (src_col < 0 || src_col == dst_col) {
+  // Fresh state, or still writing the same block (unless collapsing an
+  // accepted-token offset for a zero-draft decode step): nothing to copy.
+  if (src_col < 0) {
     return;
+  }
+  if (src_col == dst_col) {
+    if (collapse_acceptance_ptr == nullptr ||
+        !collapse_acceptance_ptr[req_idx]) {
+      return;
+    }
   }
   const int32_t token_bias = token_bias_ptr[req_idx];
   copy_mamba_state_block<kConvDimFirst>(m, state_idx, req_idx, src_col, dst_col,
@@ -555,7 +578,8 @@ void preprocess_mamba_align_fused_rdna2(
     torch::Tensor num_accepted_tokens,  // [max_num_reqs] int32 (in/out)
     torch::Tensor src_col,              // [max_num_reqs] int32 (out)
     torch::Tensor src_off,              // [max_num_reqs] int32 (out)
-    int64_t num_reqs, int64_t mamba_block_size) {
+    int64_t num_reqs, int64_t mamba_block_size,
+    const std::optional<torch::Tensor>& collapse_acceptance) {
   TORCH_CHECK(idx_mapping.scalar_type() == at::kInt &&
                   state_idx.scalar_type() == at::kInt &&
                   num_computed_tokens.scalar_type() == at::kInt &&
@@ -564,6 +588,16 @@ void preprocess_mamba_align_fused_rdna2(
                   src_col.scalar_type() == at::kInt &&
                   src_off.scalar_type() == at::kInt,
               "preprocess_mamba_align_fused_rdna2: all tensors must be int32");
+  bool* collapse_acceptance_ptr = nullptr;
+  if (collapse_acceptance.has_value()) {
+    TORCH_CHECK(collapse_acceptance->scalar_type() == at::kBool,
+                "preprocess_mamba_align_fused_rdna2: collapse_acceptance must "
+                "be bool");
+    TORCH_CHECK(collapse_acceptance->is_contiguous(),
+                "preprocess_mamba_align_fused_rdna2: collapse_acceptance must "
+                "be contiguous");
+    collapse_acceptance_ptr = collapse_acceptance->data_ptr<bool>();
+  }
   if (num_reqs == 0) {
     return;
   }
@@ -577,8 +611,8 @@ void preprocess_mamba_align_fused_rdna2(
       reinterpret_cast<const int32_t*>(query_start_loc.data_ptr()),
       reinterpret_cast<int32_t*>(num_accepted_tokens.data_ptr()),
       reinterpret_cast<int32_t*>(src_col.data_ptr()),
-      reinterpret_cast<int32_t*>(src_off.data_ptr()), (int32_t)num_reqs,
-      (int32_t)mamba_block_size);
+      reinterpret_cast<int32_t*>(src_off.data_ptr()), collapse_acceptance_ptr,
+      (int32_t)num_reqs, (int32_t)mamba_block_size);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -630,7 +664,8 @@ void precopy_mamba_align_fused_rdna2(
     torch::Tensor state_group_indices, torch::Tensor state_dim_row_count,
     torch::Tensor state_dim_row_stride,
     const std::optional<torch::Tensor>& idx_mapping, int64_t num_reqs,
-    bool conv_state_dim_first, int64_t temporal_tiles) {
+    bool conv_state_dim_first, int64_t temporal_tiles,
+    const std::optional<torch::Tensor>& collapse_acceptance) {
   TORCH_CHECK(mamba_state_idx.scalar_type() == at::kInt &&
                   src_col.scalar_type() == at::kInt &&
                   token_bias.scalar_type() == at::kInt,
@@ -640,6 +675,16 @@ void precopy_mamba_align_fused_rdna2(
   check_meta_dtypes(state_base_addrs, state_block_strides, state_elem_sizes,
                     state_inner_sizes, state_conv_widths, state_group_indices,
                     state_dim_row_count, state_dim_row_stride);
+  const bool* collapse_acceptance_ptr = nullptr;
+  if (collapse_acceptance.has_value()) {
+    TORCH_CHECK(collapse_acceptance->scalar_type() == at::kBool,
+                "precopy_mamba_align_fused_rdna2: collapse_acceptance must "
+                "be bool");
+    TORCH_CHECK(collapse_acceptance->is_contiguous(),
+                "precopy_mamba_align_fused_rdna2: collapse_acceptance must "
+                "be contiguous");
+    collapse_acceptance_ptr = collapse_acceptance->data_ptr<bool>();
+  }
   if (num_reqs == 0) {
     return;
   }
@@ -670,7 +715,8 @@ void precopy_mamba_align_fused_rdna2(
           reinterpret_cast<const int32_t*>(mamba_state_idx.data_ptr()), \
           reinterpret_cast<const int32_t*>(src_col.data_ptr()),         \
           reinterpret_cast<const int32_t*>(token_bias.data_ptr()),      \
-          idx_mapping_ptr, (int32_t)num_reqs, (int32_t)temporal_tiles, meta)
+          idx_mapping_ptr, collapse_acceptance_ptr, (int32_t)num_reqs,  \
+          (int32_t)temporal_tiles, meta)
 
   if (has_idx_mapping) {
     if (conv_state_dim_first) {

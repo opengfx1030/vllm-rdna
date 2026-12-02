@@ -18,6 +18,7 @@ from vllm.distributed.eplb.eplb_state import EplbState
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.models import supports_multimodal_embeddings
+from vllm.platforms.rdna import on_rdna2_hip
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.watermarking import create_watermarker
 from vllm.v1.watermarking.gpu_sampler import GPUWatermarkSampler
@@ -221,7 +222,9 @@ class DraftModelSpeculator(BaseSpeculator):
             device=device,
         )
         self.idx_mapping = torch.zeros(
-            self.max_num_reqs, dtype=torch.int64, device=device
+            self.max_num_reqs,
+            dtype=torch.int32 if on_rdna2_hip() else torch.int64,
+            device=device,
         )
         self.temperature = torch.zeros(
             self.max_num_reqs, dtype=torch.float32, device=device

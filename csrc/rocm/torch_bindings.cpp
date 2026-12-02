@@ -1871,7 +1871,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "Tensor(a!) state_idx, Tensor num_computed_tokens, "
       "Tensor query_start_loc, Tensor(b!) num_accepted_tokens, "
       "Tensor(c!) src_col, Tensor(d!) src_off, int num_reqs, "
-      "int mamba_block_size) -> ()");
+      "int mamba_block_size, Tensor(e!)? collapse_acceptance=None) -> ()");
   rocm_ops.impl("preprocess_mamba_align_fused_rdna2", torch::kCUDA,
                 &preprocess_mamba_align_fused_rdna2);
 
@@ -1895,7 +1895,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "Tensor state_inner_sizes, Tensor state_conv_widths, "
       "Tensor state_group_indices, Tensor state_dim_row_count, "
       "Tensor state_dim_row_stride, Tensor? idx_mapping, int num_reqs, "
-      "bool conv_state_dim_first, int temporal_tiles) -> ()");
+      "bool conv_state_dim_first, int temporal_tiles, "
+      "Tensor? collapse_acceptance=None) -> ()");
   rocm_ops.impl("precopy_mamba_align_fused_rdna2", torch::kCUDA,
                 &precopy_mamba_align_fused_rdna2);
 
