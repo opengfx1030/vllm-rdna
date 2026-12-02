@@ -889,6 +889,43 @@ class Scheduler(SchedulerInterface):
                 free_slots -= 1
         return min(reserve, token_budget // 2)
 
+    def _waiting_short_arrivals(self, short_limit: int) -> tuple[int, int]:
+        """Count (reqs, tokens) of short prompts waiting behind a long prefill."""
+        free_slots = self.max_num_active_reqs - (
+            len(self.running) + self.num_waiting_for_streaming_input
+        )
+        short_reqs = 0
+        short_tokens = 0
+        for queue in (self.kv_holding_waiting, self.waiting):
+            for request in queue:
+                if free_slots <= 0:
+                    return short_reqs, short_tokens
+                rem = max(request.num_tokens - request.num_computed_tokens, 1)
+                if rem <= short_limit:
+                    short_reqs += 1
+                    short_tokens += rem
+                free_slots -= 1
+        return short_reqs, short_tokens
+
+    def should_drain_before_next_schedule(
+        self, scheduler_output: SchedulerOutput
+    ) -> bool:
+        """Avoid pipelining a second large prefill-only step ahead of completion.
+
+        A lone 2048-token prefill step takes ~0.4-0.5 s vs <1 ms of CPU
+        scheduling, so queuing a second one before the first finishes saves
+        <0.1% on solo prefill while doubling the head-of-line wait for newly
+        arriving interactive requests. Pure-decode and mixed steps keep full
+        async pipelining.
+        """
+        if self._mixed_step is None:
+            return False
+        counts = self._mixed_step_counts.get(id(scheduler_output))
+        if counts is None:
+            return False
+        num_prefill, num_decode, _ = counts
+        return num_decode == 0 and num_prefill > self._mixed_step.initial_cap
+
     def record_step_time(
         self, scheduler_output: SchedulerOutput, elapsed_s: float
     ) -> None:
@@ -1111,13 +1148,42 @@ class Scheduler(SchedulerInterface):
                 and len(self.running) + self.num_waiting_for_streaming_input
                 < self.max_num_active_reqs
             ):
-                # A long running prefill would take the whole budget and keep
-                # newly arrived requests waiting until it finishes. Leave
-                # room for them (at most half the budget).
-                num_new_tokens = min(
-                    num_new_tokens,
-                    max(token_budget - self._waiting_reserve(token_budget), 1),
+                # When short interactive prompts arrive behind a running long
+                # prefill, keep the admission step within the stall-budget cap
+                # (yielding the long prefill for one step if the short arrivals
+                # already fill the cap) so newcomers finish prefill in one
+                # compact step instead of a 2048-token eager step. Bulk long
+                # arrivals keep the half-budget reserve for full throughput.
+                mamba_block = (
+                    (self.mamba_state_block_size or self.cache_config.block_size)
+                    if self.need_mamba_block_aligned_split
+                    else None
                 )
+                admit_cap = self._mixed_step.prefill_cap(mamba_block)
+                short_limit = max(_SHORT_REMAINING_TOKENS, min(admit_cap, 512))
+                short_reqs, short_tokens = (
+                    self._waiting_short_arrivals(short_limit)
+                    if self.policy == SchedulingPolicy.FCFS
+                    and (request.num_tokens - request.num_computed_tokens) > short_limit
+                    else (0, 0)
+                )
+                if (
+                    short_reqs > 0
+                    and self.kv_cache_manager.block_pool.get_num_free_blocks()
+                    >= short_reqs
+                ):
+                    num_new_tokens = min(
+                        num_new_tokens,
+                        max(admit_cap - short_tokens, 0),
+                    )
+                else:
+                    # A long running prefill would take the whole budget and keep
+                    # newly arrived requests waiting until it finishes. Leave
+                    # room for them (at most half the budget).
+                    num_new_tokens = min(
+                        num_new_tokens,
+                        max(token_budget - self._waiting_reserve(token_budget), 1),
+                    )
             num_new_tokens = min(
                 num_new_tokens, token_budget, input_budget - draft_slots
             )

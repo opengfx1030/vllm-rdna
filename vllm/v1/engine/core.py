@@ -843,8 +843,18 @@ class EngineCore:
                 # Add this step's future to the queue.
                 self._step_submit_ts[id(scheduler_output)] = time.monotonic()
                 batch_queue.appendleft((future, scheduler_output, exec_future))
-                if len(batch_queue) < self.batch_queue_size and (
-                    model_executed or self.scheduler.has_requests()
+                drain_fn = getattr(
+                    self.scheduler, "should_drain_before_next_schedule", None
+                )
+                drain_prefill = (
+                    self.vllm_config.parallel_config.pipeline_parallel_size == 1
+                    and drain_fn is not None
+                    and drain_fn(scheduler_output)
+                )
+                if (
+                    not drain_prefill
+                    and len(batch_queue) < self.batch_queue_size
+                    and (model_executed or self.scheduler.has_requests())
                 ):
                     # Don't block on next worker response unless the queue is full
                     # or there are no more requests to schedule.
