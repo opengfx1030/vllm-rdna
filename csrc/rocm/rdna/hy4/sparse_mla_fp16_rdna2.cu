@@ -47,8 +47,8 @@ constexpr int kCombDim = kNopeDim + kRopeDim;  // 576
 constexpr int kNopePerLane = kNopeDim / 32;    // 16
 constexpr int kRopePerLane = kRopeDim / 32;    // 2
 constexpr int kHeadsPerCta = 2;  // 2 heads/CTA -> 56 VGPRs, high occupancy
-constexpr int kTargetDecodeCtas = 288;
 constexpr int kMaxDecodeSplits = 32;
+constexpr int kSplitKvChunk = 128;
 
 struct SparseMLAWorkspace {
   torch::Tensor partial_ml;   // [max_q * max_h * max_splits, 2] float32 (m, l)
@@ -88,7 +88,7 @@ __global__ __launch_bounds__(32) void sparse_mla_fp16_kernel(
     float* __restrict__ partial_ml,   // [T, H, S, 2]
     float* __restrict__ partial_acc,  // [T, H, S, 512]
     float sm_scale, int sliding_window, int num_actual_tokens, int num_reqs,
-    int num_heads, int num_splits) {
+    int num_heads, int num_splits, int split_kv_chunk) {
   const int t = blockIdx.x;
   const int h_base = blockIdx.y * kHeadsPerCta;
   const int split = SPLIT ? blockIdx.z : 0;
@@ -142,14 +142,8 @@ __global__ __launch_bounds__(32) void sparse_mla_fp16_kernel(
     }
   }
 
-  const int kv_lo =
-      SPLIT ? static_cast<int>((static_cast<int64_t>(total_kv) * split) /
-                               num_splits)
-            : 0;
-  const int kv_hi =
-      SPLIT ? static_cast<int>((static_cast<int64_t>(total_kv) * (split + 1)) /
-                               num_splits)
-            : total_kv;
+  const int kv_lo = SPLIT ? (split * split_kv_chunk) : 0;
+  const int kv_hi = SPLIT ? min(total_kv, kv_lo + split_kv_chunk) : total_kv;
 
   // Load query vectors for this CTA's head slice into registers.
   float qn[kHeadsPerCta][kNopePerLane];
@@ -298,26 +292,24 @@ __global__ __launch_bounds__(32) void sparse_mla_fp16_kernel(
     for (int hh = 0; hh < kHeadsPerCta; ++hh) {
       const int h = h_base + hh;
       if (h >= num_heads) continue;
-      const float sink = attn_sink ? attn_sink[h] : -INFINITY;
-      float m_fin = m_i[hh];
-      float l_fin = l_i[hh];
-      float scale_o = 0.0f;
-      if (l_fin > 0.0f) {
-        if (sink > -1e30f) {
-          m_fin = fmaxf(m_i[hh], sink);
-          const float alpha = expf(m_i[hh] - m_fin);
-          l_fin = l_i[hh] * alpha + expf(sink - m_fin);
-          scale_o = (l_fin > 0.0f) ? (alpha / l_fin) : 0.0f;
-        } else {
-          scale_o = 1.0f / l_fin;
-        }
-      }
       uint16_t* dst = out + static_cast<int64_t>(t) * out_s0 +
                       static_cast<int64_t>(h) * out_s1;
+      if (l_i[hh] <= 0.0f) {
+  #pragma unroll
+        for (int j = 0; j < kNopePerLane; ++j) dst[lane * kNopePerLane + j] = 0;
+        continue;
+      }
+      const float sink = attn_sink ? attn_sink[h] : -INFINITY;
+      float m_fin = m_i[hh];
+      if (sink > -1e30f) m_fin = fmaxf(m_fin, sink);
+      const float alpha = expf(m_i[hh] - m_fin);
+      const float l_fin =
+          ((sink > -1e30f) ? expf(sink - m_fin) : 0.0f) + l_i[hh] * alpha;
+      const float inv_l = (l_fin > 0.0f) ? (1.0f / l_fin) : 0.0f;
   #pragma unroll
       for (int j = 0; j < kNopePerLane; ++j) {
         dst[lane * kNopePerLane + j] =
-            ScalarT::from_float(acc[hh][j] * scale_o);
+            ScalarT::from_float((alpha * acc[hh][j]) * inv_l);
       }
     }
   }
@@ -445,13 +437,18 @@ torch::Tensor sparse_mla_fp16_rdna2(
   const int n_tok = static_cast<int>(num_actual_tokens);
 
   int num_splits = 1;
-  if (n_tok <= 32) {
-    const int base_ctas = n_tok * head_blocks;
-    if (base_ctas < vllm::rdna::hy4::kTargetDecodeCtas) {
-      num_splits = std::min(vllm::rdna::hy4::kMaxDecodeSplits,
-                            std::max(1, vllm::rdna::hy4::kTargetDecodeCtas /
-                                            std::max(1, base_ctas)));
+  int split_kv_chunk = vllm::rdna::hy4::kSplitKvChunk;
+  if (n_tok <= 64) {
+    const int max_kv = is_swa ? static_cast<int>(sliding_window) : topk_k;
+    const int max_cover =
+        vllm::rdna::hy4::kMaxDecodeSplits * vllm::rdna::hy4::kSplitKvChunk;
+    if (max_kv > max_cover) {
+      split_kv_chunk = (max_kv + vllm::rdna::hy4::kMaxDecodeSplits - 1) /
+                       vllm::rdna::hy4::kMaxDecodeSplits;
     }
+    num_splits =
+        std::min(vllm::rdna::hy4::kMaxDecodeSplits,
+                 std::max(1, (max_kv + split_kv_chunk - 1) / split_kv_chunk));
   }
 
   auto stream = at::cuda::getCurrentCUDAStream();
@@ -463,10 +460,9 @@ torch::Tensor sparse_mla_fp16_rdna2(
   float* pacc = nullptr;
   if (num_splits > 1) {
     auto& ws = vllm::rdna::hy4::get_sparse_mla_workspace();
-    const int64_t reserve_heads = std::max<int64_t>(num_heads, 32);
     const int64_t needed_slots = std::max<int64_t>(
         static_cast<int64_t>(total_tokens) * num_heads * num_splits,
-        32LL * reserve_heads * vllm::rdna::hy4::kMaxDecodeSplits);
+        64LL * 16 * 16);
     ws.ensure(needed_slots, q_nope.device());
     pml = ws.partial_ml.data_ptr<float>();
     pacc = ws.partial_acc.data_ptr<float>();
@@ -493,7 +489,7 @@ torch::Tensor sparse_mla_fp16_rdna2(
             static_cast<int>(out.stride(0)), static_cast<int>(out.stride(1)),
             pml, pacc, static_cast<float>(sm_scale),
             static_cast<int>(sliding_window), n_tok, num_reqs, num_heads,
-            num_splits);
+            num_splits, split_kv_chunk);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     if constexpr (SPL) {
       dim3 cgrid(total_tokens, num_heads);

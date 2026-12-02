@@ -100,6 +100,8 @@ class FlashCompressedIndexer(nn.Module):
             tail=True,
         )
         self.padded_heads = 16 if self.num_heads <= 16 else 64
+        self._hw_weight_f32: torch.Tensor | None = None
+        self._hw_weight_version: int = -1
 
     def forward(self, hidden_states, q_c, positions, rope=None):
         output = self.topk_indices_buffer[: hidden_states.shape[0]]
@@ -147,10 +149,21 @@ class FlashCompressedIndexer(nn.Module):
         )
 
         if raw.shape[0]:
-            raw_f32 = raw.float()
+            if hasattr(torch.ops._rocm_C, "hy4_linear_f32_rdna2"):
+                raw_2d = raw.view(-1, INDEX_DIM)
+                kv_proj = ops.hy4_linear_f32_rdna2(
+                    raw_2d, self.key_value_projection.weight
+                ).view(*raw.shape[:-1], INDEX_DIM)
+                kg_proj = ops.hy4_linear_f32_rdna2(
+                    raw_2d, self.key_gate_projection.weight
+                ).view(*raw.shape[:-1], INDEX_DIM)
+            else:
+                raw_f32 = raw.float()
+                kv_proj = self.key_value_projection(raw_f32)
+                kg_proj = self.key_gate_projection(raw_f32)
             ops.indexpool_pool_quantize_write_rdna2(
-                self.key_value_projection(raw_f32),
-                self.key_gate_projection(raw_f32),
+                kv_proj,
+                kg_proj,
                 self.intra_group_ape,
                 self.key_norm.weight,
                 float(self.eps),
@@ -176,7 +189,20 @@ class FlashCompressedIndexer(nn.Module):
         q_proj = self.query_projection(q_c)[0][:tokens].view(
             tokens, self.num_heads, INDEX_DIM
         )
-        hw = self.head_weight_projection(hidden_states)[0][:tokens]
+        if hasattr(torch.ops._rocm_C, "hy4_linear_f32_rdna2"):
+            w = self.head_weight_projection.weight
+            if (
+                self._hw_weight_f32 is None
+                or self._hw_weight_f32.device != w.device
+                or self._hw_weight_version != w._version
+            ):
+                self._hw_weight_f32 = w.float().contiguous()
+                self._hw_weight_version = w._version
+            hw = ops.hy4_linear_f32_rdna2(
+                hidden_states[:tokens], self._hw_weight_f32
+            ).to(hidden_states.dtype)
+        else:
+            hw = self.head_weight_projection(hidden_states)[0][:tokens]
         quant_q, weights = ops.indexpool_quantize_query_rdna2(
             q_proj,
             hw,

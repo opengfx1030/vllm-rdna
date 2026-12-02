@@ -2010,6 +2010,8 @@ void rdna35_gdn_chunked(torch::Tensor& q, torch::Tensor& k, torch::Tensor& v,
 // HYV4-Flash RDNA2 kernels (csrc/rocm/rdna/hy4/).
 torch::Tensor sigmoid_gate_mul_rdna2(torch::Tensor const& x,
                                      torch::Tensor const& gate);
+torch::Tensor hy4_linear_f32_rdna2(torch::Tensor const& x,
+                                   torch::Tensor const& weight);
 void gather_lookback_rdna2(torch::Tensor lookback, torch::Tensor idx_mapping,
                            torch::Tensor query_start_loc,
                            torch::Tensor positions, torch::Tensor all_token_ids,

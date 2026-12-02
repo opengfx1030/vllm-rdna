@@ -5,7 +5,9 @@
 import torch
 from torch import nn
 
+from vllm import _custom_ops as ops
 from vllm.config import get_current_vllm_config
+from vllm.model_executor.layers import rdna_dense_int8
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear, UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -85,8 +87,16 @@ class HYV4FlashMoE(HYV4MoEFused):
                 quant_config=quant_config,
                 prefix=f"{prefix}.routed_expert_up_proj",
             )
-            up.reduce_commutative = isinstance(up.quant_method, UnquantizedLinearMethod)
-        defer_allreduce = _defers_allreduce(config)
+            up_uses_dense_i8 = rdna_dense_int8.enabled() and (
+                not rdna_dense_int8._is_excluded(f"{prefix}.routed_expert_up_proj")
+            )
+            up.reduce_commutative = (
+                isinstance(up.quant_method, UnquantizedLinearMethod)
+                and not up_uses_dense_i8
+            )
+        defer_allreduce = _defers_allreduce(config) and (
+            up is None or up.reduce_commutative
+        )
         super().__init__(
             config,
             quant_config=quant_config,
@@ -106,8 +116,19 @@ class HYV4FlashMoE(HYV4MoEFused):
         )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        orig_shape = hidden_states.shape
+        hidden_2d = hidden_states.view(-1, hidden_states.shape[-1])
+        if (
+            self.gate.weight.dtype == torch.float32
+            and getattr(self.gate, "bias", None) is None
+            and hasattr(torch.ops._rocm_C, "hy4_linear_f32_rdna2")
+        ):
+            router_logits = ops.hy4_linear_f32_rdna2(hidden_2d, self.gate.weight)
+        else:
+            router_logits, _ = self.gate(hidden_2d)
+        routed = self.experts(hidden_states=hidden_2d, router_logits=router_logits)
         return _post_norm(
             self.combine_output_norm,
-            super().forward(hidden_states),
+            routed.view(orig_shape),
             self.defer_allreduce,
         )

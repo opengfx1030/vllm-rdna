@@ -8374,6 +8374,10 @@ def sigmoid_gate_mul_rdna2(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
     return torch.ops._rocm_C.sigmoid_gate_mul_rdna2(x, gate)
 
 
+def hy4_linear_f32_rdna2(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    return torch.ops._rocm_C.hy4_linear_f32_rdna2(x, weight)
+
+
 def gather_lookback_rdna2(
     lookback: torch.Tensor,
     idx_mapping: torch.Tensor,
@@ -8769,6 +8773,14 @@ if current_platform.is_rocm() and hasattr(torch.ops, "_rocm_C"):
             x: torch.Tensor, gate: torch.Tensor
         ) -> torch.Tensor:
             return torch.empty_like(x)
+
+    if hasattr(torch.ops._rocm_C, "hy4_linear_f32_rdna2"):
+
+        @register_fake("_rocm_C::hy4_linear_f32_rdna2")
+        def _hy4_linear_f32_rdna2_fake(
+            x: torch.Tensor, weight: torch.Tensor
+        ) -> torch.Tensor:
+            return x.new_empty((x.shape[0], weight.shape[0]), dtype=torch.float32)
 
     if hasattr(torch.ops._rocm_C, "gather_lookback_rdna2"):
 

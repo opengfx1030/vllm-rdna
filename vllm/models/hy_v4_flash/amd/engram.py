@@ -443,7 +443,15 @@ class FlashEngram(nn.Module):
             self.lookup_norm_weight,
             eps,
         )
-        proj = F.linear(x, self.proj_weight.flatten(0, 1), self.proj_bias.flatten())
+        w_proj = self.proj_weight.flatten(0, 1)
+        b_proj = self.proj_bias.flatten()
+        if x.shape[0] <= 1024:
+            proj = F.linear(x, w_proj, b_proj)
+        else:
+            proj = x.new_empty((x.shape[0], w_proj.shape[0]))
+            for s in range(0, x.shape[0], 1024):
+                e = min(s + 1024, x.shape[0])
+                proj[s:e] = F.linear(x[s:e], w_proj, b_proj)
         if local.tp_size > 1:
             proj = tensor_model_parallel_all_reduce(proj)
         return ops.engram_gated_update_rdna2(

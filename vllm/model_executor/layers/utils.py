@@ -42,14 +42,20 @@ _RDNA_LM_HEAD_GEMV_MAX_M = min(
     32, max(8, int(os.environ.get("VLLM_RDNA_LM_HEAD_GEMV_MAX_M", "8") or 8))
 )
 
+# Opt-in row cap for dense fp16 gemv_f16_rdna2 on gfx10x (default 8 preserves
+# existing recipes). Raising it (chunked in 32-row slices above 32) avoids the
+# M=8->9 / M=32->33 fp16 accumulation cliff between gemv_f16_rdna2,
+# rdna_gemm_smallm, and rocBLAS on batch-sensitive models (e.g. HYV4-Flash).
+_RDNA_GEMV_F16_MAX_M = max(8, int(os.environ.get("VLLM_RDNA_GEMV_F16_MAX_M", "8") or 8))
+
 
 def _gemv_rows_for_layer(layer: torch.nn.Module) -> int:
     """Rows up to which the dense gfx10x GEMV serves this layer's GEMM."""
-    if _RDNA_LM_HEAD_GEMV_MAX_M > 8 and any(
+    if _RDNA_LM_HEAD_GEMV_MAX_M > _RDNA_GEMV_F16_MAX_M and any(
         cls.__name__ == "ParallelLMHead" for cls in type(layer).__mro__
     ):
         return _RDNA_LM_HEAD_GEMV_MAX_M
-    return 8
+    return _RDNA_GEMV_F16_MAX_M
 
 
 def get_token_bin_counts_and_mask(
@@ -499,7 +505,13 @@ def rocm_unquantized_gemm_impl(
         and (bias is None or bias.is_contiguous())
     ):
         x_view = x.reshape(-1, k).contiguous()
-        out = ops.gemv_f16_rdna2(x_view, weight, bias)
+        if n <= 32:
+            out = ops.gemv_f16_rdna2(x_view, weight, bias)
+        else:
+            out = torch.empty((n, m), dtype=x_view.dtype, device=x_view.device)
+            for s in range(0, n, 32):
+                e = min(s + 32, n)
+                out[s:e] = ops.gemv_f16_rdna2(x_view[s:e], weight, bias)
         return out.reshape(*x.shape[:-1], m)
 
     # gfx10x bf16 decode path (opt-in): rocBLAS runs bf16 at M<=8 as Tensile

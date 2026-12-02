@@ -1936,6 +1936,9 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
   rocm_ops.impl("sigmoid_gate_mul_rdna2", torch::kCUDA,
                 &sigmoid_gate_mul_rdna2);
 
+  rocm_ops.def("hy4_linear_f32_rdna2(Tensor x, Tensor weight) -> Tensor");
+  rocm_ops.impl("hy4_linear_f32_rdna2", torch::kCUDA, &hy4_linear_f32_rdna2);
+
   rocm_ops.def(
       "gather_lookback_rdna2(Tensor! lookback, Tensor idx_mapping, "
       "Tensor query_start_loc, Tensor positions, Tensor all_token_ids, "

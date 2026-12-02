@@ -808,3 +808,375 @@ def test_indexpool_expand_groups_tied_logits_deterministic(rows, width):
             logits_base.clone(), upper, budget, logical, active, ratio, again
         )
         assert torch.equal(first, again)
+
+
+def test_grouped_topk_router_tied_scores_deterministic():
+    from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (
+        GroupedTopKRouter,
+        grouped_topk,
+    )
+
+    torch.manual_seed(0)
+    # Part A: single-group GroupedTopKRouter (HYV4-Flash shape E=512, top_k=16).
+    t_a, num_experts_a, top_k_a = 256, 512, 16
+    scale_a = 3.998
+    logits_a = torch.randn(t_a, num_experts_a, device="cuda", dtype=torch.float32)
+    bias_a = torch.randn(num_experts_a, device="cuda", dtype=torch.float32) * 0.05
+    # Exact ties at the 15th/16th boundary (147 vs 216) and interior (163 vs 293).
+    logits_a[:64] = -5.0
+    for c in range(13):
+        logits_a[:64, c] = 2.0 - 0.01 * c
+    for eid in (163, 293):
+        logits_a[:64, eid] = 1.0
+        bias_a[eid] = 0.05
+    for eid in (147, 216):
+        logits_a[:64, eid] = -0.5
+        bias_a[eid] = 0.1
+    hidden_a = torch.empty((t_a, 16), device="cuda", dtype=torch.float16)
+
+    router = GroupedTopKRouter(
+        top_k=top_k_a,
+        global_num_experts=num_experts_a,
+        num_expert_group=1,
+        topk_group=1,
+        renormalize=True,
+        scoring_func="sigmoid",
+        routed_scaling_factor=scale_a,
+        e_score_correction_bias=torch.nn.Parameter(bias_a, requires_grad=False),
+    )
+
+    w0, ids0 = router._compute_routing(hidden_a, logits_a, indices_type=None)
+    # Tie-breaker must select lower index 147 over 216 at the top-16 boundary.
+    assert (ids0[:64] == 147).any(dim=-1).all()
+    assert not (ids0[:64] == 216).any(dim=-1).any()
+    for _ in range(20):
+        wi, idsi = router._compute_routing(hidden_a, logits_a, indices_type=None)
+        assert torch.equal(idsi, ids0)
+        assert torch.equal(wi, w0)
+
+    sig_a = logits_a.sigmoid()
+    ref_sorted_ids = torch.sort(
+        sig_a + bias_a.unsqueeze(0), dim=-1, descending=True, stable=True
+    )[1][:, :top_k_a].to(torch.int32)
+    for row in range(t_a):
+        assert set(ids0[row].tolist()) == set(ref_sorted_ids[row].tolist())
+    ref_w = sig_a.gather(1, ids0.long())
+    ref_w = ref_w / ref_w.sum(dim=-1, keepdim=True) * scale_a
+    torch.testing.assert_close(w0, ref_w, rtol=1e-5, atol=1e-5)
+
+    # Part B: multi-group grouped_topk (group + expert score ties).
+    t_b, num_experts_b, top_k_b, num_groups_b, topk_group_b = 64, 256, 8, 8, 4
+    logits_b = torch.randn(t_b, num_experts_b, device="cuda", dtype=torch.float32)
+    bias_b = torch.randn(num_experts_b, device="cuda", dtype=torch.float32) * 0.05
+    logits_b[:16] = -10.0
+    bias_b[:] = 0.0
+    # Tied group sums (+0.0, -0.0, negative) and expert tie at k=8 boundary.
+    for g in range(num_groups_b):
+        logits_b[:16, g * 32] = -1.0
+        logits_b[:16, g * 32 + 1] = -1.0
+    logits_b[:16, 0:7] = 1.5
+    logits_b[:16, 12] = -0.25
+    logits_b[:16, 19] = -0.25
+    hidden_b = torch.empty((t_b, 16), device="cuda", dtype=torch.float16)
+
+    gw0, gids0 = grouped_topk(
+        hidden_b,
+        logits_b,
+        top_k_b,
+        True,
+        num_expert_group=num_groups_b,
+        topk_group=topk_group_b,
+        scoring_func="sigmoid",
+        e_score_correction_bias=bias_b,
+    )
+    for _ in range(20):
+        gwi, gidsi = grouped_topk(
+            hidden_b,
+            logits_b,
+            top_k_b,
+            True,
+            num_expert_group=num_groups_b,
+            topk_group=topk_group_b,
+            scoring_func="sigmoid",
+            e_score_correction_bias=bias_b,
+        )
+        assert torch.equal(gidsi, gids0)
+        assert torch.equal(gwi, gw0)
+
+    sc_b = logits_b.sigmoid()
+    scb = sc_b + bias_b.unsqueeze(0)
+    gs = torch.sort(
+        scb.view(t_b, num_groups_b, -1), dim=-1, descending=True, stable=True
+    )[0][..., :2].sum(dim=-1)
+    gidx = torch.sort(gs, dim=-1, descending=True, stable=True)[1][:, :topk_group_b]
+    gmask = torch.zeros_like(gs).scatter_(1, gidx, 1).unsqueeze(-1)
+    smask = gmask.expand(t_b, num_groups_b, num_experts_b // num_groups_b).reshape(
+        t_b, -1
+    )
+    tmp_b = scb.masked_fill(~smask.bool(), float("-inf"))
+    ref_gids = torch.sort(tmp_b, dim=-1, descending=True, stable=True)[1][
+        :, :top_k_b
+    ].to(torch.int32)
+    ref_gw = sc_b.gather(1, ref_gids.long())
+    ref_gw = ref_gw / ref_gw.sum(dim=-1, keepdim=True)
+    assert torch.equal(gids0, ref_gids)
+    torch.testing.assert_close(gw0, ref_gw, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("sliding_window,num_heads", [(512, 32), (0, 16)])
+def test_sparse_mla_fp16_rdna2_batch_invariant(sliding_window, num_heads):
+    torch.manual_seed(42 + sliding_window)
+    block_size = 64
+    max_toks = 70
+    topk_k = 2048
+    scale = float(576**-0.5)
+    sinks = torch.randn(num_heads, device="cuda", dtype=torch.float32) * 0.2
+
+    def _run_case(seq_len: int, batch_sizes: tuple[int, ...]) -> None:
+        num_blocks = (seq_len + block_size - 1) // block_size + 4
+        kv_cache = (
+            torch.randn(num_blocks, block_size, 576, device="cuda", dtype=torch.float16)
+            * 0.1
+        )
+        max_blocks = max(1, (seq_len + block_size - 1) // block_size)
+        q_nope_all = (
+            torch.randn(max_toks, num_heads, 512, device="cuda", dtype=torch.float16)
+            * 0.1
+        )
+        q_pe_all = (
+            torch.randn(max_toks, num_heads, 64, device="cuda", dtype=torch.float16)
+            * 0.1
+        )
+        block_table = (
+            torch.arange(max_blocks, device="cuda", dtype=torch.int32)
+            .unsqueeze(0)
+            .expand(max_toks, max_blocks)
+            .contiguous()
+        )
+        topk_all = None
+        if sliding_window == 0:
+            topk_all = torch.full(
+                (max_toks, topk_k), -1, device="cuda", dtype=torch.int32
+            )
+            k_live = min(topk_k, seq_len)
+            perm = torch.randperm(seq_len, device="cpu")[:k_live].sort()[0].int().cuda()
+            topk_all[:, :k_live] = perm.unsqueeze(0)
+
+        ref_row0 = None
+        for n_tok in batch_sizes:
+            qsl = torch.arange(n_tok + 1, device="cuda", dtype=torch.int32)
+            sl = torch.full((n_tok,), seq_len, device="cuda", dtype=torch.int32)
+            out = ops.sparse_mla_fp16_rdna2(
+                q_nope_all[:n_tok],
+                q_pe_all[:n_tok],
+                kv_cache,
+                block_table[:n_tok],
+                qsl,
+                sl,
+                topk_all[:n_tok] if topk_all is not None else None,
+                sinks,
+                scale,
+                sliding_window,
+                n_tok,
+            )
+            if ref_row0 is None:
+                ref_row0 = out[0].clone()
+            else:
+                assert torch.equal(out[0], ref_row0), (
+                    f"sparse_mla row 0 diverged for sliding_window={sliding_window}, "
+                    f"seq_len={seq_len}, n_tok={n_tok}"
+                )
+
+    _run_case(seq_len=64, batch_sizes=(1, 6, 7, 16, 48, 70))
+    _run_case(seq_len=512, batch_sizes=(1, 6, 8, 48))
+
+
+def test_ihc_boundary_and_head_batch_invariant():
+    torch.manual_seed(77)
+    max_t, hc, hidden = 70, 4, 3072
+    rms_eps, hc_eps, hc_mag = 1e-6, 1e-6, 2.0
+    res_all = torch.randn(max_t, hc, hidden, device="cuda", dtype=torch.float16)
+    prev_x_all = torch.randn(max_t, hidden, device="cuda", dtype=torch.float16)
+    prev_post_all = torch.rand(max_t, hc, device="cuda", dtype=torch.float32)
+    fn = torch.randn(2 * hc, hc * hidden, device="cuda", dtype=torch.float32) * 0.05
+    hc_scale = torch.tensor([0.01, 0.02], device="cuda", dtype=torch.float32)
+    hc_base = torch.randn(2 * hc, device="cuda", dtype=torch.float32)
+    rms_w = torch.randn(hidden, device="cuda", dtype=torch.float16)
+    head_fn = torch.randn(hc, hc * hidden, device="cuda", dtype=torch.float32) * 0.05
+    head_sc = torch.tensor([0.03], device="cuda", dtype=torch.float32)
+    head_base = torch.randn(hc, device="cuda", dtype=torch.float32)
+
+    ref_b_prev, ref_b_noprev, ref_head = None, None, None
+    for t in (1, 6, 16, 48, 70):
+        out_prev = ops.hy4_ihc_boundary_rdna2(
+            res_all[:t],
+            prev_x_all[:t],
+            prev_post_all[:t],
+            fn,
+            hc_scale,
+            hc_base,
+            rms_w,
+            rms_eps,
+            hc_eps,
+            hc_mag,
+        )
+        out_noprev = ops.hy4_ihc_boundary_rdna2(
+            res_all[:t],
+            res_all.new_empty(0),
+            res_all.new_empty(0, dtype=torch.float32),
+            fn,
+            hc_scale,
+            hc_base,
+            res_all.new_empty(0),
+            rms_eps,
+            hc_eps,
+            hc_mag,
+        )
+        out_head = ops.hy4_ihc_head_rdna2(
+            res_all[:t], head_fn, head_sc, head_base, rms_eps, hc_eps
+        )
+        if ref_b_prev is None:
+            ref_b_prev = [x[0].clone() for x in out_prev]
+            ref_b_noprev = [x[0].clone() for x in out_noprev]
+            ref_head = out_head[0].clone()
+        else:
+            for a, b in zip(out_prev, ref_b_prev):
+                assert torch.equal(a[0], b)
+            for a, b in zip(out_noprev, ref_b_noprev):
+                assert torch.equal(a[0], b)
+            assert torch.equal(out_head[0], ref_head)
+
+
+def test_rocm_unquantized_gemm_f16_chunked_batch_invariant():
+    from vllm.model_executor.layers.utils import rocm_unquantized_gemm_impl
+    from vllm.platforms.rocm import on_gfx10x
+
+    if not on_gfx10x():
+        pytest.skip("Requires gfx10x target")
+
+    torch.manual_seed(123)
+    x = torch.randn(72, 1024, device="cuda", dtype=torch.float16)
+    w = torch.randn(3072, 1024, device="cuda", dtype=torch.float16) * 0.02
+    ref = rocm_unquantized_gemm_impl(x[:1], w, None, max_gemv_rows=80)
+    for m in (1, 6, 8, 12, 16, 24, 32, 48, 72):
+        out = rocm_unquantized_gemm_impl(x[:m], w, None, max_gemv_rows=80)
+        assert torch.equal(out[:1], ref), f"gemv_f16 diverged at M={m}"
+
+
+@pytest.mark.parametrize("heads", [8, 16])
+def test_mla_bmm_chunked_batch_invariant(heads):
+    from vllm.model_executor.layers.attention.mla_attention import _bmm_out
+
+    torch.manual_seed(321)
+    max_m = 3083
+    q_full = torch.randn(max_m, heads, 256, device="cuda", dtype=torch.float16)
+    q_nope_t = q_full[..., :192].transpose(0, 1)
+    w_uk_t = torch.randn(heads, 192, 512, device="cuda", dtype=torch.float16) * 0.02
+
+    o_in_t = torch.randn(
+        max_m, heads, 512, device="cuda", dtype=torch.float16
+    ).transpose(0, 1)
+    w_uv = torch.randn(heads, 512, 256, device="cuda", dtype=torch.float16) * 0.02
+
+    out_uk_full = torch.empty((max_m, heads, 512), device="cuda", dtype=torch.float16)
+    out_uv_full = torch.empty((max_m, heads, 256), device="cuda", dtype=torch.float16)
+    _bmm_out(q_nope_t, w_uk_t, out_uk_full.transpose(0, 1), chunk=64)
+    _bmm_out(o_in_t, w_uv, out_uv_full.transpose(0, 1), chunk=64)
+
+    for offset, sub_m in [(0, 64), (1374, 1709)]:
+        q_sub = q_full[offset : offset + sub_m, :, :192].clone().transpose(0, 1)
+        o_sub = o_in_t[:, offset : offset + sub_m].clone()
+        out_uk_sub = torch.empty(
+            (sub_m, heads, 512), device="cuda", dtype=torch.float16
+        )
+        out_uv_sub = torch.empty(
+            (sub_m, heads, 256), device="cuda", dtype=torch.float16
+        )
+        _bmm_out(q_sub, w_uk_t, out_uk_sub.transpose(0, 1), chunk=64)
+        _bmm_out(o_sub, w_uv, out_uv_sub.transpose(0, 1), chunk=64)
+        assert torch.equal(out_uk_sub, out_uk_full[offset : offset + sub_m]), (
+            f"W_UK_T diverged for heads={heads}, offset={offset}, sub_m={sub_m}"
+        )
+        assert torch.equal(out_uv_sub, out_uv_full[offset : offset + sub_m]), (
+            f"W_UV diverged for heads={heads}, offset={offset}, sub_m={sub_m}"
+        )
+
+
+def test_hy4_linear_f32_rdna2_accuracy_and_batch_invariant():
+    from vllm import _custom_ops as ops
+    from vllm.platforms.rocm import on_gfx10x
+
+    if not on_gfx10x():
+        pytest.skip("Requires gfx10x target")
+
+    torch.manual_seed(2026)
+    for dtype in (torch.float16, torch.bfloat16, torch.float32):
+        for m, n, k in (
+            (1, 512, 3072),
+            (16, 512, 3072),
+            (17, 512, 3072),
+            (64, 128, 128),
+            (33, 67, 133),
+        ):
+            x = torch.randn(m, k, device="cuda", dtype=dtype)
+            w = torch.randn(n, k, device="cuda", dtype=torch.float32) * 0.02
+            out = ops.hy4_linear_f32_rdna2(x, w)
+            ref = torch.nn.functional.linear(x.double(), w.double()).float()
+            assert out.dtype == torch.float32
+            assert out.shape == (m, n)
+            torch.testing.assert_close(out, ref, rtol=1e-4, atol=1e-4)
+
+    for n, k in ((512, 3072), (128, 128)):
+        x_big = torch.randn(4096, k, device="cuda", dtype=torch.float16)
+        w = torch.randn(n, k, device="cuda", dtype=torch.float32) * 0.02
+        ref_full = ops.hy4_linear_f32_rdna2(x_big[:3083], w)
+        for m in (1, 6, 16, 17, 64, 1375, 1709, 3083, 4096):
+            inp = x_big if m == 4096 else x_big[:m]
+            out = ops.hy4_linear_f32_rdna2(inp, w)
+            rows = min(m, 3083)
+            assert torch.equal(out[:rows], ref_full[:rows]), (
+                f"hy4_linear_f32_rdna2 batch-diverged for ({n}, {k}) at M={m}"
+            )
+        shifted = ops.hy4_linear_f32_rdna2(x_big[1374:3083], w)
+        assert torch.equal(shifted[1:], ref_full[1375:]), (
+            f"hy4_linear_f32_rdna2 row-shift-diverged for ({n}, {k})"
+        )
+
+
+def test_rdna_all_reduce_chunk_all_bit_exact():
+    from vllm.distributed.device_communicators.rdna_all_reduce import (
+        RdnaOneShotAllReduce,
+    )
+
+    class _FakeOps:
+        @staticmethod
+        def rdna_ar_can(_handle: int, t: torch.Tensor) -> bool:
+            return t.numel() * t.element_size() <= 128
+
+        @staticmethod
+        def rdna_ar_all_reduce(_handle: int, t: torch.Tensor) -> torch.Tensor:
+            assert t.is_contiguous()
+            assert t.numel() * t.element_size() <= 128
+            return (t.float() * 4.0).to(t.dtype)
+
+    ar = RdnaOneShotAllReduce.__new__(RdnaOneShotAllReduce)
+    ar.disabled = False
+    ar.handle = 0
+    ar.gate_bytes = 128
+    ar._ops = _FakeOps()
+
+    x = torch.randn(37, 17, device="cuda", dtype=torch.float16)
+    ar._chunk_all = False
+    assert not ar.should_use(x)
+    assert ar.should_use(x[:2, :16].contiguous())
+
+    ar._chunk_all = True
+    assert ar.should_use(x)
+    out = ar.all_reduce(x)
+    expected = (x.float() * 4.0).to(torch.float16)
+    assert out.shape == x.shape
+    assert out.dtype == x.dtype
+    assert torch.equal(out, expected)
+    # Chunked slices must be element-for-element identical to small unchunked calls.
+    small = ar.all_reduce(x[:1])
+    assert torch.equal(out[:1], small)

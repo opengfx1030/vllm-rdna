@@ -127,7 +127,13 @@ def _rdna_dense_gemm(
         from vllm import _custom_ops as ops
 
         x2 = x.reshape(-1, x.size(-1)).contiguous()
-        out = ops.gemv_i8_rdna2(x2, weight_i8, scale, bias)
+        if n <= 32:
+            out = ops.gemv_i8_rdna2(x2, weight_i8, scale, bias)
+        else:
+            out = torch.empty((n, weight_i8.shape[0]), dtype=x2.dtype, device=x2.device)
+            for s in range(0, n, 32):
+                e = min(s + 32, n)
+                out[s:e] = ops.gemv_i8_rdna2(x2[s:e], weight_i8, scale, bias)
         return out.reshape(*x.shape[:-1], weight_i8.shape[0])
     if _w8a8_prefill_ok(x, weight_i8) and not _w8a8_excluded(key):
         from vllm import _custom_ops as ops

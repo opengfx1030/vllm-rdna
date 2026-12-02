@@ -38,7 +38,7 @@ constexpr int kHc = 4;
 
 constexpr int kMix = 2 * kHc;  // 8 (4 pre + 4 post)
 constexpr int kThreads = 256;
-constexpr int kPreSplits = 32;
+constexpr int kPreSplits = 16;
 
 __device__ __forceinline__ float ihc_sigmoidf(float x) {
   return 1.0f / (1.0f + expf(-x));
@@ -401,11 +401,7 @@ std::vector<torch::Tensor> hy4_ihc_boundary_rdna2(
 
   auto run = [&]<typename Tag>() {
     const int n = hy::kHc * static_cast<int>(H);
-    const int target_splits =
-        (T <= 16)
-            ? hy::kPreSplits
-            : std::max(1, std::min(hy::kPreSplits, 288 / static_cast<int>(T)));
-    const int chunk = ((n + target_splits - 1) / target_splits + 7) & ~7;
+    const int chunk = ((n + hy::kPreSplits - 1) / hy::kPreSplits + 7) & ~7;
     const int splits = std::max(1, (n + chunk - 1) / chunk);
     auto partials = torch::empty({T, splits, 1 + hy::kMix},
                                  residual.options().dtype(at::kFloat));
@@ -455,11 +451,7 @@ torch::Tensor hy4_ihc_head_rdna2(torch::Tensor const& x,   // [T, 4, H]
   hipStream_t stream = at::cuda::getCurrentCUDAStream();
   auto run = [&]<typename Tag>() {
     const int n = hy::kHc * static_cast<int>(H);
-    const int target_splits =
-        (T <= 16)
-            ? hy::kPreSplits
-            : std::max(1, std::min(hy::kPreSplits, 288 / static_cast<int>(T)));
-    const int chunk = ((n + target_splits - 1) / target_splits + 7) & ~7;
+    const int chunk = ((n + hy::kPreSplits - 1) / hy::kPreSplits + 7) & ~7;
     const int splits = std::max(1, (n + chunk - 1) / chunk);
     auto partials =
         torch::empty({T, splits, 1 + hy::kHc}, x.options().dtype(at::kFloat));
