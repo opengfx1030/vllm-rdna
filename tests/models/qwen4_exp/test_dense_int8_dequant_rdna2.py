@@ -209,3 +209,63 @@ def test_dequant_real_checkpoint_weight(monkeypatch):
     got = di.dequant(layer.weight_i8, layer.weight_i8_scale)
     want = torch.mul(layer.weight_i8, layer.weight_i8_scale[:, None])
     _assert_bit_equal(got, want, f"checkpoint {name}")
+
+
+def test_make_shadow_excludes_kv_b_proj_by_default(monkeypatch):
+    """MLA kv_b_proj keeps fp16 `weight` intact so weight absorption still works."""
+    from vllm.model_executor.layers import rdna_dense_int8 as di
+
+    monkeypatch.setattr(di, "_ENABLED", True)
+    monkeypatch.setattr(di, "_ONLY", True)
+
+    def make_layer(prefix: str):
+        layer = torch.nn.Module()
+        layer.prefix = prefix
+        layer.weight = torch.nn.Parameter(
+            torch.randn(128, 128, device="cuda", dtype=torch.float16),
+            requires_grad=False,
+        )
+        return layer
+
+    monkeypatch.delenv("VLLM_RDNA_DENSE_INT8_EXCLUDE", raising=False)
+    kv_b = make_layer("model.layers.0.self_attn.kv_b_proj")
+    di.make_shadow(kv_b)
+    assert not hasattr(kv_b, "weight_i8")
+    assert kv_b.weight.numel() == 128 * 128
+
+    q_a = make_layer("model.layers.0.self_attn.q_a_proj")
+    di.make_shadow(q_a)
+    assert hasattr(q_a, "weight_i8")
+    assert q_a.weight.numel() == 0
+
+    monkeypatch.setenv("VLLM_RDNA_DENSE_INT8_EXCLUDE", "")
+    kv_b_allowed = make_layer("model.layers.0.self_attn.kv_b_proj")
+    di.make_shadow(kv_b_allowed)
+    assert hasattr(kv_b_allowed, "weight_i8")
+    assert kv_b_allowed.weight.numel() == 0
+
+
+def test_dequant_scratch_single_flat_buffer_no_leak(monkeypatch):
+    """Single per-device scratch flat buffer prevents multi-shape VRAM leaks."""
+    from vllm.model_executor.layers import rdna_dense_int8 as di
+
+    monkeypatch.setattr(di, "_DEQUANT_HIP", True)
+    di.clear_scratch()
+
+    def run_shape(n: int, k: int) -> torch.Tensor:
+        w = torch.randint(-127, 128, (n, k), dtype=torch.int8, device="cuda")
+        s = torch.rand(n, dtype=torch.float16, device="cuda") + 0.1
+        return di.dequant(w, s)
+
+    big = run_shape(512, 512)
+    ptr = big.data_ptr()
+    alloc_after_big = torch.accelerator.memory_allocated()
+    for n, k in ((128, 256), (256, 128), (64, 512)):
+        buf = run_shape(n, k)
+        assert buf.data_ptr() == ptr
+        assert torch.accelerator.memory_allocated() == alloc_after_big
+
+    del big, buf
+    di.clear_scratch()
+    assert len(di._SCRATCH) == 0
+    assert torch.accelerator.memory_allocated() < alloc_after_big

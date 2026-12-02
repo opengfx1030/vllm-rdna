@@ -1860,8 +1860,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
   rocm_ops.def(
       "hi2_moe_swiglu_transform_rdna2(Tensor gate_up, "
       "Tensor expert_ids_flat, Tensor inv_col_scale, int col_off, "
-      "int act_offset, float gate_softcap, float up_softcap, Tensor! out) "
-      "-> ()");
+      "int act_offset, float gate_softcap, float up_softcap, Tensor! out, "
+      "int act_mode=0) -> ()");
   rocm_ops.impl("hi2_moe_swiglu_transform_rdna2", torch::kCUDA,
                 &hi2_moe_swiglu_transform_rdna2);
   rocm_ops.def(
@@ -1892,7 +1892,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "hi2_moe_swiglu_transform_i8_rdna2(Tensor gate_up, "
       "Tensor expert_ids_flat, Tensor inv_col_scale, int col_off, "
       "int act_offset, float gate_softcap, float up_softcap, Tensor! out_i8, "
-      "Tensor! out_sc) -> ()");
+      "Tensor! out_sc, int act_mode=0) -> ()");
   rocm_ops.impl("hi2_moe_swiglu_transform_i8_rdna2", torch::kCUDA,
                 &hi2_moe_swiglu_transform_i8_rdna2);
   rocm_ops.def(
@@ -1912,6 +1912,24 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "int k, Tensor! out) -> ()");
   rocm_ops.impl("hi2_moe_prefill_a8_rdna2", torch::kCUDA,
                 &hi2_moe_prefill_a8_rdna2);
+  rocm_ops.def(
+      "hi2_moe_forward_a8_rdna2(Tensor x, Tensor flat_expert_ids, "
+      "Tensor topk_w, Tensor sorted_ids, Tensor expert_ids, Tensor ntpp, "
+      "Tensor cta_info, Tensor w13_kcodes_i8, Tensor w13_bucket_off, "
+      "Tensor w13_row_scale_i8, Tensor w13_part_off, Tensor w13_row_id, "
+      "Tensor w13_width_off, Tensor w13_cb2_i8, Tensor w13_cb3_i8, "
+      "Tensor w13_cb4_i8, Tensor w13_inv_col_scale, Tensor w2_kcodes_i8, "
+      "Tensor w2_bucket_off, Tensor w2_row_scale_i8, Tensor w2_part_off, "
+      "Tensor w2_row_id, Tensor w2_width_off, Tensor w2_cb2_i8, "
+      "Tensor w2_cb3_i8, Tensor w2_cb4_i8, Tensor w2_inv_col_scale, "
+      "int w13_col_off, int w13_act_offset, int w2_col_off, "
+      "int w2_act_offset, int w13_mt512, int w13_mt128, int w13_mt64, "
+      "int w2_mt512, int w2_mt128, int w2_mt64, int block_size_m, "
+      "int inter_dim, int hidden_dim, int k13, int k2, float gate_cap, "
+      "float up_cap, int act_mode, Tensor! act_i8, Tensor! act_sc, "
+      "Tensor! inter_f16, Tensor! out) -> ()");
+  rocm_ops.impl("hi2_moe_forward_a8_rdna2", torch::kCUDA,
+                &hi2_moe_forward_a8_rdna2);
 #endif
 
   // EXL3 (QTIP-style bitshift trellis) kernels are RDNA-generic

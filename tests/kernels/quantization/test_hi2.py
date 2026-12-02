@@ -718,3 +718,451 @@ def test_gpu_real_inkling_v41_a8_vs_a16_parity(monkeypatch: pytest.MonkeyPatch):
         assert rel < 2.5e-2, f"real v4.1 layer 0 A8 vs A16 T={t_cnt} rel_l2={rel}"
     del moe_a8, moe_a16, ws
     torch.accelerator.empty_cache()
+
+
+def test_hi2_parse_tensor_name_both_prefixes_and_clamped_swiglu():
+    assert hi2.parse_tensor_name(
+        "model.language_model.layers.3.mlp.experts.gate_up.hi2v4_codes"
+    ) == (3, "gate_up", "codes")
+    assert hi2.parse_tensor_name("model.layers.7.mlp.experts.down.hi2v4_row_scale") == (
+        7,
+        "down",
+        "row_scale",
+    )
+
+    g = torch.tensor([[-15.0, 0.5, 25.0]], dtype=torch.float16)
+    u = torch.tensor([[-20.0, 2.0, 18.0]], dtype=torch.float16)
+    got = hi2.clamped_swiglu(g, u, 10.0, 10.0)
+    want = (
+        torch.nn.functional.silu(g.float().clamp(max=10.0))
+        * u.float().clamp(-10.0, 10.0)
+    ).to(torch.float16)
+    assert torch.equal(got, want)
+    assert torch.equal(hi2.swiglu_activation(g, u, 10.0, 10.0, act_mode=2), want)
+    want_unclamped = (torch.nn.functional.silu(g.float()) * u.float()).to(torch.float16)
+    assert torch.equal(
+        hi2.swiglu_activation(g, u, 0.0, 0.0, act_mode=1), want_unclamped
+    )
+
+
+@pytest.mark.skipif(not _gpu_hi2_available(), reason="needs gfx1030 and built _rocm_C")
+@pytest.mark.parametrize("act_mode", [0, 1, 2])
+def test_gpu_swiglu_transform_act_modes_parity(act_mode: int):
+    from vllm import _custom_ops as ops
+
+    device = torch.device("cuda:0")
+    gen = torch.Generator().manual_seed(101 + act_mode)
+    p, act_len, k_pad, experts = 6, 192, 256, 3
+    act_offset = 64
+    gate_cap, up_cap = (4.0, 12.0) if act_mode != 2 else (10.0, 10.0)
+
+    # Large [-20, 20] range to exercise clamping/softcapping differences.
+    gu = (torch.rand(p, 2 * act_len, generator=gen) * 40.0 - 20.0).to(
+        device=device, dtype=torch.float16
+    )
+    # Force an extreme value cleanly in row 0
+    gu[0, 0] = 18.0
+    gu[0, act_len] = -18.0
+    eids = torch.tensor([0, 1, -1, 2, 0, 1], dtype=torch.int32, device=device)
+    cs = (torch.rand(experts, k_pad, generator=gen) * 0.5 + 0.75).to(
+        device=device, dtype=torch.float16
+    )
+    inv_cs = (1.0 / cs.float()).to(torch.float16).contiguous()
+
+    out_f16 = torch.empty(p, k_pad, dtype=torch.float16, device=device)
+    ops.hi2_moe_swiglu_transform_rdna2(
+        gu, eids, inv_cs, 128, act_offset, gate_cap, up_cap, out_f16, act_mode
+    )
+
+    out_i8 = torch.empty(p, k_pad, dtype=torch.int8, device=device)
+    out_sc = torch.empty(p, dtype=torch.float32, device=device)
+    ops.hi2_moe_swiglu_transform_i8_rdna2(
+        gu,
+        eids,
+        inv_cs,
+        128,
+        act_offset,
+        gate_cap,
+        up_cap,
+        out_i8,
+        out_sc,
+        act_mode,
+    )
+
+    assert torch.equal(out_f16[2], torch.zeros_like(out_f16[2]))
+    assert torch.equal(out_i8[2], torch.zeros_like(out_i8[2]))
+    assert float(out_sc[2]) == 0.0
+
+    for row in (0, 1, 3, 4, 5):
+        e = int(eids[row])
+        act = hi2.swiglu_activation(
+            gu[row : row + 1, :act_len],
+            gu[row : row + 1, act_len:],
+            gate_cap,
+            up_cap,
+            act_mode=act_mode,
+        )
+        pad = act.new_zeros(1, k_pad)
+        pad[:, act_offset : act_offset + act_len] = act
+        ref = hi2.rot_activation_1d(pad, cs[e], col_off=128)[0]
+        assert torch.allclose(out_f16[row].float(), ref.float(), atol=5e-2, rtol=5e-3)
+        deq_i8 = out_i8[row].float() * out_sc[row]
+        assert torch.allclose(
+            deq_i8, ref.float(), atol=max(0.2, float(out_sc[row]) * 2.5), rtol=3e-2
+        )
+
+
+def test_hi2_config_routed_experts_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from types import SimpleNamespace
+
+    from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+    from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+    from vllm.model_executor.layers.quantization import hi2_moe as hi2_moe_mod
+    from vllm.model_executor.layers.quantization.hi2 import HI2Config
+
+    (tmp_path / "model.safetensors.index.json").write_text(
+        '{"weight_map": {'
+        '"model.layers.1.mlp.experts.gate_up.hi2v4_codes": "m1.safetensors",'
+        '"model.layers.1.mlp.experts.gate_up.hi2v4_code_off": "m1.safetensors",'
+        '"model.layers.1.mlp.experts.gate_up.hi2v4_row_scale": "m1.safetensors",'
+        '"model.layers.1.mlp.experts.gate_up.hi2v4_row_nbits": "m1.safetensors",'
+        '"model.layers.1.mlp.experts.down.hi2v4_codes": "m1.safetensors",'
+        '"model.layers.0.mlp.gate_proj.weight": "m0.safetensors"'
+        "}}"
+    )
+    cfg = HI2Config.from_config({"quant_method": "hi2", "format_version": "4.1"})
+    cfg.maybe_update_config(str(tmp_path))
+
+    monkeypatch.setattr(hi2_moe_mod, "hi2_kernels_available", lambda: True)
+    moe_cfg = make_dummy_moe_config(
+        num_experts=4,
+        experts_per_token=2,
+        hidden_dim=256,
+        intermediate_size=256,
+        in_dtype=torch.float16,
+    )
+    exp_mgr = SimpleNamespace(
+        local_num_experts=4,
+        num_fused_shared_experts=0,
+        placement_strategy="linear",
+        expert_map=None,
+        expert_mask=None,
+        routing_tables=None,
+        map_global_to_local=lambda idx: idx,
+    )
+    layer1 = RoutedExperts(
+        "model.layers.1.mlp.experts",
+        torch.float16,
+        moe_cfg,
+        cfg,
+        expert_map_manager=exp_mgr,
+        swiglu_limit=10.0,
+    )
+    assert isinstance(layer1.quant_method, hi2_moe_mod.HI2MoEMethod)
+    assert cfg.get_quant_method(layer1, "model.layers.0.mlp.experts") is None
+    lin = LinearBase.__new__(LinearBase)
+    assert isinstance(
+        cfg.get_quant_method(lin, "model.layers.0.mlp.gate_proj"),
+        UnquantizedLinearMethod,
+    )
+
+
+@pytest.mark.skipif(not _gpu_hi2_available(), reason="needs gfx1030 and built _rocm_C")
+@pytest.mark.parametrize("act_mode", ["a8", "a16"])
+@pytest.mark.parametrize("swiglu_limit", [None, 10.0])
+def test_gpu_hi2_moe_method_routed_experts_parity_and_tp4(
+    act_mode: str, swiglu_limit: float | None, monkeypatch: pytest.MonkeyPatch
+):
+    from types import SimpleNamespace
+
+    from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+    from vllm.model_executor.layers.quantization.hi2 import HI2Config
+    from vllm.model_executor.layers.quantization.hi2_moe import HI2MoEMethod
+
+    monkeypatch.setenv("VLLM_HI2_ACT", act_mode)
+    experts, hidden, inter, top_k = 8, 256, 1024, 2
+    w13 = _make_synthetic_stack(experts, 2, inter, hidden, seed=31)
+    w2 = _make_synthetic_stack(experts, 1, hidden, inter, seed=32)
+
+    cfg = HI2Config.from_config({"quant_method": "hi2", "format_version": "4.1"})
+    device = torch.device("cuda:0")
+
+    def build_routed(tp_size: int, tp_rank: int) -> RoutedExperts:
+        moe_cfg = make_dummy_moe_config(
+            num_experts=experts,
+            experts_per_token=top_k,
+            hidden_dim=hidden,
+            intermediate_size=inter,
+            in_dtype=torch.float16,
+        )
+        moe_cfg.moe_parallel_config.tp_size = tp_size
+        moe_cfg.moe_parallel_config.tp_rank = tp_rank
+        moe_cfg.intermediate_size_per_partition = inter // tp_size
+        moe_cfg.swiglu_limit = swiglu_limit
+        exp_mgr = SimpleNamespace(
+            local_num_experts=experts,
+            num_fused_shared_experts=0,
+            placement_strategy="linear",
+            expert_map=None,
+            expert_mask=None,
+            routing_tables=None,
+            map_global_to_local=lambda idx: idx,
+        )
+        layer = RoutedExperts(
+            "model.layers.1.mlp.experts",
+            torch.float16,
+            moe_cfg,
+            cfg,
+            expert_map_manager=exp_mgr,
+            swiglu_limit=swiglu_limit,
+        )
+        assert isinstance(layer.quant_method, HI2MoEMethod)
+        weight_items = [(f"gate_up.hi2v4_{fld}", t) for fld, t in w13.items()] + [
+            (f"down.hi2v4_{fld}", t) for fld, t in w2.items()
+        ]
+        loaded = list(layer.load_weights(weight_items))
+        assert "w13_weight" in loaded and "w2_weight" in loaded
+        layer.to(device)
+        layer.quant_method.process_weights_after_loading(layer)
+        return layer
+
+    tp1_layer = build_routed(1, 0)
+    tp4_layers = [build_routed(4, r) for r in range(4)]
+
+    g = torch.Generator(device="cpu").manual_seed(17)
+    oracle_mode = 2 if swiglu_limit else 1
+    cap = float(swiglu_limit or 0.0)
+    if act_mode == "a16":
+        w13_raw = {k: v.to(device) for k, v in hi2.canonicalize_stack(w13).items()}
+        w2_raw = {k: v.to(device) for k, v in hi2.canonicalize_stack(w2).items()}
+
+    # Exercise decode (T=2) and prefill (T=24).
+    for tokens in (2, 24):
+        x = (torch.randn(tokens, hidden, generator=g) * 0.6).to(
+            device=device, dtype=torch.float16
+        )
+        logits = torch.randn(tokens, experts, generator=g)
+        topk_ids = torch.topk(logits, top_k, dim=-1).indices.to(device=device)
+        topk_w = torch.softmax(logits.gather(1, topk_ids.cpu()), dim=-1).to(
+            device=device, dtype=torch.float32
+        )
+
+        if act_mode == "a8":
+            ref = hi2.reference_moe_a8(
+                x,
+                topk_ids,
+                topk_w,
+                tp1_layer._hi2_weights["w13"],
+                tp1_layer._hi2_weights["w2"],
+                cap,
+                cap,
+                experts=experts,
+                act_mode=oracle_mode,
+            )
+        else:
+            ref = hi2.reference_moe(
+                x,
+                topk_ids,
+                topk_w,
+                w13_raw,
+                w2_raw,
+                cap,
+                cap,
+                experts=experts,
+                int3_soa=False,
+                act_mode=oracle_mode,
+            )
+
+        out_tp1 = tp1_layer.quant_method.apply(
+            tp1_layer, x, topk_w, topk_ids, None, None
+        )
+        assert isinstance(out_tp1, torch.Tensor)
+        tp4_parts: list[torch.Tensor] = []
+        for rank_layer in tp4_layers:
+            part = rank_layer.quant_method.apply(
+                rank_layer, x, topk_w, topk_ids, None, None
+            )
+            assert isinstance(part, torch.Tensor)
+            tp4_parts.append(part.float())
+        out_tp4 = torch.stack(tp4_parts, dim=0).sum(dim=0)
+        tol = 8e-2 if act_mode == "a8" else 3e-2
+        rel1 = float(
+            (out_tp1.float() - ref.float()).norm() / ref.float().norm().clamp(min=1e-6)
+        )
+        rel4 = float(
+            (out_tp4 - ref.float()).norm() / ref.float().norm().clamp(min=1e-6)
+        )
+        assert float((out_tp1.float() - ref.float()).abs().max()) < tol and rel1 < 2e-2
+        assert float((out_tp4 - ref.float()).abs().max()) < tol and rel4 < 2e-2
+
+
+@pytest.mark.skipif(not _gpu_hi2_available(), reason="needs gfx1030 and built _rocm_C")
+@pytest.mark.parametrize("hidden", [1536, 132])
+def test_gpu_hi2_reduce_vec8_and_fallback_bit_exact(hidden: int):
+    from vllm import _custom_ops as ops
+
+    device = torch.device("cuda:0")
+    gen = torch.Generator(device="cpu").manual_seed(55 + hidden)
+    tokens, top_k = 5, 8
+    rows = torch.randn(tokens * top_k, hidden, generator=gen).to(
+        device=device, dtype=torch.float16
+    )
+    tw = torch.softmax(torch.randn(tokens, top_k, generator=gen), dim=-1).to(
+        device=device, dtype=torch.float32
+    )
+    out = torch.empty(tokens, hidden, dtype=torch.float16, device=device)
+    ops.hi2_moe_reduce_rdna2(rows, tw, out)
+
+    acc = torch.zeros(tokens, hidden, dtype=torch.float32, device=device)
+    rows_3d = rows.view(tokens, top_k, hidden)
+    for j in range(top_k):
+        acc = torch.addcmul(acc, rows_3d[:, j, :].float(), tw[:, j : j + 1])
+    want = acc.to(torch.float16)
+    assert torch.equal(out, want)
+
+
+@pytest.mark.skipif(not _gpu_hi2_available(), reason="needs gfx1030 and built _rocm_C")
+def test_gpu_hi2_fused_forward_parity_and_no_leak(monkeypatch: pytest.MonkeyPatch):
+    from types import SimpleNamespace
+
+    from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+    from vllm.model_executor.layers.quantization.hi2 import HI2Config
+    from vllm.model_executor.layers.quantization.hi2_moe import (
+        HI2MoEMethod,
+        release_hi2_workspaces,
+    )
+
+    monkeypatch.setenv("VLLM_HI2_ACT", "a8")
+    experts, hidden, inter, top_k = 8, 256, 256, 2
+    w13 = _make_synthetic_stack(experts, 2, inter, hidden, seed=41)
+    w2 = _make_synthetic_stack(experts, 1, hidden, inter, seed=42)
+    # Verify all-1.0 col_scale is dropped during processing.
+    w13["col_scale"] = torch.ones(experts, hidden, dtype=torch.float16)
+
+    cfg = HI2Config.from_config({"quant_method": "hi2", "format_version": "4.1"})
+    moe_cfg = make_dummy_moe_config(
+        num_experts=experts,
+        experts_per_token=top_k,
+        hidden_dim=hidden,
+        intermediate_size=inter,
+        in_dtype=torch.float16,
+    )
+    moe_cfg.moe_parallel_config.tp_size = 1
+    moe_cfg.moe_parallel_config.tp_rank = 0
+    moe_cfg.intermediate_size_per_partition = inter
+    moe_cfg.swiglu_limit = 10.0
+    exp_mgr = SimpleNamespace(
+        local_num_experts=experts,
+        num_fused_shared_experts=0,
+        placement_strategy="linear",
+        expert_map=None,
+        expert_mask=None,
+        routing_tables=None,
+        map_global_to_local=lambda idx: idx,
+    )
+    layer = RoutedExperts(
+        "model.layers.1.mlp.experts",
+        torch.float16,
+        moe_cfg,
+        cfg,
+        expert_map_manager=exp_mgr,
+        swiglu_limit=10.0,
+    )
+    assert isinstance(layer.quant_method, HI2MoEMethod)
+    weight_items = [(f"gate_up.hi2v4_{fld}", t) for fld, t in w13.items()] + [
+        (f"down.hi2v4_{fld}", t) for fld, t in w2.items()
+    ]
+    list(layer.load_weights(weight_items))
+    device = torch.device("cuda:0")
+    layer.to(device)
+    layer.quant_method.process_weights_after_loading(layer)
+    assert layer._hi2_weights["w13"]["inv_col_scale"].numel() == 0
+
+    g = torch.Generator(device="cpu").manual_seed(99)
+    for tokens in (2, 24):
+        x = (torch.randn(tokens, hidden, generator=g) * 0.5).to(
+            device=device, dtype=torch.float16
+        )
+        logits = torch.randn(tokens, experts, generator=g)
+        topk_ids = torch.topk(logits, top_k, dim=-1).indices.to(device=device)
+        topk_w = torch.softmax(logits.gather(1, topk_ids.cpu()), dim=-1).to(
+            device=device, dtype=torch.float32
+        )
+        monkeypatch.setenv("VLLM_HI2_FUSED_FORWARD", "0")
+        out_unfused = layer.quant_method.apply(layer, x, topk_w, topk_ids, None, None)
+        monkeypatch.setenv("VLLM_HI2_FUSED_FORWARD", "1")
+        out_fused = layer.quant_method.apply(layer, x, topk_w, topk_ids, None, None)
+        assert isinstance(out_unfused, torch.Tensor)
+        assert isinstance(out_fused, torch.Tensor)
+        assert torch.equal(out_fused, out_unfused)
+
+    # Zero steady-state workspace growth / leak check across repeated calls.
+    x_loop = (torch.randn(24, hidden, generator=g) * 0.5).to(
+        device=device, dtype=torch.float16
+    )
+    logits = torch.randn(24, experts, generator=g)
+    topk_ids = torch.topk(logits, top_k, dim=-1).indices.to(device=device)
+    topk_w = torch.softmax(logits.gather(1, topk_ids.cpu()), dim=-1).to(
+        device=device, dtype=torch.float32
+    )
+    for _ in range(3):
+        warm_out = layer.quant_method.apply(layer, x_loop, topk_w, topk_ids, None, None)
+        del warm_out
+    torch.accelerator.synchronize()
+    baseline_alloc = torch.accelerator.memory_allocated(device)
+    for _ in range(50):
+        out = layer.quant_method.apply(layer, x_loop, topk_w, topk_ids, None, None)
+        del out
+    torch.accelerator.synchronize()
+    assert torch.accelerator.memory_allocated(device) == baseline_alloc
+    release_hi2_workspaces()
+    assert torch.accelerator.memory_allocated(device) < baseline_alloc
+
+
+@pytest.mark.skipif(not _gpu_hi2_available(), reason="needs gfx1030 and built _rocm_C")
+def test_gpu_moe_prefill_cta_512_experts():
+    from vllm import _custom_ops as ops
+    from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
+        moe_align_block_size,
+    )
+
+    device = torch.device("cuda:0")
+    tokens, top_k, num_experts, bm = 32, 16, 512, 8
+    g = torch.Generator(device="cpu").manual_seed(123)
+    logits = torch.randn(tokens, num_experts, generator=g)
+    topk_ids = torch.topk(logits, top_k, dim=-1).indices.to(
+        device=device, dtype=torch.int32
+    )
+    _, expert_ids, ntpp = moe_align_block_size(
+        topk_ids.reshape(tokens * top_k, 1),
+        bm,
+        num_experts,
+        pad_sorted_ids=True,
+        ignore_invalid_experts=True,
+    )
+    cta = ops.moe_prefill_cta_rdna2(expert_ids, ntpp, num_experts, bm)
+    assert cta.ndim == 2 and cta.shape[1] == 4
+
+    total_padded = int(ntpp.item())
+    nblk = total_padded // bm
+    active_exp_ids = expert_ids[:nblk].cpu()
+    active_cta = cta[cta[:, 0] >= 0].cpu()
+    assert active_cta.numel() > 0
+    assert ((active_cta[:, 0] >= 0) & (active_cta[:, 0] < num_experts)).all()
+    assert ((active_cta[:, 2] > 0) & (active_cta[:, 2] <= 32)).all()
+    assert (active_cta[:, 2] % bm == 0).all()
+    assert int(active_cta[:, 2].sum().item()) == total_padded
+
+    # Verify total covered blocks per expert match expert_ids[:nblk].
+    cta_exp_counts = torch.zeros(num_experts, dtype=torch.int64)
+    for row in active_cta:
+        cta_exp_counts[int(row[0])] += int(row[2]) // bm
+    expected_counts = torch.bincount(
+        active_exp_ids.to(torch.int64), minlength=num_experts
+    )
+    assert torch.equal(cta_exp_counts, expected_counts)

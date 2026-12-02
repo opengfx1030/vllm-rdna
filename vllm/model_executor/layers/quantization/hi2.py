@@ -117,6 +117,27 @@ class HI2Config(QuantizationConfig):
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
     ) -> QuantizeMethodBase | None:
+        from vllm.model_executor.layers.fused_moe.routed_experts import (
+            RoutedExperts,
+        )
+        from vllm.model_executor.layers.quantization.hi2_moe import (
+            HI2MoEMethod,
+            hi2_kernels_available,
+        )
+
+        if isinstance(layer, RoutedExperts):
+            if self._v4_modules is not None:
+                head = _norm_name(prefix) + "."
+                if not any(k.startswith(head) for k in self._v4_modules):
+                    return None
+            elif not hi2_kernels_available():
+                return None
+            if not hi2_kernels_available():
+                raise NotImplementedError(
+                    "hi2 routed experts require RDNA2 (gfx1030) _rocm_C kernels"
+                )
+            return HI2MoEMethod(layer.moe_config, codebook=self.codebook)
+
         if not isinstance(layer, LinearBase):
             return None
         if self._v4_modules is None:

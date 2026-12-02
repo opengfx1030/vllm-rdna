@@ -55,6 +55,11 @@ constexpr int kNvfp4Kc = 128;  // K staged per LDS chunk (NVFP4)
 constexpr int kMxfp8Kc = 256;  // K staged per LDS chunk (MXFP8)
 constexpr int kI8Kc = 256;     // K staged per LDS chunk (W4A8 NVFP4)
 constexpr int kMetaThreads = 256;
+#if defined(__HIP__RDNA2__) || !defined(__HIP_DEVICE_COMPILE__)
+constexpr int kCtaMaxExperts = 1024;
+#else
+constexpr int kCtaMaxExperts = kMetaThreads;
+#endif
 
 using vllm::mxfp4_dot2::atomic_add_pk4_f16;
 
@@ -782,12 +787,12 @@ __global__ __launch_bounds__(kMetaThreads) void moe_prefill_cta_kernel(
     const int32_t* __restrict__ num_tokens_post_padded,
     int4* __restrict__ cta_info, const int num_experts, const int ba,
     const int R, const int max_ctas) {
-  __shared__ int s_lb[kMetaThreads + 1];  // first block of expert e
+  __shared__ int s_lb[kCtaMaxExperts + 1];  // first block of expert e
   __shared__ int
-      s_nf[kMetaThreads + 1];        // exclusive prefix of the full work blocks
-  __shared__ int s_f[kMetaThreads];  // full work blocks of expert e
-  __shared__ int s_p[kMetaThreads];  // blocks of the partial one (0: none)
-  __shared__ int s_inv[kMetaThreads];  // partial order -> expert
+      s_nf[kCtaMaxExperts + 1];  // exclusive prefix of the full work blocks
+  __shared__ int s_f[kCtaMaxExperts];    // full work blocks of expert e
+  __shared__ int s_p[kCtaMaxExperts];    // blocks of the partial one (0: none)
+  __shared__ int s_inv[kCtaMaxExperts];  // partial order -> expert
   __shared__ int s_tot[2];
   const int t = threadIdx.x;
   const int nblk = num_tokens_post_padded[0] / ba;
@@ -872,9 +877,9 @@ torch::Tensor moe_prefill_cta_rdna2(torch::Tensor expert_ids,
                   num_tokens_post_padded.scalar_type() == torch::kInt &&
                   num_tokens_post_padded.numel() >= 1,
               "num_tokens_post_padded must be an int32 GPU tensor");
-  TORCH_CHECK(num_experts >= 1 && num_experts <= kMetaThreads,
+  TORCH_CHECK(num_experts >= 1 && num_experts <= kCtaMaxExperts,
               "moe_prefill_cta_rdna2: num_experts must be in [1, ",
-              kMetaThreads, "]");
+              kCtaMaxExperts, "]");
   TORCH_CHECK(
       block_size_m >= 1 && block_size_m <= kRows && kRows % block_size_m == 0,
       "moe_prefill_cta_rdna2: block_size_m must divide ", kRows, ", got ",

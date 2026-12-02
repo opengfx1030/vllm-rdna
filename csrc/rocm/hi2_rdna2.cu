@@ -236,6 +236,7 @@ __global__ void __launch_bounds__(kXformThreads)
 // ---------------------------------------------------------------------------
 // 2. Fused Softcapped SwiGLU + Wave32 zero-LDS 1D FWHT-128 (64t CTAs + uint2)
 // ---------------------------------------------------------------------------
+template <int kActMode>
 __global__ void __launch_bounds__(kXformThreads) moe_swiglu_transform_v4_kernel(
     const __half* __restrict__ gate_up,
     const int32_t* __restrict__ expert_ids_flat,
@@ -264,14 +265,24 @@ __global__ void __launch_bounds__(kXformThreads) moe_swiglu_transform_v4_kernel(
   const __half* sp =
       has_inv_cs ? (inv_col_scale + static_cast<int64_t>(e) * k_pad + base_col)
                  : nullptr;
-  const float inv_gcap = 1.0f / gate_softcap;
-  const float inv_ucap = 1.0f / up_softcap;
+  const float inv_gcap = (kActMode == 0) ? (1.0f / gate_softcap) : 0.0f;
+  const float inv_ucap = (kActMode == 0) ? (1.0f / up_softcap) : 0.0f;
 
   auto swiglu_elem = [&](float g, float u) -> float {
-    const float g_sc = tanhf(g * inv_gcap) * gate_softcap;
-    const float sig = 1.0f / (1.0f + __expf(-g));
-    const float u_sc = tanhf(u * inv_ucap) * up_softcap;
-    return __half2float(__float2half_rn(g_sc * sig * u_sc));
+    if constexpr (kActMode == 0) {
+      const float g_sc = tanhf(g * inv_gcap) * gate_softcap;
+      const float sig = 1.0f / (1.0f + __expf(-g));
+      const float u_sc = tanhf(u * inv_ucap) * up_softcap;
+      return __half2float(__float2half_rn(g_sc * sig * u_sc));
+    } else if constexpr (kActMode == 1) {
+      const float sig = 1.0f / (1.0f + __expf(-g));
+      return __half2float(__float2half_rn(g * sig * u));
+    } else {
+      const float g_c = fminf(g, gate_softcap);
+      const float sig = 1.0f / (1.0f + __expf(-g_c));
+      const float u_c = fminf(fmaxf(u, -up_softcap), up_softcap);
+      return __half2float(__float2half_rn(g_c * sig * u_c));
+    }
   };
 
   float v0, v1, v2, v3;
@@ -1276,6 +1287,50 @@ __global__ void __launch_bounds__(kReduceThreads)
   }
 }
 
+__global__ void __launch_bounds__(kReduceThreads)
+    moe_reduce_v4_vec8_kernel(const __half* __restrict__ rows,
+                              const float* __restrict__ topk_w,
+                              __half* __restrict__ out, const int T,
+                              const int top_k, const int H) {
+  const int tid = blockIdx.x * kReduceThreads + threadIdx.x;
+  const int h8 = tid * 8;
+  const int t = blockIdx.y;
+  if (t >= T || h8 >= H) return;
+
+  const __half* base_rows = rows + static_cast<int64_t>(t) * top_k * H + h8;
+  const float* tw = topk_w + static_cast<int64_t>(t) * top_k;
+
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+  float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+  for (int j = 0; j < top_k; ++j) {
+    const float w = tw[j];
+    const uint4 rv = *reinterpret_cast<const uint4*>(
+        base_rows + static_cast<int64_t>(j) * H);
+    const v2h h01 = as_v2h(rv.x);
+    const v2h h23 = as_v2h(rv.y);
+    const v2h h45 = as_v2h(rv.z);
+    const v2h h67 = as_v2h(rv.w);
+    a0 += static_cast<float>(h01[0]) * w;
+    a1 += static_cast<float>(h01[1]) * w;
+    a2 += static_cast<float>(h23[0]) * w;
+    a3 += static_cast<float>(h23[1]) * w;
+    a4 += static_cast<float>(h45[0]) * w;
+    a5 += static_cast<float>(h45[1]) * w;
+    a6 += static_cast<float>(h67[0]) * w;
+    a7 += static_cast<float>(h67[1]) * w;
+  }
+  uint4 packed;
+  packed.x = __builtin_bit_cast(
+      uint32_t, __halves2half2(__float2half_rn(a0), __float2half_rn(a1)));
+  packed.y = __builtin_bit_cast(
+      uint32_t, __halves2half2(__float2half_rn(a2), __float2half_rn(a3)));
+  packed.z = __builtin_bit_cast(
+      uint32_t, __halves2half2(__float2half_rn(a4), __float2half_rn(a5)));
+  packed.w = __builtin_bit_cast(
+      uint32_t, __halves2half2(__float2half_rn(a6), __float2half_rn(a7)));
+  *reinterpret_cast<uint4*>(out + static_cast<int64_t>(t) * H + h8) = packed;
+}
+
 // ---------------------------------------------------------------------------
 // 8. A8 sdot4 Kernels (per-token symmetric int8 FWHT-128 + byte-lane unpack)
 // ---------------------------------------------------------------------------
@@ -1463,6 +1518,7 @@ __global__ void __launch_bounds__(kXformI8Threads)
   }
 }
 
+template <int kActMode>
 __global__ void __launch_bounds__(kXformI8Threads)
     moe_swiglu_transform_i8_kernel(
         const __half* __restrict__ gate_up,
@@ -1492,14 +1548,24 @@ __global__ void __launch_bounds__(kXformI8Threads)
   const __half* up_p = gate_p + act_len;
   const __half* sp_base =
       has_inv_cs ? (inv_col_scale + static_cast<int64_t>(e) * k_pad) : nullptr;
-  const float inv_gcap = 1.0f / gate_softcap;
-  const float inv_ucap = 1.0f / up_softcap;
+  const float inv_gcap = (kActMode == 0) ? (1.0f / gate_softcap) : 0.0f;
+  const float inv_ucap = (kActMode == 0) ? (1.0f / up_softcap) : 0.0f;
 
   auto swiglu_elem = [&](float g, float u) -> float {
-    const float g_sc = tanhf(g * inv_gcap) * gate_softcap;
-    const float sig = 1.0f / (1.0f + __expf(-g));
-    const float u_sc = tanhf(u * inv_ucap) * up_softcap;
-    return __half2float(__float2half_rn(g_sc * sig * u_sc));
+    if constexpr (kActMode == 0) {
+      const float g_sc = tanhf(g * inv_gcap) * gate_softcap;
+      const float sig = 1.0f / (1.0f + __expf(-g));
+      const float u_sc = tanhf(u * inv_ucap) * up_softcap;
+      return __half2float(__float2half_rn(g_sc * sig * u_sc));
+    } else if constexpr (kActMode == 1) {
+      const float sig = 1.0f / (1.0f + __expf(-g));
+      return __half2float(__float2half_rn(g * sig * u));
+    } else {
+      const float g_c = fminf(g, gate_softcap);
+      const float sig = 1.0f / (1.0f + __expf(-g_c));
+      const float u_c = fminf(fmaxf(u, -up_softcap), up_softcap);
+      return __half2float(__float2half_rn(g_c * sig * u_c));
+    }
   };
 
   auto load_tile = [&](int t, float& r0, float& r1, float& r2, float& r3) {
@@ -2323,6 +2389,7 @@ __global__ void moe_transform_v4_kernel(const __half*, const int64_t,
                                         const int64_t, const int64_t,
                                         const int64_t, const bool) {}
 
+template <int kActMode>
 __global__ void moe_swiglu_transform_v4_kernel(const __half*, const int32_t*,
                                                const __half*, const int64_t,
                                                const int64_t, const float,
@@ -2355,6 +2422,9 @@ __global__ void moe_prefill_v9_kernel(
 __global__ void moe_reduce_v4_kernel(const __half*, const float*, __half*,
                                      const int, const int, const int) {}
 
+__global__ void moe_reduce_v4_vec8_kernel(const __half*, const float*, __half*,
+                                          const int, const int, const int) {}
+
 __global__ void moe_transform_i8_kernel(const __half*, const int64_t,
                                         const int32_t*, const __half*,
                                         const int64_t, const int64_t, int8_t*,
@@ -2362,6 +2432,7 @@ __global__ void moe_transform_i8_kernel(const __half*, const int64_t,
                                         const int64_t, const bool, const bool) {
 }
 
+template <int kActMode>
 __global__ void moe_swiglu_transform_i8_kernel(const __half*, const int32_t*,
                                                const __half*, const int64_t,
                                                const int64_t, const float,
@@ -2455,8 +2526,11 @@ void hi2_moe_swiglu_transform_rdna2(torch::Tensor gate_up,
                                     torch::Tensor inv_col_scale,
                                     int64_t col_off, int64_t act_offset,
                                     double gate_softcap, double up_softcap,
-                                    torch::Tensor out) {
+                                    torch::Tensor out, int64_t act_mode) {
   namespace hv4 = vllm::hi2;
+  TORCH_CHECK(act_mode >= 0 && act_mode <= 2,
+              "hi2_moe_swiglu_transform: act_mode must be 0 (softcap), 1 "
+              "(unclamped), or 2 (clamped)");
   TORCH_CHECK(
       gate_up.is_cuda() && gate_up.is_contiguous() && gate_up.dim() == 2 &&
           gate_up.scalar_type() == torch::kFloat16 && gate_up.size(1) % 2 == 0,
@@ -2493,17 +2567,32 @@ void hi2_moe_swiglu_transform_rdna2(torch::Tensor gate_up,
   const int64_t waves = P * (k_pad / hv4::kTile);
   const unsigned grid =
       static_cast<unsigned>((waves + hv4::kXformWaves - 1) / hv4::kXformWaves);
-  hv4::moe_swiglu_transform_v4_kernel<<<dim3(grid), dim3(hv4::kXformThreads), 0,
-                                        stream>>>(
-      reinterpret_cast<const __half*>(gate_up.data_ptr<at::Half>()),
-      expert_ids_flat.data_ptr<int32_t>(),
-      has_cs
-          ? reinterpret_cast<const __half*>(inv_col_scale.data_ptr<at::Half>())
-          : nullptr,
-      col_off, act_offset, static_cast<float>(gate_softcap),
-      static_cast<float>(up_softcap),
-      reinterpret_cast<__half*>(out.data_ptr<at::Half>()), P, act_len, k_pad,
-      has_cs);
+  auto launch = [&](auto mode_tag) {
+    constexpr int kMode = decltype(mode_tag)::value;
+    hv4::moe_swiglu_transform_v4_kernel<kMode>
+        <<<dim3(grid), dim3(hv4::kXformThreads), 0, stream>>>(
+            reinterpret_cast<const __half*>(gate_up.data_ptr<at::Half>()),
+            expert_ids_flat.data_ptr<int32_t>(),
+            has_cs ? reinterpret_cast<const __half*>(
+                         inv_col_scale.data_ptr<at::Half>())
+                   : nullptr,
+            col_off, act_offset, static_cast<float>(gate_softcap),
+            static_cast<float>(up_softcap),
+            reinterpret_cast<__half*>(out.data_ptr<at::Half>()), P, act_len,
+            k_pad, has_cs);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  };
+  switch (act_mode) {
+    case 0:
+      launch(std::integral_constant<int, 0>{});
+      break;
+    case 1:
+      launch(std::integral_constant<int, 1>{});
+      break;
+    case 2:
+      launch(std::integral_constant<int, 2>{});
+      break;
+  }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -2718,9 +2807,37 @@ void hi2_moe_prefill_rdna2(torch::Tensor x_rot, torch::Tensor sorted_ids,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+void launch_reduce_v4(const __half* rows, const float* tw, __half* out,
+                      int64_t T, int64_t top_k, int64_t H, hipStream_t stream) {
+  namespace hv4 = vllm::hi2;
+  const bool vec8_ok = ((H & 7) == 0) &&
+                       ((reinterpret_cast<uintptr_t>(rows) & 15u) == 0u) &&
+                       ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u);
+  if (vec8_ok) {
+    const int64_t vec8_cols = H / 8;
+    const dim3 grid(
+        static_cast<unsigned>((vec8_cols + hv4::kReduceThreads - 1) /
+                              hv4::kReduceThreads),
+        static_cast<unsigned>(T));
+    hv4::moe_reduce_v4_vec8_kernel<<<grid, dim3(hv4::kReduceThreads), 0,
+                                     stream>>>(
+        rows, tw, out, static_cast<int>(T), static_cast<int>(top_k),
+        static_cast<int>(H));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  } else {
+    const int64_t vec_cols = (H + 3) / 4;
+    const dim3 grid(static_cast<unsigned>((vec_cols + hv4::kReduceThreads - 1) /
+                                          hv4::kReduceThreads),
+                    static_cast<unsigned>(T));
+    hv4::moe_reduce_v4_kernel<<<grid, dim3(hv4::kReduceThreads), 0, stream>>>(
+        rows, tw, out, static_cast<int>(T), static_cast<int>(top_k),
+        static_cast<int>(H));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
+}
+
 void hi2_moe_reduce_rdna2(torch::Tensor rows, torch::Tensor topk_w,
                           torch::Tensor out) {
-  namespace hv4 = vllm::hi2;
   TORCH_CHECK(rows.is_cuda() && rows.is_contiguous() && rows.dim() == 2 &&
                   rows.scalar_type() == torch::kFloat16,
               "hi2_moe_reduce: rows must be [T*K, H] fp16");
@@ -2740,15 +2857,10 @@ void hi2_moe_reduce_rdna2(torch::Tensor rows, torch::Tensor topk_w,
 
   const at::cuda::OptionalCUDAGuard device_guard(device_of(rows));
   auto stream = at::cuda::getCurrentCUDAStream();
-  const int64_t vec_cols = (H + 3) / 4;
-  const dim3 grid(static_cast<unsigned>((vec_cols + hv4::kReduceThreads - 1) /
-                                        hv4::kReduceThreads),
-                  static_cast<unsigned>(T));
-  hv4::moe_reduce_v4_kernel<<<grid, dim3(hv4::kReduceThreads), 0, stream>>>(
-      reinterpret_cast<const __half*>(rows.data_ptr<at::Half>()),
-      topk_w.data_ptr<float>(),
-      reinterpret_cast<__half*>(out.data_ptr<at::Half>()), static_cast<int>(T),
-      static_cast<int>(top_k), static_cast<int>(H));
+  launch_reduce_v4(reinterpret_cast<const __half*>(rows.data_ptr<at::Half>()),
+                   topk_w.data_ptr<float>(),
+                   reinterpret_cast<__half*>(out.data_ptr<at::Half>()), T,
+                   top_k, H, stream);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -2821,8 +2933,11 @@ void hi2_moe_swiglu_transform_i8_rdna2(torch::Tensor gate_up,
                                        int64_t col_off, int64_t act_offset,
                                        double gate_softcap, double up_softcap,
                                        torch::Tensor out_i8,
-                                       torch::Tensor out_sc) {
+                                       torch::Tensor out_sc, int64_t act_mode) {
   namespace hv4 = vllm::hi2;
+  TORCH_CHECK(act_mode >= 0 && act_mode <= 2,
+              "hi2_moe_swiglu_transform_i8: act_mode must be 0 (softcap), 1 "
+              "(unclamped), or 2 (clamped)");
   TORCH_CHECK(
       gate_up.is_cuda() && gate_up.is_contiguous() && gate_up.dim() == 2 &&
           gate_up.scalar_type() == torch::kFloat16 && gate_up.size(1) % 2 == 0,
@@ -2862,16 +2977,32 @@ void hi2_moe_swiglu_transform_i8_rdna2(torch::Tensor gate_up,
 
   const at::cuda::OptionalCUDAGuard device_guard(device_of(gate_up));
   auto stream = at::cuda::getCurrentCUDAStream();
-  hv4::moe_swiglu_transform_i8_kernel<<<
-      dim3(static_cast<unsigned>(P)), dim3(hv4::kXformI8Threads), 0, stream>>>(
-      reinterpret_cast<const __half*>(gate_up.data_ptr<at::Half>()),
-      expert_ids_flat.data_ptr<int32_t>(),
-      has_cs
-          ? reinterpret_cast<const __half*>(inv_col_scale.data_ptr<at::Half>())
-          : nullptr,
-      col_off, act_offset, static_cast<float>(gate_softcap),
-      static_cast<float>(up_softcap), out_i8.data_ptr<int8_t>(),
-      out_sc.data_ptr<float>(), P, act_len, k_pad, has_cs);
+  auto launch = [&](auto mode_tag) {
+    constexpr int kMode = decltype(mode_tag)::value;
+    hv4::moe_swiglu_transform_i8_kernel<kMode>
+        <<<dim3(static_cast<unsigned>(P)), dim3(hv4::kXformI8Threads), 0,
+           stream>>>(
+            reinterpret_cast<const __half*>(gate_up.data_ptr<at::Half>()),
+            expert_ids_flat.data_ptr<int32_t>(),
+            has_cs ? reinterpret_cast<const __half*>(
+                         inv_col_scale.data_ptr<at::Half>())
+                   : nullptr,
+            col_off, act_offset, static_cast<float>(gate_softcap),
+            static_cast<float>(up_softcap), out_i8.data_ptr<int8_t>(),
+            out_sc.data_ptr<float>(), P, act_len, k_pad, has_cs);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  };
+  switch (act_mode) {
+    case 0:
+      launch(std::integral_constant<int, 0>{});
+      break;
+    case 1:
+      launch(std::integral_constant<int, 1>{});
+      break;
+    case 2:
+      launch(std::integral_constant<int, 2>{});
+      break;
+  }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -3089,5 +3220,340 @@ void hi2_moe_prefill_a8_rdna2(
       po_p, rid_p, wo_p, cb2_p, cb3_p, cb4_p, o_p, static_cast<int>(pairs),
       static_cast<int>(num_experts), static_cast<int>(num_parts),
       static_cast<int>(rows_per_part), static_cast<int>(k));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+namespace {
+
+int64_t validate_a8_stack_meta(
+    const char* op_name, const torch::Tensor& kcodes_i8,
+    const torch::Tensor& bucket_off, const torch::Tensor& row_scale_i8,
+    const torch::Tensor& part_off, const torch::Tensor& row_id,
+    const torch::Tensor& width_off, const torch::Tensor& cb2_i8,
+    const torch::Tensor& cb3_i8, const torch::Tensor& cb4_i8, int64_t num_parts,
+    int64_t rows_per_part) {
+  TORCH_CHECK(num_parts >= 1 && rows_per_part > 0, op_name,
+              ": invalid num_parts/rows_per_part");
+  TORCH_CHECK(
+      kcodes_i8.is_cuda() && kcodes_i8.is_contiguous() &&
+          kcodes_i8.scalar_type() == torch::kInt32 && bucket_off.is_cuda() &&
+          bucket_off.is_contiguous() &&
+          bucket_off.scalar_type() == torch::kInt32 && row_scale_i8.is_cuda() &&
+          row_scale_i8.is_contiguous() &&
+          row_scale_i8.scalar_type() == torch::kFloat32 && part_off.is_cuda() &&
+          part_off.is_contiguous() && part_off.scalar_type() == torch::kInt32 &&
+          row_id.is_cuda() && row_id.is_contiguous() &&
+          row_id.scalar_type() == torch::kUInt16 && width_off.is_cuda() &&
+          width_off.is_contiguous() &&
+          width_off.scalar_type() == torch::kInt32 && cb2_i8.is_cuda() &&
+          cb2_i8.is_contiguous() && cb2_i8.scalar_type() == torch::kInt32 &&
+          cb3_i8.is_cuda() && cb3_i8.is_contiguous() &&
+          cb3_i8.scalar_type() == torch::kInt32 && cb4_i8.is_cuda() &&
+          cb4_i8.is_contiguous() && cb4_i8.scalar_type() == torch::kInt32,
+      op_name, ": invalid weight metadata tensors");
+  const int64_t total_slices = part_off.size(0) - 1;
+  TORCH_CHECK(total_slices > 0 && total_slices % num_parts == 0, op_name,
+              ": invalid part_off length");
+  TORCH_CHECK(width_off.dim() == 2 && width_off.size(0) == total_slices &&
+                  width_off.size(1) == 4 && bucket_off.dim() == 2 &&
+                  bucket_off.size(0) == total_slices &&
+                  bucket_off.size(1) == 4 && cb2_i8.numel() == total_slices &&
+                  cb3_i8.dim() == 2 && cb3_i8.size(0) == total_slices &&
+                  cb3_i8.size(1) == 2 && cb4_i8.dim() == 2 &&
+                  cb4_i8.size(0) == total_slices && cb4_i8.size(1) == 4,
+              op_name, ": metadata shape mismatch");
+  return total_slices / num_parts;
+}
+
+void launch_a8_gemm_stage(
+    const int8_t* x_p, const float* xsc_p, int64_t x_src_div,
+    const int32_t* s_p, const int32_t* e_p, const int32_t* nt_p,
+    const int4* ci_p, int64_t n_blocks, int64_t n_ctas, bool use_prefill,
+    const torch::Tensor& kcodes_i8, const torch::Tensor& bucket_off,
+    const torch::Tensor& row_scale_i8, const torch::Tensor& part_off,
+    const torch::Tensor& row_id, const torch::Tensor& width_off,
+    const torch::Tensor& cb2_i8, const torch::Tensor& cb3_i8,
+    const torch::Tensor& cb4_i8, int64_t mt512, int64_t mt128, int64_t mt64,
+    int64_t block_size_m, int64_t num_experts, int64_t num_parts,
+    int64_t rows_per_part, int64_t k, int64_t pairs, __half* o_p,
+    hipStream_t stream) {
+  namespace hv4 = vllm::hi2;
+  const auto* kc_p =
+      reinterpret_cast<const uint32_t*>(kcodes_i8.data_ptr<int32_t>());
+  const auto* bo_p = bucket_off.data_ptr<int32_t>();
+  const auto* rs_p = row_scale_i8.data_ptr<float>();
+  const auto* po_p = part_off.data_ptr<int32_t>();
+  const auto* rid_p = reinterpret_cast<const uint16_t*>(row_id.data_ptr());
+  const auto* wo_p = width_off.data_ptr<int32_t>();
+  const auto* cb2_p = cb2_i8.data_ptr<int32_t>();
+  const auto* cb3_p = cb3_i8.data_ptr<int32_t>();
+  const auto* cb4_p = cb4_i8.data_ptr<int32_t>();
+
+  if (use_prefill) {
+    if (n_ctas == 0 || mt512 <= 0) return;
+    const dim3 grid(static_cast<unsigned>(n_ctas), static_cast<unsigned>(mt512),
+                    static_cast<unsigned>(num_parts));
+    hv4::moe_prefill_a8_v8_kernel<<<grid, dim3(hv4::kPrefillA8NT), 0, stream>>>(
+        x_p, xsc_p, static_cast<int>(x_src_div), s_p, ci_p, kc_p, bo_p, rs_p,
+        po_p, rid_p, wo_p, cb2_p, cb3_p, cb4_p, o_p, static_cast<int>(pairs),
+        static_cast<int>(num_experts), static_cast<int>(num_parts),
+        static_cast<int>(rows_per_part), static_cast<int>(k));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return;
+  }
+
+  const int64_t grid_y = (block_size_m < 8) ? mt128 : mt64;
+  if (n_blocks == 0 || grid_y <= 0) return;
+  const dim3 grid(static_cast<unsigned>(n_blocks),
+                  static_cast<unsigned>(grid_y),
+                  static_cast<unsigned>(num_parts));
+  auto launch_splitk = [&]<int BM, int SPLIT_K>() {
+    hv4::moe_gemm_a8_v8_splitk_kernel<BM, SPLIT_K>
+        <<<grid, dim3(SPLIT_K * 32), 0, stream>>>(
+            x_p, xsc_p, static_cast<int>(x_src_div), s_p, e_p, nt_p, kc_p, bo_p,
+            rs_p, po_p, rid_p, wo_p, cb2_p, cb3_p, cb4_p, o_p,
+            static_cast<int>(pairs), static_cast<int>(num_experts),
+            static_cast<int>(num_parts), static_cast<int>(rows_per_part),
+            static_cast<int>(k));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  };
+  if (block_size_m == 1) {
+    launch_splitk.template operator()<1, 8>();
+  } else if (block_size_m == 2) {
+    launch_splitk.template operator()<2, 4>();
+  } else if (block_size_m == 4) {
+    launch_splitk.template operator()<4, 2>();
+  } else {
+    hv4::moe_gemm_a8_v6_kernel<8>
+        <<<grid, dim3(hv4::kDecodeThreads), 0, stream>>>(
+            x_p, xsc_p, static_cast<int>(x_src_div), s_p, e_p, nt_p, kc_p, bo_p,
+            rs_p, po_p, rid_p, wo_p, cb2_p, cb3_p, cb4_p, o_p,
+            static_cast<int>(pairs), static_cast<int>(num_experts),
+            static_cast<int>(num_parts), static_cast<int>(rows_per_part),
+            static_cast<int>(k));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
+}
+
+void launch_swiglu_transform_i8(const __half* gate_up, const int32_t* eids,
+                                const __half* inv_cs, int64_t col_off,
+                                int64_t act_offset, double gate_cap,
+                                double up_cap, int8_t* out_i8, float* out_sc,
+                                int64_t P, int64_t act_len, int64_t k_pad,
+                                bool has_cs, int64_t act_mode,
+                                hipStream_t stream) {
+  namespace hv4 = vllm::hi2;
+  auto launch = [&](auto mode_tag) {
+    constexpr int kMode = decltype(mode_tag)::value;
+    hv4::moe_swiglu_transform_i8_kernel<kMode>
+        <<<dim3(static_cast<unsigned>(P)), dim3(hv4::kXformI8Threads), 0,
+           stream>>>(gate_up, eids, inv_cs, col_off, act_offset,
+                     static_cast<float>(gate_cap), static_cast<float>(up_cap),
+                     out_i8, out_sc, P, act_len, k_pad, has_cs);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  };
+  switch (act_mode) {
+    case 0:
+      launch(std::integral_constant<int, 0>{});
+      break;
+    case 1:
+      launch(std::integral_constant<int, 1>{});
+      break;
+    case 2:
+      launch(std::integral_constant<int, 2>{});
+      break;
+  }
+}
+
+}  // namespace
+
+void hi2_moe_forward_a8_rdna2(
+    torch::Tensor x, torch::Tensor flat_expert_ids, torch::Tensor topk_w,
+    torch::Tensor sorted_ids, torch::Tensor expert_ids, torch::Tensor ntpp,
+    torch::Tensor cta_info, torch::Tensor w13_kcodes_i8,
+    torch::Tensor w13_bucket_off, torch::Tensor w13_row_scale_i8,
+    torch::Tensor w13_part_off, torch::Tensor w13_row_id,
+    torch::Tensor w13_width_off, torch::Tensor w13_cb2_i8,
+    torch::Tensor w13_cb3_i8, torch::Tensor w13_cb4_i8,
+    torch::Tensor w13_inv_col_scale, torch::Tensor w2_kcodes_i8,
+    torch::Tensor w2_bucket_off, torch::Tensor w2_row_scale_i8,
+    torch::Tensor w2_part_off, torch::Tensor w2_row_id,
+    torch::Tensor w2_width_off, torch::Tensor w2_cb2_i8,
+    torch::Tensor w2_cb3_i8, torch::Tensor w2_cb4_i8,
+    torch::Tensor w2_inv_col_scale, int64_t w13_col_off, int64_t w13_act_offset,
+    int64_t w2_col_off, int64_t w2_act_offset, int64_t w13_mt512,
+    int64_t w13_mt128, int64_t w13_mt64, int64_t w2_mt512, int64_t w2_mt128,
+    int64_t w2_mt64, int64_t block_size_m, int64_t inter_dim,
+    int64_t hidden_dim, int64_t k13, int64_t k2, double gate_cap, double up_cap,
+    int64_t act_mode, torch::Tensor act_i8, torch::Tensor act_sc,
+    torch::Tensor inter_f16, torch::Tensor out) {
+  namespace hv4 = vllm::hi2;
+  TORCH_CHECK(x.is_cuda() && x.is_contiguous() && x.dim() == 2 &&
+                  x.scalar_type() == torch::kFloat16,
+              "hi2_moe_forward_a8: x must be [T, H] fp16");
+  TORCH_CHECK(topk_w.is_cuda() && topk_w.is_contiguous() && topk_w.dim() == 2 &&
+                  topk_w.scalar_type() == torch::kFloat32,
+              "hi2_moe_forward_a8: topk_w must be [T, K] fp32");
+  TORCH_CHECK(out.is_cuda() && out.is_contiguous() && out.dim() == 2 &&
+                  out.scalar_type() == torch::kFloat16,
+              "hi2_moe_forward_a8: out must be [T, H] fp16");
+  const int64_t T = x.size(0);
+  const int64_t top_k = topk_w.size(1);
+  const int64_t P = T * top_k;
+  TORCH_CHECK(x.size(1) == hidden_dim && topk_w.size(0) == T &&
+                  out.size(0) == T && out.size(1) == hidden_dim,
+              "hi2_moe_forward_a8: T/H/top_k shape mismatch");
+  TORCH_CHECK(top_k > 0 && inter_dim > 0 && hidden_dim > 0,
+              "hi2_moe_forward_a8: invalid dimensions");
+  TORCH_CHECK(
+      k13 > 0 && k13 % hv4::kTile == 0 && k2 > 0 && k2 % hv4::kTile == 0,
+      "hi2_moe_forward_a8: k13 and k2 must be multiples of 128");
+  TORCH_CHECK(w13_act_offset >= 0 && w13_act_offset + hidden_dim <= k13 &&
+                  w2_act_offset >= 0 && w2_act_offset + inter_dim <= k2,
+              "hi2_moe_forward_a8: act_offset/len outside K");
+  TORCH_CHECK(block_size_m == 1 || block_size_m == 2 || block_size_m == 4 ||
+                  block_size_m == 8,
+              "hi2_moe_forward_a8: block_size_m must be 1, 2, 4 or 8");
+  TORCH_CHECK(act_mode >= 0 && act_mode <= 2,
+              "hi2_moe_forward_a8: act_mode must be 0, 1 or 2");
+
+  TORCH_CHECK(flat_expert_ids.is_cuda() && flat_expert_ids.is_contiguous() &&
+                  flat_expert_ids.dim() == 1 &&
+                  flat_expert_ids.scalar_type() == torch::kInt32 &&
+                  flat_expert_ids.size(0) == P,
+              "hi2_moe_forward_a8: flat_expert_ids must be [T*K] int32");
+  TORCH_CHECK(sorted_ids.is_cuda() && sorted_ids.is_contiguous() &&
+                  sorted_ids.scalar_type() == torch::kInt32 &&
+                  expert_ids.is_cuda() && expert_ids.is_contiguous() &&
+                  expert_ids.scalar_type() == torch::kInt32 && ntpp.is_cuda() &&
+                  ntpp.numel() >= 1 && ntpp.scalar_type() == torch::kInt32 &&
+                  cta_info.is_cuda() && cta_info.is_contiguous() &&
+                  cta_info.scalar_type() == torch::kInt32,
+              "hi2_moe_forward_a8: invalid routing/cta tensors");
+
+  const bool use_prefill = cta_info.numel() > 0;
+  if (use_prefill) {
+    TORCH_CHECK(cta_info.dim() == 2 && cta_info.size(1) == 4,
+                "hi2_moe_forward_a8: cta_info must be [n_ctas, 4]");
+  }
+  const int64_t n_blocks = expert_ids.numel();
+  const int64_t n_ctas = use_prefill ? cta_info.size(0) : 0;
+  if (!use_prefill && n_blocks > 0) {
+    TORCH_CHECK(sorted_ids.numel() >= n_blocks * block_size_m,
+                "hi2_moe_forward_a8: sorted_ids smaller than expert_ids * BM");
+  }
+
+  const int64_t num_experts = validate_a8_stack_meta(
+      "hi2_moe_forward_a8(w13)", w13_kcodes_i8, w13_bucket_off,
+      w13_row_scale_i8, w13_part_off, w13_row_id, w13_width_off, w13_cb2_i8,
+      w13_cb3_i8, w13_cb4_i8, 2, inter_dim);
+  const int64_t num_experts_w2 = validate_a8_stack_meta(
+      "hi2_moe_forward_a8(w2)", w2_kcodes_i8, w2_bucket_off, w2_row_scale_i8,
+      w2_part_off, w2_row_id, w2_width_off, w2_cb2_i8, w2_cb3_i8, w2_cb4_i8, 1,
+      hidden_dim);
+  TORCH_CHECK(num_experts == num_experts_w2,
+              "hi2_moe_forward_a8: w13/w2 expert count mismatch");
+
+  const bool has_cs13 = w13_inv_col_scale.numel() > 0;
+  if (has_cs13) {
+    TORCH_CHECK(
+        w13_inv_col_scale.is_cuda() && w13_inv_col_scale.is_contiguous() &&
+            w13_inv_col_scale.dim() == 2 && w13_inv_col_scale.size(1) == k13 &&
+            w13_inv_col_scale.scalar_type() == torch::kFloat16,
+        "hi2_moe_forward_a8: w13_inv_col_scale must be [E, k13] fp16");
+  }
+  const bool has_cs2 = w2_inv_col_scale.numel() > 0;
+  if (has_cs2) {
+    TORCH_CHECK(
+        w2_inv_col_scale.is_cuda() && w2_inv_col_scale.is_contiguous() &&
+            w2_inv_col_scale.dim() == 2 && w2_inv_col_scale.size(1) == k2 &&
+            w2_inv_col_scale.scalar_type() == torch::kFloat16,
+        "hi2_moe_forward_a8: w2_inv_col_scale must be [E, k2] fp16");
+  }
+
+  const int64_t x13_rows = has_cs13 ? P : T;
+  const int64_t x13_sdiv = has_cs13 ? top_k : 1;
+  const int64_t gemm13_sdiv = has_cs13 ? 1 : top_k;
+  const int64_t need_i8 = std::max(x13_rows * k13, P * k2);
+  const int64_t need_sc = std::max(x13_rows, P);
+  const int64_t need_f16 = std::max(P * 2 * inter_dim, P * hidden_dim);
+
+  TORCH_CHECK(act_i8.is_cuda() && act_i8.is_contiguous() &&
+                  act_i8.scalar_type() == torch::kChar &&
+                  act_i8.numel() >= need_i8 &&
+                  (reinterpret_cast<uintptr_t>(act_i8.data_ptr()) & 15u) == 0u,
+              "hi2_moe_forward_a8: act_i8 workspace too small or unaligned");
+  TORCH_CHECK(act_sc.is_cuda() && act_sc.is_contiguous() &&
+                  act_sc.scalar_type() == torch::kFloat32 &&
+                  act_sc.numel() >= need_sc,
+              "hi2_moe_forward_a8: act_sc workspace too small");
+  TORCH_CHECK(
+      inter_f16.is_cuda() && inter_f16.is_contiguous() &&
+          inter_f16.scalar_type() == torch::kFloat16 &&
+          inter_f16.numel() >= need_f16 &&
+          (reinterpret_cast<uintptr_t>(inter_f16.data_ptr()) & 15u) == 0u,
+      "hi2_moe_forward_a8: inter_f16 workspace too small or unaligned");
+
+  if (T == 0) return;
+  if (n_blocks == 0 || (use_prefill && n_ctas == 0)) {
+    out.zero_();
+    return;
+  }
+
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(x));
+  auto stream = at::cuda::getCurrentCUDAStream();
+
+  int8_t* i8_ptr = act_i8.data_ptr<int8_t>();
+  float* sc_ptr = act_sc.data_ptr<float>();
+  __half* inter_ptr = reinterpret_cast<__half*>(inter_f16.data_ptr<at::Half>());
+  const int32_t* eids_ptr = flat_expert_ids.data_ptr<int32_t>();
+  const int32_t* s_p = sorted_ids.data_ptr<int32_t>();
+  const int32_t* e_p = expert_ids.data_ptr<int32_t>();
+  const int32_t* nt_p = ntpp.data_ptr<int32_t>();
+  const int4* ci_p =
+      use_prefill ? reinterpret_cast<const int4*>(cta_info.data_ptr<int32_t>())
+                  : nullptr;
+
+  // 1. x -> rotated symmetric int8 activations for w13
+  hv4::moe_transform_i8_kernel<<<dim3(static_cast<unsigned>(x13_rows)),
+                                 dim3(hv4::kXformI8Threads), 0, stream>>>(
+      reinterpret_cast<const __half*>(x.data_ptr<at::Half>()), x13_sdiv,
+      has_cs13 ? eids_ptr : nullptr,
+      has_cs13 ? reinterpret_cast<const __half*>(
+                     w13_inv_col_scale.data_ptr<at::Half>())
+               : nullptr,
+      w13_col_off, w13_act_offset, i8_ptr, sc_ptr, x13_rows, hidden_dim, k13,
+      has_cs13, has_cs13);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+  // 2. w13 grouped A8 sdot4 GEMM -> gate_up in inter_f16
+  launch_a8_gemm_stage(i8_ptr, sc_ptr, gemm13_sdiv, s_p, e_p, nt_p, ci_p,
+                       n_blocks, n_ctas, use_prefill, w13_kcodes_i8,
+                       w13_bucket_off, w13_row_scale_i8, w13_part_off,
+                       w13_row_id, w13_width_off, w13_cb2_i8, w13_cb3_i8,
+                       w13_cb4_i8, w13_mt512, w13_mt128, w13_mt64, block_size_m,
+                       num_experts, 2, inter_dim, k13, P, inter_ptr, stream);
+
+  // 3. Fused SwiGLU (act_mode 0/1/2) + FWHT-128 + per-token sym int8 -> act_i8
+  launch_swiglu_transform_i8(
+      inter_ptr, eids_ptr,
+      has_cs2 ? reinterpret_cast<const __half*>(
+                    w2_inv_col_scale.data_ptr<at::Half>())
+              : nullptr,
+      w2_col_off, w2_act_offset, gate_cap, up_cap, i8_ptr, sc_ptr, P, inter_dim,
+      k2, has_cs2, act_mode, stream);
+
+  // 4. w2 grouped A8 sdot4 GEMM -> per-pair rows in inter_f16
+  launch_a8_gemm_stage(i8_ptr, sc_ptr, 1, s_p, e_p, nt_p, ci_p, n_blocks,
+                       n_ctas, use_prefill, w2_kcodes_i8, w2_bucket_off,
+                       w2_row_scale_i8, w2_part_off, w2_row_id, w2_width_off,
+                       w2_cb2_i8, w2_cb3_i8, w2_cb4_i8, w2_mt512, w2_mt128,
+                       w2_mt64, block_size_m, num_experts, 1, hidden_dim, k2, P,
+                       inter_ptr, stream);
+
+  // 5. Weighted top-k reduction (uint4 vec8 fast path) -> out
+  launch_reduce_v4(inter_ptr, topk_w.data_ptr<float>(),
+                   reinterpret_cast<__half*>(out.data_ptr<at::Half>()), T,
+                   top_k, hidden_dim, stream);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

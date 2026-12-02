@@ -1062,18 +1062,25 @@ class RoutedExperts(PluggableLayer):
         expert_mapping = self.get_expert_mapping(include_fused=True)
         mapping_by_expert = _index_expert_mapping(expert_mapping)
 
-        hint_flex = type(base_quant_method).__name__ == "RdnaHintFlexMoEMethod"
+        stack_prefix = {
+            "RdnaHintFlexMoEMethod": "hi2_",
+            "HI2MoEMethod": "hi2v4_",
+        }.get(type(base_quant_method).__name__)
         for expert_name, loaded_weight in weights:
             if expert_name.endswith((".mul1", ".mcg")):
                 # EXL3 codebook markers (empty); the codebook comes from config.
                 continue
-            if hint_flex:
-                # Stacked rdna_hint_flex experts: gate_up.hi2_<field> (or
-                # w13 / down / w2) holds every expert of the stage at once.
+            if stack_prefix is not None:
+                # Stacked experts: gate_up.<prefix><field> (or w13 / down / w2)
+                # holds every expert of the stage at once.
                 group, dot, rest = expert_name.partition(".")
-                if dot and group in _HINT_FLEX_STACK_GROUPS and rest.startswith("hi2_"):
+                if (
+                    dot
+                    and group in _HINT_FLEX_STACK_GROUPS
+                    and rest.startswith(stack_prefix)
+                ):
                     cast(Any, base_quant_method).absorb_stack(
-                        self, loaded_weight, group, rest.removeprefix("hi2_")
+                        self, loaded_weight, group, rest.removeprefix(stack_prefix)
                     )
                     yield f"{_HINT_FLEX_STACK_GROUPS[group][0]}_weight"
                     continue

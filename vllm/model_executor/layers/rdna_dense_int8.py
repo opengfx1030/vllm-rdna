@@ -76,7 +76,13 @@ def is_released(weight: torch.Tensor) -> bool:
     return weight.numel() == 0
 
 
-_SCRATCH: dict[tuple, torch.Tensor] = {}
+_SCRATCH: dict[torch.device, torch.Tensor] = {}
+
+
+def clear_scratch() -> None:
+    """Release persistent per-device FP16 dequant scratch buffers."""
+    _SCRATCH.clear()
+
 
 _DEQUANT_HIP: bool | None = None
 _DEQUANT_HIP_AVAIL: bool | None = None
@@ -140,11 +146,13 @@ def dequant(weight_i8: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     shape.
     """
     n, k = weight_i8.shape
-    key = (n, k, weight_i8.device)
-    buf = _SCRATCH.get(key)
-    if buf is None:
-        buf = torch.empty((n, k), dtype=torch.float16, device=weight_i8.device)
-        _SCRATCH[key] = buf
+    need = n * k
+    dev = weight_i8.device
+    flat = _SCRATCH.get(dev)
+    if flat is None or flat.numel() < need:
+        flat = torch.empty(need, dtype=torch.float16, device=dev)
+        _SCRATCH[dev] = flat
+    buf = flat.narrow(0, 0, need).view(n, k)
     if _dequant_hip_ok(weight_i8, scale):
         torch.ops._rocm_C.dequant_i8_f16_rdna2(weight_i8, scale, buf)
     else:
@@ -187,6 +195,19 @@ def weight_for_gemm(
     return weight
 
 
+def _is_excluded(prefix: str) -> bool:
+    """Return True if ``prefix`` matches any excluded substring in env config.
+
+    Defaults to ``kv_b_proj`` so MLA latent KV decompression weights remain
+    accessible for weight absorption in ``only_mode()``.
+    """
+    if not prefix:
+        return False
+    raw = os.getenv("VLLM_RDNA_DENSE_INT8_EXCLUDE", "kv_b_proj")
+    tokens = [tok.strip() for tok in raw.split(",") if tok.strip()]
+    return any(tok in prefix for tok in tokens)
+
+
 @torch.no_grad()
 def make_shadow(layer: torch.nn.Module) -> None:
     """Attach `weight_i8` / `weight_i8_scale` to a layer with fp16 [N, K] `weight`."""
@@ -198,10 +219,12 @@ def make_shadow(layer: torch.nn.Module) -> None:
     n, k = w.shape
     if k % 16 != 0 or n < int(os.getenv("VLLM_RDNA_DENSE_INT8_MIN_ROWS", "64")):
         return
+    prefix = getattr(layer, "prefix", "")
+    if _is_excluded(prefix):
+        return
     # Row chunks with the same per-element math: the whole-matrix fp16/fp32
     # temporaries peaked at ~6 GiB for a vocab-sized weight (2.4 GiB for one
     # fp32 copy), more than a full TP1 x PP3 stage has left.
-    prefix = getattr(layer, "prefix", "")
     rot = rdna_rot.enabled(prefix, k)
     scale = torch.empty(n, dtype=torch.float32, device=w.device)
     q = torch.empty((n, k), dtype=torch.int8, device=w.device)

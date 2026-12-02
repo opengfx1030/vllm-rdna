@@ -1929,7 +1929,7 @@ void hi2_moe_swiglu_transform_rdna2(torch::Tensor gate_up,
                                     torch::Tensor inv_col_scale,
                                     int64_t col_off, int64_t act_offset,
                                     double gate_softcap, double up_softcap,
-                                    torch::Tensor out);
+                                    torch::Tensor out, int64_t act_mode = 0);
 void hi2_moe_gemm_rdna2(torch::Tensor x_rot, torch::Tensor sorted_ids,
                         torch::Tensor expert_ids, torch::Tensor ntpp,
                         torch::Tensor kcodes, torch::Tensor bucket_off,
@@ -1955,13 +1955,11 @@ void hi2_moe_transform_i8_rdna2(torch::Tensor x, int64_t src_div,
                                 torch::Tensor inv_col_scale, int64_t col_off,
                                 int64_t act_offset, torch::Tensor out_i8,
                                 torch::Tensor out_sc);
-void hi2_moe_swiglu_transform_i8_rdna2(torch::Tensor gate_up,
-                                       torch::Tensor expert_ids_flat,
-                                       torch::Tensor inv_col_scale,
-                                       int64_t col_off, int64_t act_offset,
-                                       double gate_softcap, double up_softcap,
-                                       torch::Tensor out_i8,
-                                       torch::Tensor out_sc);
+void hi2_moe_swiglu_transform_i8_rdna2(
+    torch::Tensor gate_up, torch::Tensor expert_ids_flat,
+    torch::Tensor inv_col_scale, int64_t col_off, int64_t act_offset,
+    double gate_softcap, double up_softcap, torch::Tensor out_i8,
+    torch::Tensor out_sc, int64_t act_mode = 0);
 void hi2_moe_gemm_a8_rdna2(torch::Tensor x_i8, torch::Tensor x_sc,
                            int64_t x_src_div, torch::Tensor sorted_ids,
                            torch::Tensor expert_ids, torch::Tensor ntpp,
@@ -1981,6 +1979,26 @@ void hi2_moe_prefill_a8_rdna2(
     torch::Tensor cb2_i8, torch::Tensor cb3_i8, torch::Tensor cb4_i8,
     int64_t max_tiles512, int64_t num_parts, int64_t rows_per_part, int64_t k,
     torch::Tensor out);
+void hi2_moe_forward_a8_rdna2(
+    torch::Tensor x, torch::Tensor flat_expert_ids, torch::Tensor topk_w,
+    torch::Tensor sorted_ids, torch::Tensor expert_ids, torch::Tensor ntpp,
+    torch::Tensor cta_info, torch::Tensor w13_kcodes_i8,
+    torch::Tensor w13_bucket_off, torch::Tensor w13_row_scale_i8,
+    torch::Tensor w13_part_off, torch::Tensor w13_row_id,
+    torch::Tensor w13_width_off, torch::Tensor w13_cb2_i8,
+    torch::Tensor w13_cb3_i8, torch::Tensor w13_cb4_i8,
+    torch::Tensor w13_inv_col_scale, torch::Tensor w2_kcodes_i8,
+    torch::Tensor w2_bucket_off, torch::Tensor w2_row_scale_i8,
+    torch::Tensor w2_part_off, torch::Tensor w2_row_id,
+    torch::Tensor w2_width_off, torch::Tensor w2_cb2_i8,
+    torch::Tensor w2_cb3_i8, torch::Tensor w2_cb4_i8,
+    torch::Tensor w2_inv_col_scale, int64_t w13_col_off, int64_t w13_act_offset,
+    int64_t w2_col_off, int64_t w2_act_offset, int64_t w13_mt512,
+    int64_t w13_mt128, int64_t w13_mt64, int64_t w2_mt512, int64_t w2_mt128,
+    int64_t w2_mt64, int64_t block_size_m, int64_t inter_dim,
+    int64_t hidden_dim, int64_t k13, int64_t k2, double gate_cap, double up_cap,
+    int64_t act_mode, torch::Tensor act_i8, torch::Tensor act_sc,
+    torch::Tensor inter_f16, torch::Tensor out);
 // RDNA3.5 only: Fused Gated Delta Net prefill kernel.
 // Mutates `out` and `final_state` in place.
 void rdna35_gdn_chunked(torch::Tensor& q, torch::Tensor& k, torch::Tensor& v,

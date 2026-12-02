@@ -1581,8 +1581,9 @@ def hi2_moe_swiglu_transform_rdna2(
     gate_softcap: float,
     up_softcap: float,
     out: torch.Tensor,
+    act_mode: int = 0,
 ) -> None:
-    """Fused softcapped SwiGLU + wave32 1D FWHT-128 transform for HI2 MoE."""
+    """Fused softcapped/clamped SwiGLU + wave32 1D FWHT-128 transform for HI2 MoE."""
     torch.ops._rocm_C.hi2_moe_swiglu_transform_rdna2(
         gate_up,
         expert_ids_flat,
@@ -1592,6 +1593,7 @@ def hi2_moe_swiglu_transform_rdna2(
         gate_softcap,
         up_softcap,
         out,
+        act_mode,
     )
 
 
@@ -1707,8 +1709,9 @@ def hi2_moe_swiglu_transform_i8_rdna2(
     up_softcap: float,
     out_i8: torch.Tensor,
     out_sc: torch.Tensor,
+    act_mode: int = 0,
 ) -> None:
-    """Fused softcapped SwiGLU + 1D FWHT-128 + per-token symmetric int8 quant."""
+    """Fused softcapped/clamped SwiGLU + 1D FWHT-128 + per-token sym int8 quant."""
     torch.ops._rocm_C.hi2_moe_swiglu_transform_i8_rdna2(
         gate_up,
         expert_ids_flat,
@@ -1719,6 +1722,7 @@ def hi2_moe_swiglu_transform_i8_rdna2(
         up_softcap,
         out_i8,
         out_sc,
+        act_mode,
     )
 
 
@@ -1798,6 +1802,93 @@ def hi2_moe_prefill_a8_rdna2(
         num_parts,
         rows_per_part,
         k,
+        out,
+    )
+
+
+def hi2_moe_forward_a8_rdna2(
+    x: torch.Tensor,
+    flat_expert_ids: torch.Tensor,
+    topk_w: torch.Tensor,
+    sorted_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    ntpp: torch.Tensor,
+    cta_info: torch.Tensor,
+    w13: dict[str, torch.Tensor],
+    w2: dict[str, torch.Tensor],
+    w13_col_off: int,
+    w13_act_offset: int,
+    w2_col_off: int,
+    w2_act_offset: int,
+    w13_mt512: int,
+    w13_mt128: int,
+    w13_mt64: int,
+    w2_mt512: int,
+    w2_mt128: int,
+    w2_mt64: int,
+    block_size_m: int,
+    inter_dim: int,
+    hidden_dim: int,
+    k13: int,
+    k2: int,
+    gate_cap: float,
+    up_cap: float,
+    act_mode: int,
+    act_i8: torch.Tensor,
+    act_sc: torch.Tensor,
+    inter_f16: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    """Single-dispatch 5-stage A8 sdot4 HI2 MoE forward over caller workspaces."""
+    torch.ops._rocm_C.hi2_moe_forward_a8_rdna2(
+        x,
+        flat_expert_ids,
+        topk_w,
+        sorted_ids,
+        expert_ids,
+        ntpp,
+        cta_info,
+        w13["kcodes_i8"],
+        w13["bucket_off"],
+        w13["row_scale_i8"],
+        w13["part_off"],
+        w13["row_id"],
+        w13["width_off"],
+        w13["cb2_i8"],
+        w13["cb3_i8"],
+        w13["cb4_i8"],
+        w13["inv_col_scale"],
+        w2["kcodes_i8"],
+        w2["bucket_off"],
+        w2["row_scale_i8"],
+        w2["part_off"],
+        w2["row_id"],
+        w2["width_off"],
+        w2["cb2_i8"],
+        w2["cb3_i8"],
+        w2["cb4_i8"],
+        w2["inv_col_scale"],
+        w13_col_off,
+        w13_act_offset,
+        w2_col_off,
+        w2_act_offset,
+        w13_mt512,
+        w13_mt128,
+        w13_mt64,
+        w2_mt512,
+        w2_mt128,
+        w2_mt64,
+        block_size_m,
+        inter_dim,
+        hidden_dim,
+        k13,
+        k2,
+        gate_cap,
+        up_cap,
+        act_mode,
+        act_i8,
+        act_sc,
+        inter_f16,
         out,
     )
 
