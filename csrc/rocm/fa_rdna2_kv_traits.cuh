@@ -139,17 +139,18 @@ struct Paged5DKVTraits {
                         static_cast<int64_t>(slot) * p.stride_kc3;
       return raw_u4_to_fp16_u4<ElemT>(*reinterpret_cast<const uint4*>(kp));
     } else {
+      const ElemT* kp_base = key_cache +
+                             static_cast<int64_t>(blk) * p.stride_kc0 +
+                             static_cast<int64_t>(h_kv) * p.stride_kc1 +
+                             static_cast<int64_t>(slot) * p.stride_kc3;
       uint32_t out_w[4];
       half* hp = reinterpret_cast<half*>(out_w);
-#pragma unroll
+#pragma nounroll
       for (int j = 0; j < 8; ++j) {
         const int d = d8_idx * 8 + j;
         const int d_sub = d / p.x_dim;
         const int x_idx = d % p.x_dim;
-        const ElemT* kp = key_cache + static_cast<int64_t>(blk) * p.stride_kc0 +
-                          static_cast<int64_t>(h_kv) * p.stride_kc1 +
-                          static_cast<int64_t>(d_sub) * p.stride_kc2 +
-                          static_cast<int64_t>(slot) * p.stride_kc3 +
+        const ElemT* kp = kp_base + static_cast<int64_t>(d_sub) * p.stride_kc2 +
                           static_cast<int64_t>(x_idx) * p.stride_kc4;
         hp[j] = to_fp16_elem(*kp);
       }
@@ -167,25 +168,14 @@ struct Paged5DKVTraits {
                            static_cast<int64_t>(blk) * p.stride_vc0 +
                            static_cast<int64_t>(h_kv) * p.stride_vc1 +
                            static_cast<int64_t>(slot) * p.stride_vc3;
-    const bool bf16_vec = std::is_same_v<ElemT, __hip_bfloat16> &&
-                          p.stride_kc4 == 1 && p.stride_vc3 == 1 &&
-                          p.x_dim == 8 && ((p.block_size & 7) == 0);
-    if (bf16_vec) {
-      const ElemT* vp = vp_base + static_cast<int64_t>(d8_idx) * p.stride_vc2;
-#pragma unroll
-      for (int j = 0; j < 8; ++j) {
-        hp[j] = to_fp16_elem(vp[static_cast<int64_t>(j) * p.stride_vc4]);
-      }
-    } else {
-#pragma unroll
-      for (int j = 0; j < 8; ++j) {
-        const int d = d8_idx * 8 + j;
-        const int d_sub = d / p.x_dim;
-        const int x_idx = d % p.x_dim;
-        const ElemT* vp = vp_base + static_cast<int64_t>(d_sub) * p.stride_vc2 +
-                          static_cast<int64_t>(x_idx) * p.stride_vc4;
-        hp[j] = to_fp16_elem(*vp);
-      }
+#pragma nounroll
+    for (int j = 0; j < 8; ++j) {
+      const int d = d8_idx * 8 + j;
+      const int d_sub = d / p.x_dim;
+      const int x_idx = d % p.x_dim;
+      const ElemT* vp = vp_base + static_cast<int64_t>(d_sub) * p.stride_vc2 +
+                        static_cast<int64_t>(x_idx) * p.stride_vc4;
+      hp[j] = to_fp16_elem(*vp);
     }
     return make_uint4(out_w[0], out_w[1], out_w[2], out_w[3]);
   }
