@@ -76,9 +76,9 @@ def is_released(weight: torch.Tensor) -> bool:
     return weight.numel() == 0
 
 
-_SCRATCH: dict[tuple[torch.device, int], torch.Tensor] = {}
+_SCRATCH: dict[tuple[torch.device, int, int], torch.Tensor] = {}
 _MAX_NEED: dict[torch.device, int] = {}
-_CAPTURED_KEYS: set[tuple[torch.device, int]] = set()
+_CAPTURED_KEYS: set[tuple[torch.device, int, int]] = set()
 _PINNED_SCRATCH: list[torch.Tensor] = []
 
 
@@ -144,11 +144,13 @@ def dequant(
 ) -> torch.Tensor:
     """fp16 [N, K] view of the per-channel int8 shadow, in a persistent scratch.
 
-    One flat buffer per `(device, slot)` is allocated and grown on demand so
-    prefill never churns short-lived N*K*2-byte temporaries through the caching
-    allocator (that churn fragmented it and OOMed a full-vocab logits
-    allocation at 96 %). Sequential callers share `slot=0` and must consume
-    the result before the next dequant on the same slot; callers that keep two
+    One flat buffer per `(device, stream, slot)` is allocated and grown on
+    demand so prefill never churns short-lived N*K*2-byte temporaries through
+    the caching allocator (that churn fragmented it and OOMed a full-vocab
+    logits allocation at 96 %) and concurrent auxiliary streams (e.g.
+    `SharedExpertsRunner`) never race with the main stream. Sequential callers
+    on the same stream share `slot=0` and must consume the result before the
+    next dequant on the same `(stream, slot)`; callers that keep two
     dequantised weights live concurrently must pass distinct `slot` values.
     Buffers observed during HIP/CUDA graph capture are retained in
     `_PINNED_SCRATCH` if later resized eagerly, and graph capture never stores
@@ -157,9 +159,17 @@ def dequant(
     n, k = weight_i8.shape
     need = n * k
     dev = weight_i8.device
-    key = (dev, slot)
+    if weight_i8.is_cuda:
+        cur_stream = torch.cuda.current_stream(dev)
+        stream_id = int(cur_stream.cuda_stream)
+        is_default_stream = stream_id == int(torch.cuda.default_stream(dev).cuda_stream)
+        capturing = torch.cuda.is_current_stream_capturing()
+    else:
+        stream_id = 0
+        is_default_stream = True
+        capturing = False
+    key = (dev, stream_id, slot)
     flat = _SCRATCH.get(key)
-    capturing = weight_i8.is_cuda and torch.cuda.is_current_stream_capturing()
     if capturing:
         if flat is not None and flat.numel() >= need:
             _CAPTURED_KEYS.add(key)
@@ -172,7 +182,11 @@ def dequant(
             if flat is not None and key in _CAPTURED_KEYS:
                 _PINNED_SCRATCH.append(flat)
                 _CAPTURED_KEYS.discard(key)
-            alloc = max(need, _MAX_NEED.get(dev, 0)) if slot == 0 else need
+            alloc = (
+                max(need, _MAX_NEED.get(dev, 0))
+                if (slot == 0 and is_default_stream)
+                else need
+            )
             flat = torch.empty(alloc, dtype=torch.float16, device=dev)
             _SCRATCH[key] = flat
         buf = flat.narrow(0, 0, need).view(n, k)

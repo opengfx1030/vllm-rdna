@@ -427,7 +427,7 @@ def test_dequant_cudagraph_capture_pointer_stable(monkeypatch):
         out1.copy_(di.dequant(w_slot1, s_slot1, slot=1))
     torch.accelerator.synchronize()
 
-    assert (w_slot1.device, 1) not in di._SCRATCH
+    assert all(slot != 1 for _, _, slot in di._SCRATCH)
 
     # Eagerly grow slot=0 and allocate slot=1, then taint the new buffers.
     big0 = di.dequant(w_big, s_big, slot=0)
@@ -446,3 +446,42 @@ def test_dequant_cudagraph_capture_pointer_stable(monkeypatch):
 
     del graph, out0, out1
     di.clear_scratch()
+
+
+def test_dequant_scratch_distinct_streams_do_not_alias(monkeypatch):
+    """Auxiliary streams must use separate scratch buffers from the main stream."""
+    from vllm.model_executor.layers import rdna_dense_int8 as di
+
+    monkeypatch.setattr(di, "_DEQUANT_HIP", True)
+    di.clear_scratch()
+    g = torch.Generator(device="cuda").manual_seed(25)
+
+    w_main = torch.randint(
+        -127, 128, (512, 256), dtype=torch.int8, device="cuda", generator=g
+    )
+    s_main = (
+        torch.rand(512, dtype=torch.float16, device="cuda", generator=g) + 0.1
+    ) * 0.05
+    w_aux = torch.randint(
+        -127, 128, (320, 256), dtype=torch.int8, device="cuda", generator=g
+    )
+    s_aux = (
+        torch.rand(320, dtype=torch.float16, device="cuda", generator=g) + 0.1
+    ) * 0.05
+
+    want_main = torch.mul(w_main, s_main[:, None])
+    want_aux = torch.mul(w_aux, s_aux[:, None])
+
+    aux_stream = torch.cuda.Stream()
+    buf_main = di.dequant(w_main, s_main)
+    with torch.cuda.stream(aux_stream):
+        buf_aux = di.dequant(w_aux, s_aux)
+    torch.accelerator.synchronize()
+
+    assert buf_main.data_ptr() != buf_aux.data_ptr()
+    _assert_bit_equal(buf_main, want_main, "main stream scratch after aux dequant")
+    _assert_bit_equal(buf_aux, want_aux, "aux stream scratch")
+
+    del buf_main, buf_aux
+    di.clear_scratch()
+    assert len(di._SCRATCH) == 0
