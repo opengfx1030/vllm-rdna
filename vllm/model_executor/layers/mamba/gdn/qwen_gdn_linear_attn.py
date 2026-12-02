@@ -378,17 +378,20 @@ def _gdn_prefill_chain_rdna2(
     v: torch.Tensor,  # [1, L, H, V]  fp16 (H=HV in Qwen3.5/3.6)
     g_cumsum: torch.Tensor,  # [1, L, H]      fp32 (cumsum'd, from prep)
     beta: torch.Tensor,  # [1, L, H]      fp32 (from prep)
-    initial_state: torch.Tensor,  # [N, H, V, K]   fp32 (from ssm_state, may be zeros)
+    initial_state: torch.Tensor | None,  # [N, H, V, K] fp32 (or None if inplace)
     scale: float,
     cu_seqlens: torch.Tensor,  # [N+1] int32 (always varlen for prefill)
     chunk_indices: torch.Tensor,  # [NT, 2] int32
     chunk_offsets: torch.Tensor,  # [N+1] int32
     chunk_size: int = FLA_CHUNK_SIZE,
     out: torch.Tensor | None = None,
+    ssm_state: torch.Tensor | None = None,
+    state_indices: torch.Tensor | None = None,
+    has_initial_state: torch.Tensor | None = None,
 ):
     """Native HIP prefill chain for gfx1030: replicates chunk.py:23-86 using
-    torch.ops._rocm_C.gdn_prefill_* ops. Returns (o, final_state) matching
-    the Triton `chunk_gated_delta_rule` convention (final_state fp32)."""
+    torch.ops._rocm_C.gdn_prefill_* ops. Returns (o, final_state); final_state
+    is None when ssm_state is updated in place."""
     # The HIP kernels require int32 index tensors.
     if cu_seqlens.dtype != torch.int32:
         cu_seqlens = cu_seqlens.to(torch.int32)
@@ -402,8 +405,6 @@ def _gdn_prefill_chain_rdna2(
     V = v.shape[-1]
     BT = chunk_size
 
-    A = _prefill_scratch("A", (B, T, H, BT), torch.float32, q.device)
-    A_inv = _prefill_scratch("A_inv", (B, T, H, BT), q.dtype, q.device)
     w = _prefill_scratch("w", (B, T, H, K), q.dtype, q.device)
     u = _prefill_scratch("u", tuple(v.shape), q.dtype, q.device)
     NT = chunk_indices.shape[0]
@@ -411,29 +412,61 @@ def _gdn_prefill_chain_rdna2(
     # [B, NT, H, V, K] (B=1 for the varlen prefill path).
     h = _prefill_scratch("h", (B, NT, H, V, K), q.dtype, q.device)
     v_new = _prefill_scratch("v_new", tuple(v.shape), q.dtype, q.device)
-    final_state = torch.empty_like(initial_state)
 
     ops = torch.ops._rocm_C
-    with _GdnPrefillTimer("kkt"):
-        ops.gdn_prefill_kkt_rdna2(k, beta, g_cumsum, A, cu_seqlens, chunk_indices)
-    with _GdnPrefillTimer("solve_wy"):
-        ops.gdn_prefill_solve_wy_rdna2(
-            A, k, v, beta, g_cumsum, A_inv, w, u, cu_seqlens, chunk_indices
-        )
-    with _GdnPrefillTimer("delta_h"):
-        ops.gdn_prefill_delta_h_rdna2(
-            k,
-            u,
-            w,
-            g_cumsum,
-            h,
-            v_new,
-            initial_state,
-            final_state,
-            cu_seqlens,
-            chunk_offsets,
-            chunk_size,
-        )
+    if hasattr(ops, "gdn_prefill_kkt_solve_wy_rdna2"):
+        with _GdnPrefillTimer("solve_wy"):
+            ops.gdn_prefill_kkt_solve_wy_rdna2(
+                k, v, beta, g_cumsum, w, u, cu_seqlens, chunk_indices
+            )
+    else:
+        A = _prefill_scratch("A", (B, T, H, BT), torch.float32, q.device)
+        A_inv = _prefill_scratch("A_inv", (B, T, H, BT), q.dtype, q.device)
+        with _GdnPrefillTimer("kkt"):
+            ops.gdn_prefill_kkt_rdna2(k, beta, g_cumsum, A, cu_seqlens, chunk_indices)
+        with _GdnPrefillTimer("solve_wy"):
+            ops.gdn_prefill_solve_wy_rdna2(
+                A, k, v, beta, g_cumsum, A_inv, w, u, cu_seqlens, chunk_indices
+            )
+
+    if (
+        ssm_state is not None
+        and state_indices is not None
+        and hasattr(ops, "gdn_prefill_delta_h_inplace_rdna2")
+    ):
+        final_state = None
+        with _GdnPrefillTimer("delta_h"):
+            ops.gdn_prefill_delta_h_inplace_rdna2(
+                k,
+                u,
+                w,
+                g_cumsum,
+                h,
+                v_new,
+                ssm_state,
+                state_indices,
+                has_initial_state,
+                cu_seqlens,
+                chunk_offsets,
+                chunk_size,
+            )
+    else:
+        assert initial_state is not None
+        final_state = torch.empty_like(initial_state)
+        with _GdnPrefillTimer("delta_h"):
+            ops.gdn_prefill_delta_h_rdna2(
+                k,
+                u,
+                w,
+                g_cumsum,
+                h,
+                v_new,
+                initial_state,
+                final_state,
+                cu_seqlens,
+                chunk_offsets,
+                chunk_size,
+            )
     o = out if out is not None else torch.empty_like(v)
     with _GdnPrefillTimer("o"):
         ops.gdn_prefill_o_rdna2(
@@ -1887,6 +1920,47 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         ``strided_z`` reads z at its token stride instead of copying it (the
         in-place decode step).
         """
+        out_proj = self.out_proj
+        norm = self.norm
+        if (
+            hasattr(out_proj, "weight_i8")
+            and getattr(out_proj, "input_is_parallel", False)
+            and not getattr(out_proj, "skip_bias_add", False)
+            and norm._forward_method == norm.forward_hip
+            and core_attn_out.dim() == 3
+            and core_attn_out.dtype == torch.float16
+            and z.dtype == torch.float16
+            and z.shape == core_attn_out.shape
+            and z.stride(2) == 1
+            and z.stride(1) == z.size(2)
+            and norm.group_size is None
+            and norm.norm_before_gate
+            and norm.activation in ("silu", "swish", "sigmoid")
+            and norm.weight.dtype == torch.float16
+            and core_attn_out.size(-1) == 128
+            and hasattr(torch.ops, "_rocm_C")
+            and hasattr(torch.ops._rocm_C, "gdn_gated_rms_norm_quant_rdna2")
+        ):
+            from vllm.distributed import tensor_model_parallel_all_reduce
+            from vllm.model_executor.layers import rdna_ops  # noqa: F401
+
+            bias_ = None if out_proj.tp_rank > 0 else out_proj.bias
+            output_parallel = torch.ops.vllm.rdna_gdn_norm_out_proj(
+                core_attn_out,
+                z,
+                norm.weight.data,
+                norm.eps,
+                1 if norm.activation == "sigmoid" else 0,
+                out_proj.weight,
+                out_proj.weight_i8,
+                out_proj.weight_i8_scale,
+                bias_,
+                getattr(out_proj, "weight_i8_colsum", None),
+                getattr(out_proj, "prefix", ""),
+            )
+            if out_proj.reduce_results and out_proj.tp_size > 1:
+                return tensor_model_parallel_all_reduce(output_parallel)
+            return output_parallel
         if strided_z:
             core_attn_out = self._gated_norm_strided_z(core_attn_out, z)
         else:
@@ -2829,7 +2903,97 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         # 1.2: Process the remaining part
         conv_input_non_spec = mixed_qkv_non_spec
-        if attn_metadata.num_prefills > 0:
+        # Split mixed non-spec-decode+prefill to process independently
+        split_non_spec = (
+            spec_sequence_masks is None
+            and attn_metadata.num_prefills > 0
+            and attn_metadata.num_decodes > 0
+        )
+        num_decode_tokens = attn_metadata.num_decode_tokens
+        fused_conv_prep_done = False
+
+        if (
+            attn_metadata.num_prefills > 0
+            and attn_metadata.num_decodes == 0
+            and _gdn_prefill_dispatch_available()
+            and self.gdn_prefill_backend != "flashinfer"
+            and hasattr(torch.ops._rocm_C, "gdn_prefill_conv_prep_rdna2")
+            and mixed_qkv_non_spec is not None
+            and mixed_qkv_non_spec.dtype == torch.float16
+            and mixed_qkv_non_spec.dim() == 2
+            and mixed_qkv_non_spec.stride(1) == 1
+            and (mixed_qkv_non_spec.stride(0) & 7) == 0
+            and (mixed_qkv_non_spec.data_ptr() & 15) == 0
+            and conv_weights.dtype == torch.float16
+            and conv_weights.is_contiguous()
+            and conv_weights.size(1) == 4
+            and conv_state.dtype == torch.float16
+            and conv_state.size(2) >= 3
+            and self.head_k_dim == 128
+            and self.head_v_dim == 128
+            and self.activation in ("silu", "swish", None)
+            and attn_metadata.prefill_query_start_loc is not None
+            and attn_metadata.prefill_query_start_loc.dtype == torch.int32
+            and attn_metadata.chunk_indices is not None
+            and attn_metadata.chunk_indices.dtype == torch.int32
+            and non_spec_state_indices_tensor is not None
+            and non_spec_state_indices_tensor.dtype == torch.int32
+        ):
+            from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, PAD_SLOT_ID
+
+            if spec_sequence_masks is not None and spec_token_start is not None:
+                a_prefill = a[non_spec_rows]
+                b_prefill = b[non_spec_rows]
+            elif spec_sequence_masks is not None:
+                a_prefill = a.index_select(0, non_spec_token_indx)
+                b_prefill = b.index_select(0, non_spec_token_indx)
+            else:
+                a_prefill = a
+                b_prefill = b
+            _L = mixed_qkv_non_spec.shape[0]
+            _HV = self.num_v_heads // self.tp_size
+            _H = self.num_k_heads // self.tp_size
+            _K = self.head_k_dim
+            _V = self.head_v_dim
+            _dev = mixed_qkv_non_spec.device
+            _dtype = mixed_qkv_non_spec.dtype
+            query_non_spec = _prefill_scratch("prep_q", (_L, _H, _K), _dtype, _dev)
+            key_non_spec = _prefill_scratch("prep_k", (_L, _H, _K), _dtype, _dev)
+            value_non_spec = _prefill_scratch("prep_v", (_L, _HV, _V), _dtype, _dev)
+            g_non_spec = _prefill_scratch("prep_g", (_L, _HV), torch.float32, _dev)
+            beta_non_spec = _prefill_scratch(
+                "prep_beta", (_L, _HV), torch.float32, _dev
+            )
+            with _GdnPrefillTimer("prep"):
+                torch.ops._rocm_C.gdn_prefill_conv_prep_rdna2(
+                    mixed_qkv_non_spec,
+                    conv_weights,
+                    self.conv1d.bias,
+                    conv_state,
+                    a_prefill,
+                    b_prefill,
+                    self.A_log,
+                    self.dt_bias,
+                    query_non_spec,
+                    key_non_spec,
+                    value_non_spec,
+                    g_non_spec,
+                    beta_non_spec,
+                    attn_metadata.prefill_query_start_loc,
+                    attn_metadata.chunk_indices,
+                    non_spec_state_indices_tensor,
+                    has_initial_state,
+                    self.activation in ("silu", "swish"),
+                    NULL_BLOCK_ID,
+                    PAD_SLOT_ID,
+                )
+            query_non_spec = query_non_spec.unsqueeze(0)
+            key_non_spec = key_non_spec.unsqueeze(0)
+            value_non_spec = value_non_spec.unsqueeze(0)
+            g_non_spec = g_non_spec.unsqueeze(0)
+            beta_non_spec = beta_non_spec.unsqueeze(0)
+            fused_conv_prep_done = True
+        elif attn_metadata.num_prefills > 0:
             assert mixed_qkv_non_spec is not None
             mixed_qkv_non_spec_T = mixed_qkv_non_spec.transpose(0, 1)
             # - "cache_indices" updates the conv_state cache in positions
@@ -2865,15 +3029,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         split_qkv = self._qkv_views if strided else self.rearrange_mixed_qkv
         query_spec, key_spec, value_spec = split_qkv(mixed_qkv_spec)
 
-        # Split mixed non-spec-decode+prefill to process independently
-        split_non_spec = (
-            spec_sequence_masks is None
-            and attn_metadata.num_prefills > 0
-            and attn_metadata.num_decodes > 0
-        )
-        num_decode_tokens = attn_metadata.num_decode_tokens
-
-        if attn_metadata.num_prefills > 0:
+        if fused_conv_prep_done:
+            pass
+        elif attn_metadata.num_prefills > 0:
             assert mixed_qkv_non_spec is not None, (
                 "mixed_qkv_non_spec must be provided for prefill path"
             )
@@ -3097,6 +3255,13 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 )
                 prefill_in_place = prefill_out is not None
             else:
+                use_inplace_state = (
+                    lq is None
+                    and _gdn_prefill_dispatch_available()
+                    and hasattr(torch.ops._rocm_C, "gdn_prefill_delta_h_inplace_rdna2")
+                    and ssm_state.dim() == 4
+                    and ssm_state[0].is_contiguous()
+                )
                 if lq is not None:
                     # Commit the slot-0 record a previous decode left pending, then
                     # expand the blobs into the FP32 initial state of the chunk.
@@ -3120,6 +3285,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                         lq.window,
                     )
                     initial_state[~prefill_has_initial_state, ...] = 0
+                elif use_inplace_state:
+                    initial_state = None
                 else:
                     initial_state = gather_initial_states(
                         ssm_state, prefill_state_indices, prefill_has_initial_state
@@ -3152,6 +3319,15 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                             chunk_indices=attn_metadata.chunk_indices,
                             chunk_offsets=attn_metadata.chunk_offsets,
                             out=prefill_out,
+                            ssm_state=ssm_state if use_inplace_state else None,
+                            state_indices=(
+                                prefill_state_indices if use_inplace_state else None
+                            ),
+                            has_initial_state=(
+                                prefill_has_initial_state
+                                if use_inplace_state
+                                else None
+                            ),
                         )
                         prefill_in_place = prefill_out is not None
                     else:
@@ -3183,7 +3359,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     lq.window,
                     lq.power_iters,
                 )
-            else:
+            elif last_recurrent_state is not None:
                 scatter_states(ssm_state, last_recurrent_state, prefill_state_indices)
 
             if split_non_spec and prefill_in_place:

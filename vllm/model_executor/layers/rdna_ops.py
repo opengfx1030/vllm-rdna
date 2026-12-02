@@ -256,6 +256,95 @@ def _rdna_dense_gemm_fake(x, weight, weight_i8, scale, bias, colsum=None, key=""
     return x.new_empty((*x.shape[:-1], weight_i8.shape[0]))
 
 
+def _rdna_gdn_norm_out_proj(
+    x: torch.Tensor,
+    z: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+    act_is_sigmoid: int,
+    weight: torch.Tensor,
+    weight_i8: torch.Tensor,
+    scale: torch.Tensor,
+    bias: torch.Tensor | None,
+    colsum: torch.Tensor | None = None,
+    key: str = "",
+) -> torch.Tensor:
+    """Fused GDN gated RMSNorm + out_proj (W8A8 prefill norm+quant, decode GEMV)."""
+    m, hv, v = x.shape
+    k = hv * v
+    key = rdna_rot.key_for(weight_i8, key)
+    if (
+        m >= _W8A8_PREFILL_MIN
+        and _W8A8_PREFILL_EN
+        and _w8a8_op_available()
+        and not _w8a8_excluded(key)
+        and not calib.capture()
+        and x.dtype == torch.float16
+        and z.dtype == torch.float16
+        and norm_weight.dtype == torch.float16
+        and v == 128
+        and k % 64 == 0
+        and weight_i8.dtype == torch.int8
+        and z.stride(2) == 1
+        and z.stride(1) == v
+        and hasattr(torch.ops._rocm_C, "gdn_gated_rms_norm_quant_rdna2")
+    ):
+        from vllm import _custom_ops as ops
+
+        x_c = x.contiguous()
+        asym = _W8A8_ASYM and colsum is not None
+        z_shift = calib.shift_for(key, weight_i8.device)
+        b = calib.bias_for(key, weight_i8, scale, bias, torch.float16)
+        y_i8, y_sc, y_base = ops.gdn_gated_rms_norm_quant_rdna2(
+            x_c, z, norm_weight, eps, act_is_sigmoid, asym, z_shift
+        )
+        return ops.gemm_w8a8_i8_prequant_rdna2(
+            y_i8,
+            y_sc,
+            y_base,
+            weight_i8,
+            scale,
+            b,
+            w_colsum=colsum,
+            asym=asym,
+        )
+
+    x_c = x.contiguous()
+    norm_out = torch.empty_like(x_c)
+    z_arg = (
+        z
+        if (z.dim() == 3 and z.stride(2) == 1 and z.stride(1) == v)
+        else z.reshape(-1, v).contiguous()
+    )
+    torch.ops._rocm_C.gated_rms_norm(
+        norm_out.view(-1, v),
+        x_c.view(-1, v),
+        z_arg,
+        norm_weight,
+        eps,
+        act_is_sigmoid,
+    )
+    return _rdna_dense_gemm(
+        norm_out.view(m, k), weight, weight_i8, scale, bias, colsum, key
+    )
+
+
+def _rdna_gdn_norm_out_proj_fake(
+    x,
+    z,
+    norm_weight,
+    eps,
+    act_is_sigmoid,
+    weight,
+    weight_i8,
+    scale,
+    bias,
+    colsum=None,
+    key="",
+):
+    return x.new_empty((x.shape[0], weight_i8.shape[0]))
+
+
 # ---------------------------------------------------------------- hyper-connection mix
 def _hc_inj_cols(w_down: torch.Tensor, lora_rank: int, hc_count: int) -> int:
     """Width of the injection logits in the down projection (0 without them)."""
@@ -951,4 +1040,10 @@ direct_register_custom_op(
     op_func=_rdna_shared_expert,
     mutates_args=[],
     fake_impl=_rdna_shared_expert_fake,
+)
+direct_register_custom_op(
+    op_name="rdna_gdn_norm_out_proj",
+    op_func=_rdna_gdn_norm_out_proj,
+    mutates_args=[],
+    fake_impl=_rdna_gdn_norm_out_proj_fake,
 )

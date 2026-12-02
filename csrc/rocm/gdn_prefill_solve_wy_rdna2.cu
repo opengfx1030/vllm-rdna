@@ -462,6 +462,404 @@ __global__ void __launch_bounds__(GDN_THREADS)
   }
 }
 
+// ============================================================================
+// Phase 3 (#1): Fused KKT + solve_tril + recompute_w_u kernel.
+// Eliminates global A (fp32) write/read and dead A_inv (fp16) write while
+// keeping total LDS at 27.75 KiB (< 32 KiB -> 2 WGs/CU).
+// ============================================================================
+
+constexpr int KKT_KH = 64;
+constexpr int KKT_KP = KKT_KH + 2;
+
+__device__ __forceinline__ unsigned kkt_ld2(const __half* p) {
+  return *reinterpret_cast<const unsigned*>(p);
+}
+
+__device__ __forceinline__ unsigned kkt_scale2(float beta, unsigned raw) {
+  const __half2 h = *reinterpret_cast<const __half2*>(&raw);
+  const __half2 out = __halves2half2(
+      __float2half_rn(beta * __half2float(__low2half(h))),
+      __float2half_rn(beta * __half2float(__high2half(h))));
+  return *reinterpret_cast<const unsigned*>(&out);
+}
+
+__device__ __forceinline__ float kkt_dot2(unsigned a, unsigned b, float acc) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+  asm("v_dot2_f32_f16 %0, %1, %2, %0" : "+v"(acc) : "v"(a), "v"(b));
+#else
+  asm("v_dot2c_f32_f16 %0, %1, %2" : "+v"(acc) : "v"(a), "v"(b));
+#endif
+  return acc;
+}
+
+template <bool IS_VARLEN>
+__global__ void __launch_bounds__(GDN_THREADS)
+    __attribute__((amdgpu_waves_per_eu(4, 8)))
+    gdn_prefill_kkt_solve_wy_rdna2_kernel(
+        const __half* __restrict__ k,           // [B, T, Hg, K] fp16
+        const __half* __restrict__ v,           // [B, T, H, V]  fp16
+        const float* __restrict__ beta,         // [B, T, H] fp32
+        const float* __restrict__ g,            // [B, T, H] fp32 (cumsum)
+        __half* __restrict__ w,                 // [B, T, H, K]  fp16 out
+        __half* __restrict__ u,                 // [B, T, H, V]  fp16 out
+        const int* __restrict__ cu_seqlens,     // [N+1] or null
+        const int* __restrict__ chunk_indices,  // [NT, 2] or null
+        long T, long H, long Hg) {
+  const int i_tg = blockIdx.x;
+  const int i_bh = blockIdx.y;
+  const int i_b = i_bh / (int)H;
+  const int i_h = i_bh % (int)H;
+
+  long bos;
+  int i_t;
+  long T_local;
+  if (IS_VARLEN) {
+    const int i_n = chunk_indices[i_tg * 2];
+    i_t = chunk_indices[i_tg * 2 + 1];
+    bos = (long)cu_seqlens[i_n];
+    T_local = (long)cu_seqlens[i_n + 1] - bos;
+  } else {
+    i_t = i_tg;
+    bos = (long)i_b * T;
+    T_local = T;
+  }
+  const int rows = (int)min((long)GDN_BT, T_local - (long)i_t * GDN_BT);
+  const long t0 = bos + (long)i_t * GDN_BT;
+  const int hg = i_h / (int)(H / Hg);
+
+  const int tid = threadIdx.x;
+  const int rhs_c = tid & (GDN_RHS_C - 1);
+  const int rhs_r0 = tid >> 7;
+
+  union GdnKktLds {
+    struct {
+      __half s_k[GDN_BT * KKT_KP];
+      __half s_kb[GDN_BT * KKT_KP];
+    } p0;
+    struct {
+      float A[GDN_BT * GDN_BT];
+      float Ai[GDN_AI_BLOCKS * GDN_AI_STRIDE * GDN_AI_STRIDE];
+      float tmp[GDN_BLOCK * GDN_BLOCK];
+    } p1;
+    struct {
+      __half Aih[GDN_BT * GDN_BT];
+      __half rhsT[GDN_RHS_C * (GDN_BT + GDN_RHS_R_PAD)];
+    } p2;
+  };
+  __shared__ GdnKktLds lds;
+  __shared__ float s_beta[GDN_BT];
+  __shared__ float s_g[GDN_BT];
+  __shared__ float s_eg[GDN_BT];
+
+  if (tid < GDN_BT) {
+    const bool ok = (tid < rows);
+    const long off = (t0 + tid) * H + i_h;
+    s_beta[tid] = ok ? beta[off] : 0.0f;
+    const float gv = ok ? g[off] : 0.0f;
+    s_g[tid] = gv;
+    s_eg[tid] = ok ? expf(gv) : 0.0f;
+  }
+  __syncthreads();
+
+  // --------------------------------------------------------------------------
+  // Phase 0 -- KKT: A[i, j] = beta[i] * exp(g[i] - g[j]) * (k[i] . k[j])
+  // Strictly lower-triangular (i > j), computed directly into lds.p1.A.
+  // --------------------------------------------------------------------------
+  {
+    const bool active = (tid < 136);
+    int row_tile = 0, col_tile = 0;
+    if (active) {
+      row_tile = (int)((sqrtf(8.0f * (float)tid + 1.0f) - 1.0f) * 0.5f);
+      while ((row_tile + 1) * (row_tile + 2) / 2 <= tid) ++row_tile;
+      while (row_tile * (row_tile + 1) / 2 > tid) --row_tile;
+      col_tile = tid - row_tile * (row_tile + 1) / 2;
+    }
+    const int i0 = row_tile * 4;
+    const int j0 = col_tile * 4;
+    const __half* __restrict__ k_row_base =
+        k + t0 * (Hg * GDN_K) + (long)hg * GDN_K;
+
+    float acc[4][4] = {};
+    for (int kh = 0; kh < GDN_K; kh += KKT_KH) {
+      // 64 rows * 8 int4 chunks = 512 chunks across 256 threads (2 each).
+#pragma unroll
+      for (int it = 0; it < 2; ++it) {
+        const int chunk = tid + it * GDN_THREADS;
+        const int row = chunk >> 3;
+        const int col = (chunk & 7) << 3;
+        __half* dk = lds.p0.s_k + row * KKT_KP + col;
+        __half* dkb = lds.p0.s_kb + row * KKT_KP + col;
+        if (row < rows) {
+          const float bval = s_beta[row];
+          const int4 v_raw = *reinterpret_cast<const int4*>(
+              k_row_base + (long)row * (Hg * GDN_K) + kh + col);
+          const unsigned* u_raw = reinterpret_cast<const unsigned*>(&v_raw);
+#pragma unroll
+          for (int q = 0; q < 4; ++q) {
+            *reinterpret_cast<unsigned*>(dk + 2 * q) = u_raw[q];
+            *reinterpret_cast<unsigned*>(dkb + 2 * q) =
+                kkt_scale2(bval, u_raw[q]);
+          }
+        } else {
+#pragma unroll
+          for (int q = 0; q < 4; ++q) {
+            *reinterpret_cast<unsigned*>(dk + 2 * q) = 0u;
+            *reinterpret_cast<unsigned*>(dkb + 2 * q) = 0u;
+          }
+        }
+      }
+      __syncthreads();
+
+      if (active) {
+#pragma unroll 8
+        for (int kk = 0; kk < KKT_KH; kk += 2) {
+          unsigned k_col[4];
+#pragma unroll
+          for (int m = 0; m < 4; ++m) {
+            k_col[m] = kkt_ld2(&lds.p0.s_k[(j0 + m) * KKT_KP + kk]);
+          }
+#pragma unroll
+          for (int l = 0; l < 4; ++l) {
+            const unsigned kb_row =
+                kkt_ld2(&lds.p0.s_kb[(i0 + l) * KKT_KP + kk]);
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+              acc[l][m] = kkt_dot2(kb_row, k_col[m], acc[l][m]);
+            }
+          }
+        }
+      }
+      // Barrier after both slabs: slab 0 protects p0 reload; slab 1 makes
+      // lds.p0 dead before writing lds.p1.A (which aliases lds.p0).
+      __syncthreads();
+    }
+
+    float* const s_A = lds.p1.A;
+    if (active) {
+      float g_r[4], g_c[4];
+#pragma unroll
+      for (int l = 0; l < 4; ++l) {
+        g_r[l] = s_g[i0 + l];
+        g_c[l] = s_g[j0 + l];
+      }
+#pragma unroll
+      for (int l = 0; l < 4; ++l) {
+        const int i = i0 + l;
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+          const int j = j0 + m;
+          const bool valid = (i > j) && (i < rows) && (j < rows);
+          s_A[i * GDN_BT + j] =
+              valid ? (acc[l][m] * expf(g_r[l] - g_c[m])) : 0.0f;
+        }
+      }
+    } else {
+      // Threads 136..255 (120 threads) zero the 120 strictly-upper 4x4 tiles.
+      const int utid = tid - 136;
+      int ur = (int)((sqrtf(8.0f * (float)utid + 1.0f) - 1.0f) * 0.5f);
+      while ((ur + 1) * (ur + 2) / 2 <= utid) ++ur;
+      while (ur * (ur + 1) / 2 > utid) --ur;
+      const int uc = utid - ur * (ur + 1) / 2;
+      const int ui0 = uc * 4;
+      const int uj0 = (ur + 1) * 4;
+#pragma unroll
+      for (int l = 0; l < 4; ++l) {
+        const int i = ui0 + l;
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+          s_A[i * GDN_BT + uj0 + m] = 0.0f;
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  float* const s_A = lds.p1.A;
+  float* const s_Ai = lds.p1.Ai;
+  float* const s_tmp = lds.p1.tmp;
+  __half* const s_Aih = lds.p2.Aih;
+  __half* const s_rhsT = lds.p2.rhsT;
+
+  // Initialize s_Ai from s_A.
+#pragma unroll
+  for (int it = 0; it < (GDN_BT * GDN_BT) / GDN_THREADS; ++it) {
+    const int idx = tid + it * GDN_THREADS;
+    const int r = idx >> 6;
+    const int c = idx & 63;
+    const int br = r >> 4;
+    const int bc = c >> 4;
+    const int lr = r & 15;
+    const int lc = c & 15;
+    if (bc <= br) {
+      s_Ai[gdn_ai_id(br, bc) * (GDN_AI_STRIDE * GDN_AI_STRIDE) +
+           lr * GDN_AI_STRIDE + lc] =
+          (br == bc && lr > lc) ? -s_A[idx] : 0.0f;
+    }
+  }
+  __syncthreads();
+
+  // Phase 1a -- 4 diagonal forward-substitution blocks.
+  {
+    const int wb = tid >> 5;
+    const int lane = tid & 31;
+    if (wb < 4) {
+      const int lj = lane >> 1;
+      const int lk = lane & 1;
+      const int row_end = min(GDN_BLOCK, rows - wb * GDN_BLOCK);
+      const int base = wb * GDN_BLOCK;
+      const int ai_base =
+          (wb * (wb + 3) / 2) * (GDN_AI_STRIDE * GDN_AI_STRIDE);
+
+      for (int i = 2; i < row_end; ++i) {
+        const float* arow = s_A + (base + i) * GDN_BT + base;
+        float partial = 0.0f;
+#pragma unroll
+        for (int m = 0; m < GDN_BLOCK / 2; ++m) {
+          const int kk = lk + 2 * m;
+          partial += (-arow[kk]) * s_Ai[ai_base + kk * GDN_AI_STRIDE + lj];
+        }
+        partial += __shfl_xor_sync(0xffffffffffffffffULL, partial, 1);
+        if (lk == 0) {
+          s_Ai[ai_base + i * GDN_AI_STRIDE + lj] = -arow[lj] + partial;
+        }
+      }
+      if (lk == 0) {
+        s_Ai[ai_base + lj * GDN_AI_STRIDE + lj] += 1.0f;
+      }
+    }
+  }
+  __syncthreads();
+
+  // Phase 1b -- 6 Schur-complement blocks.
+  gdn_mm16(s_tmp, GDN_BLOCK, gdn_aib(s_Ai, 1, 1), GDN_AI_STRIDE,
+           gdn_blk(s_A, 1, 0), GDN_BT, false, false, tid);
+  __syncthreads();
+  gdn_mm16(gdn_aib(s_Ai, 1, 0), GDN_AI_STRIDE, s_tmp, GDN_BLOCK,
+           gdn_aib(s_Ai, 0, 0), GDN_AI_STRIDE, false, true, tid);
+  __syncthreads();
+
+  gdn_mm16(s_tmp, GDN_BLOCK, gdn_aib(s_Ai, 2, 2), GDN_AI_STRIDE,
+           gdn_blk(s_A, 2, 1), GDN_BT, false, false, tid);
+  __syncthreads();
+  gdn_mm16(gdn_aib(s_Ai, 2, 1), GDN_AI_STRIDE, s_tmp, GDN_BLOCK,
+           gdn_aib(s_Ai, 1, 1), GDN_AI_STRIDE, false, true, tid);
+  __syncthreads();
+
+  gdn_mm16(s_tmp, GDN_BLOCK, gdn_aib(s_Ai, 3, 3), GDN_AI_STRIDE,
+           gdn_blk(s_A, 3, 2), GDN_BT, false, false, tid);
+  __syncthreads();
+  gdn_mm16(gdn_aib(s_Ai, 3, 2), GDN_AI_STRIDE, s_tmp, GDN_BLOCK,
+           gdn_aib(s_Ai, 2, 2), GDN_AI_STRIDE, false, true, tid);
+  __syncthreads();
+
+  gdn_mm16(s_tmp, GDN_BLOCK, gdn_blk(s_A, 2, 0), GDN_BT, gdn_aib(s_Ai, 0, 0),
+           GDN_AI_STRIDE, false, false, tid);
+  __syncthreads();
+  gdn_mm16(s_tmp, GDN_BLOCK, gdn_blk(s_A, 2, 1), GDN_BT, gdn_aib(s_Ai, 1, 0),
+           GDN_AI_STRIDE, true, false, tid);
+  __syncthreads();
+  gdn_mm16(gdn_aib(s_Ai, 2, 0), GDN_AI_STRIDE, gdn_aib(s_Ai, 2, 2),
+           GDN_AI_STRIDE, s_tmp, GDN_BLOCK, false, true, tid);
+  __syncthreads();
+
+  gdn_mm16(s_tmp, GDN_BLOCK, gdn_blk(s_A, 3, 1), GDN_BT, gdn_aib(s_Ai, 1, 1),
+           GDN_AI_STRIDE, false, false, tid);
+  __syncthreads();
+  gdn_mm16(s_tmp, GDN_BLOCK, gdn_blk(s_A, 3, 2), GDN_BT, gdn_aib(s_Ai, 2, 1),
+           GDN_AI_STRIDE, true, false, tid);
+  __syncthreads();
+  gdn_mm16(gdn_aib(s_Ai, 3, 1), GDN_AI_STRIDE, gdn_aib(s_Ai, 3, 3),
+           GDN_AI_STRIDE, s_tmp, GDN_BLOCK, false, true, tid);
+  __syncthreads();
+
+  gdn_mm16(s_tmp, GDN_BLOCK, gdn_blk(s_A, 3, 0), GDN_BT, gdn_aib(s_Ai, 0, 0),
+           GDN_AI_STRIDE, false, false, tid);
+  __syncthreads();
+  gdn_mm16(s_tmp, GDN_BLOCK, gdn_blk(s_A, 3, 1), GDN_BT, gdn_aib(s_Ai, 1, 0),
+           GDN_AI_STRIDE, true, false, tid);
+  __syncthreads();
+  gdn_mm16(s_tmp, GDN_BLOCK, gdn_blk(s_A, 3, 2), GDN_BT, gdn_aib(s_Ai, 2, 0),
+           GDN_AI_STRIDE, true, false, tid);
+  __syncthreads();
+  gdn_mm16(gdn_aib(s_Ai, 3, 0), GDN_AI_STRIDE, gdn_aib(s_Ai, 3, 3),
+           GDN_AI_STRIDE, s_tmp, GDN_BLOCK, false, true, tid);
+  __syncthreads();
+
+  // Phase 1c -- Cast s_Ai -> fp16 on-chip s_Aih (no global A_inv write).
+#pragma unroll
+  for (int it = 0; it < (GDN_BT * GDN_BT) / GDN_THREADS; ++it) {
+    const int idx = tid + it * GDN_THREADS;
+    const int r = idx >> 6;
+    const int c = idx & 63;
+    const int br = r >> 4;
+    const int bc = c >> 4;
+    const float v32 =
+        (bc <= br) ? s_Ai[gdn_ai_id(br, bc) * (GDN_AI_STRIDE * GDN_AI_STRIDE) +
+                          (r & 15) * GDN_AI_STRIDE + (c & 15)]
+                   : 0.0f;
+    s_Aih[idx] = (r < rows) ? __float2half_rn(v32) : __float2half_rn(0.0f);
+  }
+  __syncthreads();
+
+  // Phase 2 -- recompute u and w.
+  const int t_rhs = GDN_BT * GDN_RHS_C / GDN_THREADS;
+  for (int pass = 0; pass < 2; ++pass) {
+#pragma unroll 4
+    for (int it = 0; it < t_rhs; ++it) {
+      const int r = rhs_r0 + 2 * it;
+      __half val = __float2half_rn(0.0f);
+      if (r < rows) {
+        const __half rv =
+            (pass == 0) ? v[((t0 + r) * H + i_h) * GDN_V + rhs_c]
+                        : k[((t0 + r) * Hg + hg) * GDN_K + rhs_c];
+        float x = __half2float(rv) * s_beta[r];
+        if (pass == 1) x *= s_eg[r];
+        val = __float2half_rn(x);
+      }
+      s_rhsT[rhs_c * (GDN_BT + GDN_RHS_R_PAD) + r] = val;
+    }
+    __syncthreads();
+
+    const int c0 = tid & 63;
+    const int rg = tid >> 6;
+    const int m_end = (rg + 1) * (GDN_BLOCK / 2);
+    const int rhs_stride = GDN_BT + GDN_RHS_R_PAD;
+    const int s_c0 = c0 * rhs_stride;
+    const int s_c1 = (c0 + 64) * rhs_stride;
+#pragma unroll 1
+    for (int i = 0; i < GDN_BLOCK; ++i) {
+      const int r = rg * GDN_BLOCK + i;
+      const int s_r0 = r * GDN_BT;
+      float acc0 = 0.0f;
+      float acc1 = 0.0f;
+#pragma unroll 4
+      for (int m = 0; m < m_end; ++m) {
+        const __half2 a2 =
+            *reinterpret_cast<const __half2*>(&s_Aih[s_r0 + 2 * m]);
+        const __half2 b20 =
+            *reinterpret_cast<const __half2*>(&s_rhsT[s_c0 + 2 * m]);
+        const __half2 b21 =
+            *reinterpret_cast<const __half2*>(&s_rhsT[s_c1 + 2 * m]);
+        acc0 = __builtin_amdgcn_fdot2(a2, b20, acc0, /*clamp=*/false);
+        acc1 = __builtin_amdgcn_fdot2(a2, b21, acc1, /*clamp=*/false);
+      }
+      if (r < rows) {
+        const long out_row = t0 + r;
+        if (pass == 0) {
+          const long base = (out_row * H + i_h) * GDN_V;
+          u[base + c0] = __float2half_rn(acc0);
+          u[base + c0 + 64] = __float2half_rn(acc1);
+        } else {
+          const long base = (out_row * H + i_h) * GDN_K;
+          w[base + c0] = __float2half_rn(acc0);
+          w[base + c0 + 64] = __float2half_rn(acc1);
+        }
+      }
+    }
+    __syncthreads();
+  }
+}
+
 }  // namespace
 
 // ============================================================================
@@ -566,4 +964,88 @@ void gdn_prefill_solve_wy_rdna2(torch::Tensor A, torch::Tensor k,
         A_ptr, k_ptr, v_ptr, beta_ptr, g_ptr, Ai_ptr, w_ptr, u_ptr, nullptr,
         nullptr, T, H, Hg);
   }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void gdn_prefill_kkt_solve_wy_rdna2(torch::Tensor k, torch::Tensor v,
+                                    torch::Tensor beta, torch::Tensor g,
+                                    torch::Tensor w, torch::Tensor u,
+                                    torch::Tensor cu_seqlens,
+                                    torch::Tensor chunk_indices) {
+  TORCH_CHECK(k.dim() == 4 && k.is_contiguous() && k.scalar_type() == at::kHalf,
+              "k must be contiguous fp16 [B, T, Hg, K]");
+  TORCH_CHECK(v.dim() == 4 && v.is_contiguous() && v.scalar_type() == at::kHalf,
+              "v must be contiguous fp16 [B, T, H, V]");
+  TORCH_CHECK(beta.dim() == 3 && beta.is_contiguous() &&
+                  beta.scalar_type() == at::kFloat,
+              "beta must be contiguous fp32 [B, T, H]");
+  TORCH_CHECK(
+      g.dim() == 3 && g.is_contiguous() && g.scalar_type() == at::kFloat,
+      "g must be contiguous fp32 [B, T, H]");
+  TORCH_CHECK(w.dim() == 4 && w.is_contiguous() && w.scalar_type() == at::kHalf,
+              "w must be contiguous fp16 [B, T, H, K]");
+  TORCH_CHECK(u.dim() == 4 && u.is_contiguous() && u.scalar_type() == at::kHalf,
+              "u must be contiguous fp16 [B, T, H, V]");
+
+  const long B = k.size(0);
+  const long T = k.size(1);
+  const long Hg = k.size(2);
+  const long K = k.size(3);
+  const long H = v.size(2);
+  const long V = v.size(3);
+  TORCH_CHECK(K == GDN_K, "K must be 128");
+  TORCH_CHECK(V == GDN_V, "V must be 128");
+  TORCH_CHECK(H % Hg == 0, "H must be divisible by Hg");
+  TORCH_CHECK(v.size(0) == B && v.size(1) == T, "v shape mismatch");
+  TORCH_CHECK(beta.size(0) == B && beta.size(1) == T && beta.size(2) == H,
+              "beta shape mismatch");
+  TORCH_CHECK(g.size(0) == B && g.size(1) == T && g.size(2) == H,
+              "g shape mismatch");
+  TORCH_CHECK(
+      w.size(0) == B && w.size(1) == T && w.size(2) == H && w.size(3) == K,
+      "w shape mismatch");
+  TORCH_CHECK(
+      u.size(0) == B && u.size(1) == T && u.size(2) == H && u.size(3) == V,
+      "u shape mismatch");
+
+  const bool is_varlen = cu_seqlens.defined();
+  TORCH_CHECK(is_varlen == chunk_indices.defined(),
+              "cu_seqlens and chunk_indices must both be provided (varlen) "
+              "or both be None");
+  long NT;
+  if (is_varlen) {
+    TORCH_CHECK(B == 1,
+                "varlen path requires the flattened-batch convention B == 1");
+    TORCH_CHECK(cu_seqlens.dim() == 1 && cu_seqlens.scalar_type() == at::kInt,
+                "cu_seqlens must be int32 [N+1]");
+    TORCH_CHECK(chunk_indices.dim() == 2 && chunk_indices.size(1) == 2 &&
+                    chunk_indices.scalar_type() == at::kInt,
+                "chunk_indices must be int32 [N_chunks, 2]");
+    NT = chunk_indices.size(0);
+  } else {
+    NT = (T + GDN_BT - 1) / GDN_BT;
+  }
+  if (B == 0 || T == 0 || NT == 0) return;
+
+  const at::cuda::OptionalCUDAGuard guard(k.device());
+  auto stream = at::cuda::getCurrentCUDAStream();
+  dim3 grid((unsigned int)NT, (unsigned int)(B * H));
+  auto k_ptr = reinterpret_cast<const __half*>(k.data_ptr());
+  auto v_ptr = reinterpret_cast<const __half*>(v.data_ptr());
+  auto beta_ptr = beta.data_ptr<float>();
+  auto g_ptr = g.data_ptr<float>();
+  auto w_ptr = reinterpret_cast<__half*>(w.data_ptr());
+  auto u_ptr = reinterpret_cast<__half*>(u.data_ptr());
+  if (is_varlen) {
+    gdn_prefill_kkt_solve_wy_rdna2_kernel<true>
+        <<<grid, GDN_THREADS, 0, stream>>>(
+            k_ptr, v_ptr, beta_ptr, g_ptr, w_ptr, u_ptr,
+            cu_seqlens.data_ptr<int>(), chunk_indices.data_ptr<int>(), T, H,
+            Hg);
+  } else {
+    gdn_prefill_kkt_solve_wy_rdna2_kernel<false>
+        <<<grid, GDN_THREADS, 0, stream>>>(k_ptr, v_ptr, beta_ptr, g_ptr, w_ptr,
+                                           u_ptr, nullptr, nullptr, T, H, Hg);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

@@ -2265,6 +2265,209 @@ __global__ void __launch_bounds__(256)
 
 #endif
 
+// ===========================================================================
+// Phase 3 (#1): Fused GDN Gated RMSNorm + per-token int8 quantization.
+// Replaces gated_rms_norm (fp16) + w8a8_act_quant_per_token_k in one pass
+// while natively reading strided z [M, HV, V=128] without copying.
+// ===========================================================================
+#if defined(__HIP__RDNA2_W8A8__) || !defined(__HIP_DEVICE_COMPILE__)
+
+template <int MAX_PASSES>
+__global__ void __launch_bounds__(256) gdn_gated_rms_norm_quant_k(
+    const _Float16* __restrict__ x, const _Float16* __restrict__ z,
+    const _Float16* __restrict__ weight, const float* __restrict__ chan_shift,
+    int8_t* __restrict__ y_i8, float* __restrict__ y_scale,
+    float* __restrict__ y_base, int M, int HV, int64_t z_tok_stride, float eps,
+    int act_is_sigmoid, bool asym, bool vec_z) {
+  const int m = blockIdx.x;
+  if (m >= M) return;
+  const int tid = threadIdx.x;
+  const int nwarps = blockDim.x >> 5;
+  const int num_subs = blockDim.x >> 4;  // 16-lane sub-warps (1 per head)
+  const int sub = tid >> 4;
+  const int lane16 = tid & 15;
+  const int col = lane16 * 8;
+  const int64_t dim = (int64_t)HV * 128;
+
+  const _Float16* x_tok = x + (int64_t)m * dim;
+  const _Float16* z_tok = z + (int64_t)m * z_tok_stride;
+  int8_t* o_tok = y_i8 + (int64_t)m * dim;
+
+  // Load 8 fp16 weights for this lane's columns (shared across all heads).
+  const uint4 wraw = *reinterpret_cast<const uint4*>(weight + col);
+  const __half2* wh = reinterpret_cast<const __half2*>(&wraw);
+  float wf[8];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const float2 f = __half22float2(wh[j]);
+    wf[2 * j + 0] = f.x;
+    wf[2 * j + 1] = f.y;
+  }
+
+  float local_lo = 1e30f;
+  float local_hi = -1e30f;
+  float reg_y[MAX_PASSES > 0 ? MAX_PASSES : 1][8];
+
+  auto compute_head = [&](int h, float out_y[8]) {
+    float xv[8] = {};
+    float ssq = 0.0f;
+    const bool ok = (h < HV);
+    if (ok) {
+      const uint4 xraw = *reinterpret_cast<const uint4*>(x_tok + h * 128 + col);
+      const __half2* xh = reinterpret_cast<const __half2*>(&xraw);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const float2 f = __half22float2(xh[j]);
+        xv[2 * j + 0] = f.x;
+        xv[2 * j + 1] = f.y;
+        ssq += f.x * f.x + f.y * f.y;
+      }
+    }
+    // 16-lane butterfly across the head (uniform across all 32 warp lanes).
+    ssq += __shfl_xor(ssq, 1, 32);
+    ssq += __shfl_xor(ssq, 2, 32);
+    ssq += __shfl_xor(ssq, 4, 32);
+    ssq += __shfl_xor(ssq, 8, 32);
+    if (!ok) return;
+
+    const float rstd = rsqrtf(ssq * (1.0f / 128.0f) + eps);
+    float zv[8];
+    if (vec_z) {
+      const uint4 zraw = *reinterpret_cast<const uint4*>(z_tok + h * 128 + col);
+      const __half2* zh = reinterpret_cast<const __half2*>(&zraw);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const float2 f = __half22float2(zh[j]);
+        zv[2 * j + 0] = f.x;
+        zv[2 * j + 1] = f.y;
+      }
+    } else {
+      const _Float16* zp = z_tok + h * 128 + col;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) zv[j] = static_cast<float>(zp[j]);
+    }
+    const int64_t ch_off = (int64_t)h * 128 + col;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const float sig = 1.0f / (1.0f + expf(-zv[j]));
+      const float gate = act_is_sigmoid ? sig : (zv[j] * sig);
+      float y = xv[j] * rstd * wf[j] * gate;
+      if (chan_shift) y -= chan_shift[ch_off + j];
+      out_y[j] = y;
+      local_lo = fminf(local_lo, y);
+      local_hi = fmaxf(local_hi, y);
+    }
+  };
+
+  if constexpr (MAX_PASSES > 0) {
+#pragma unroll
+    for (int p = 0; p < MAX_PASSES; ++p) {
+      compute_head(sub + p * num_subs, reg_y[p]);
+    }
+  } else {
+    const int passes = (HV + num_subs - 1) / num_subs;
+    for (int p = 0; p < passes; ++p) {
+      float tmp[8];
+      compute_head(sub + p * num_subs, tmp);
+    }
+  }
+
+  const int lane = tid & 31;
+  const int wave = tid >> 5;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    local_lo = fminf(local_lo, __shfl_xor(local_lo, off, 32));
+    local_hi = fmaxf(local_hi, __shfl_xor(local_hi, off, 32));
+  }
+  __shared__ float smin[8];
+  __shared__ float smax[8];
+  if (lane == 0) {
+    smin[wave] = local_lo;
+    smax[wave] = local_hi;
+  }
+  __syncthreads();
+
+  float row_lo = (tid < nwarps) ? smin[tid] : 1e30f;
+  float row_hi = (tid < nwarps) ? smax[tid] : -1e30f;
+  if (wave == 0) {
+#pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+      row_lo = fminf(row_lo, __shfl_xor(row_lo, off, 32));
+      row_hi = fmaxf(row_hi, __shfl_xor(row_hi, off, 32));
+    }
+    if (lane == 0) {
+      smin[0] = row_lo;
+      smax[0] = row_hi;
+    }
+  }
+  __syncthreads();
+
+  row_lo = smin[0];
+  row_hi = smax[0];
+  float scale, inv_scale, zoff, base;
+  if (asym) {
+    const float range = row_hi - row_lo;
+    scale = (range > 0.0f) ? (range * (1.0f / 255.0f)) : 0.0f;
+    inv_scale = (range > 0.0f) ? (255.0f / range) : 0.0f;
+    zoff = -row_lo * inv_scale - 128.0f;
+    base = scale * 128.0f + row_lo;
+  } else {
+    const float amax = fmaxf(row_hi, -row_lo);
+    scale = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+    inv_scale = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    zoff = 0.0f;
+    base = 0.0f;
+  }
+  if (tid == 0) {
+    y_scale[m] = scale;
+    y_base[m] = base;
+  }
+
+  auto store_quant8 = [&](int h, const float vals[8]) {
+    uint32_t p0 = 0u, p1 = 0u;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const uint32_t q = static_cast<uint8_t>(static_cast<int8_t>(
+          max(-128, min(127, __float2int_rn(vals[j] * inv_scale + zoff)))));
+      p0 |= q << (j * 8);
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const uint32_t q = static_cast<uint8_t>(static_cast<int8_t>(
+          max(-128, min(127, __float2int_rn(vals[j + 4] * inv_scale + zoff)))));
+      p1 |= q << (j * 8);
+    }
+    *reinterpret_cast<uint2*>(o_tok + h * 128 + col) = make_uint2(p0, p1);
+  };
+
+  if constexpr (MAX_PASSES > 0) {
+#pragma unroll
+    for (int p = 0; p < MAX_PASSES; ++p) {
+      const int h = sub + p * num_subs;
+      if (h < HV) store_quant8(h, reg_y[p]);
+    }
+  } else {
+    const int passes = (HV + num_subs - 1) / num_subs;
+    for (int p = 0; p < passes; ++p) {
+      const int h = sub + p * num_subs;
+      float tmp[8];
+      compute_head(h, tmp);
+      if (h < HV) store_quant8(h, tmp);
+    }
+  }
+}
+
+#else
+
+template <int MAX_PASSES>
+__global__ void __launch_bounds__(256)
+    gdn_gated_rms_norm_quant_k(const _Float16*, const _Float16*,
+                               const _Float16*, const float*, int8_t*, float*,
+                               float*, int, int, int64_t, float, int, bool,
+                               bool) {}
+
+#endif
+
 }  // namespace gemm_w8a8_i8_rdna2
 }  // namespace vllm
 
@@ -2522,4 +2725,87 @@ at::Tensor se_prefill_w8a8_rdna2(
                            x_c.device(), row_gate);
   }
   return out;
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> gdn_gated_rms_norm_quant_rdna2(
+    const at::Tensor& x, const at::Tensor& z, const at::Tensor& weight,
+    double eps, int64_t act_is_sigmoid, bool asym,
+    const std::optional<at::Tensor>& shift) {
+  TORCH_CHECK(x.is_cuda() && z.is_cuda() && weight.is_cuda(),
+              "gdn_gated_rms_norm_quant_rdna2: CUDA/HIP tensors required");
+  TORCH_CHECK(x.dtype() == torch::kFloat16 && z.dtype() == torch::kFloat16 &&
+                  weight.dtype() == torch::kFloat16,
+              "gdn_gated_rms_norm_quant_rdna2: fp16 tensors required");
+  TORCH_CHECK(x.dim() == 3 && z.dim() == 3 && weight.dim() == 1,
+              "gdn_gated_rms_norm_quant_rdna2: x/z must be 3D [M, HV, V], "
+              "weight 1D [V]");
+  const int64_t M = x.size(0);
+  const int64_t HV = x.size(1);
+  const int64_t V = x.size(2);
+  TORCH_CHECK(V == 128 && z.size(0) == M && z.size(1) == HV && z.size(2) == V &&
+                  weight.size(0) == V,
+              "gdn_gated_rms_norm_quant_rdna2: require V==128 and matching "
+              "shapes");
+  TORCH_CHECK(x.is_contiguous() && weight.is_contiguous() && z.stride(2) == 1 &&
+                  z.stride(1) == V,
+              "gdn_gated_rms_norm_quant_rdna2: contiguous x/weight and "
+              "heads-contiguous z required");
+
+  const float* shift_ptr = nullptr;
+  at::Tensor shift_c;
+  if (shift.has_value() && shift->defined()) {
+    TORCH_CHECK(shift->dtype() == torch::kFloat32 && shift->numel() == HV * V,
+                "gdn_gated_rms_norm_quant_rdna2: shift must be fp32 [HV*V]");
+    shift_c = shift->contiguous();
+    shift_ptr = shift_c.data_ptr<float>();
+  }
+
+  c10::cuda::CUDAGuard device_guard(x.device());
+  hipStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+  at::Tensor y_i8 =
+      at::empty({M, HV * V}, x.options().dtype(torch::kInt8));
+  at::Tensor y_scale =
+      at::empty({M}, x.options().dtype(torch::kFloat32));
+  at::Tensor y_base =
+      at::empty({M}, x.options().dtype(torch::kFloat32));
+  if (M == 0 || HV == 0) return {y_i8, y_scale, y_base};
+
+  const int64_t z_tok_stride = z.stride(0);
+  const bool vec_z =
+      ((z_tok_stride & 7) == 0) && ((((uintptr_t)z.data_ptr()) & 15) == 0);
+
+  using namespace vllm::gemm_w8a8_i8_rdna2;
+  const _Float16* x_ptr = reinterpret_cast<const _Float16*>(x.data_ptr());
+  const _Float16* z_ptr = reinterpret_cast<const _Float16*>(z.data_ptr());
+  const _Float16* w_ptr = reinterpret_cast<const _Float16*>(weight.data_ptr());
+  if (HV <= 16) {
+    const unsigned nthr =
+        static_cast<unsigned>(((HV * 16 + 31) / 32) * 32);
+    gdn_gated_rms_norm_quant_k<1>
+        <<<dim3(static_cast<unsigned>(M)), dim3(nthr), 0, stream>>>(
+            x_ptr, z_ptr, w_ptr, shift_ptr, y_i8.data_ptr<int8_t>(),
+            y_scale.data_ptr<float>(), y_base.data_ptr<float>(),
+            static_cast<int>(M), static_cast<int>(HV), z_tok_stride,
+            static_cast<float>(eps), static_cast<int>(act_is_sigmoid), asym,
+            vec_z);
+  } else if (HV <= 64) {
+    gdn_gated_rms_norm_quant_k<4>
+        <<<dim3(static_cast<unsigned>(M)), dim3(256), 0, stream>>>(
+            x_ptr, z_ptr, w_ptr, shift_ptr, y_i8.data_ptr<int8_t>(),
+            y_scale.data_ptr<float>(), y_base.data_ptr<float>(),
+            static_cast<int>(M), static_cast<int>(HV), z_tok_stride,
+            static_cast<float>(eps), static_cast<int>(act_is_sigmoid), asym,
+            vec_z);
+  } else {
+    gdn_gated_rms_norm_quant_k<0>
+        <<<dim3(static_cast<unsigned>(M)), dim3(256), 0, stream>>>(
+            x_ptr, z_ptr, w_ptr, shift_ptr, y_i8.data_ptr<int8_t>(),
+            y_scale.data_ptr<float>(), y_base.data_ptr<float>(),
+            static_cast<int>(M), static_cast<int>(HV), z_tok_stride,
+            static_cast<float>(eps), static_cast<int>(act_is_sigmoid), asym,
+            vec_z);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return {y_i8, y_scale, y_base};
 }
