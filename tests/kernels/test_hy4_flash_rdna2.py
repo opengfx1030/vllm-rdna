@@ -482,6 +482,85 @@ def test_sparse_mla_fp16_rdna2(num_heads, sliding_window, num_actual, total_toke
     torch.testing.assert_close(out[:num_actual], ref[:num_actual], rtol=5e-3, atol=5e-3)
 
 
+@pytest.mark.parametrize("num_heads,sliding_window", [(16, 64), (8, 0)])
+def test_sparse_mla_fp16_prefill_multi_req_rdna2(num_heads, sliding_window):
+    """Exercise prefill (>64 tokens) multi-request boundaries and padded tail."""
+    torch.manual_seed(321 + num_heads + sliding_window)
+    block_size = 64
+    num_actual, total_tokens = 130, 144
+    num_blocks = 12
+    kv_cache = (
+        torch.randn(num_blocks, block_size, 576, device="cuda", dtype=torch.float16)
+        * 0.2
+    )
+    q_nope = (
+        torch.randn(total_tokens, num_heads, 512, device="cuda", dtype=torch.float16)
+        * 0.2
+    )
+    q_pe = (
+        torch.randn(total_tokens, num_heads, 64, device="cuda", dtype=torch.float16)
+        * 0.2
+    )
+    attn_sink = torch.randn(num_heads, device="cuda", dtype=torch.float32) * 0.4
+    sm_scale = (192 + 64) ** -0.5
+
+    # Requests straddle BQ=4 boundaries (35, 72, 130) + padded tail 130..144.
+    qsl = torch.tensor([0, 35, 72, 130], device="cuda", dtype=torch.int32)
+    seq_lens = torch.tensor([70, 95, 140], device="cuda", dtype=torch.int32)
+    block_table = torch.tensor(
+        [[2, 5, 0], [8, 1, 4], [10, 6, 3]], device="cuda", dtype=torch.int32
+    )
+    topk = None
+    if sliding_window == 0:
+        K = 96
+        topk = torch.full((total_tokens, K), -1, device="cuda", dtype=torch.int32)
+        for req in range(3):
+            s, e = qsl[req].item(), qsl[req + 1].item()
+            sl = seq_lens[req].item()
+            for t in range(s, e):
+                cand = torch.randperm(sl)[: min(64, sl)].sort()[0]
+                topk[t, : cand.numel()] = cand.int().cuda()
+
+    out = ops.sparse_mla_fp16_rdna2(
+        q_nope,
+        q_pe,
+        kv_cache,
+        block_table,
+        qsl,
+        seq_lens,
+        topk,
+        attn_sink,
+        sm_scale,
+        sliding_window,
+        num_actual,
+    )
+    assert (out[num_actual:] == 0).all()
+
+    ref = torch.zeros_like(out)
+    for req in range(3):
+        s, e = qsl[req].item(), qsl[req + 1].item()
+        sl = seq_lens[req].item()
+        for t in range(s, e):
+            if sliding_window > 0:
+                pos = sl - (e - s) + (t - s)
+                lo = max(0, pos - sliding_window + 1)
+                idx = torch.arange(lo, pos + 1, device="cuda", dtype=torch.long)
+            else:
+                assert topk is not None
+                row_tk = topk[t]
+                idx = row_tk[(row_tk >= 0) & (row_tk < sl)].long()
+            phys_b = block_table[req, idx // block_size].long()
+            phys_o = (idx % block_size).long()
+            kv = kv_cache[phys_b, phys_o].float()
+            q_full = torch.cat([q_nope[t].float(), q_pe[t].float()], dim=-1)
+            logits = (q_full @ kv.t()) * sm_scale
+            logits_sink = torch.cat([logits, attn_sink[:, None]], dim=-1)
+            probs = torch.softmax(logits_sink, dim=-1)[:, :-1]
+            ref[t] = (probs @ kv[:, :512]).to(torch.float16)
+
+    torch.testing.assert_close(out[:num_actual], ref[:num_actual], rtol=5e-3, atol=5e-3)
+
+
 def test_dfly_prepare_inputs_slots_and_reuse_indices_rdna2():
     from vllm import _custom_ops as ops
 
@@ -1143,6 +1222,74 @@ def test_hy4_linear_f32_rdna2_accuracy_and_batch_invariant():
         )
 
 
+@pytest.mark.parametrize("heads", [8, 16])
+def test_hy4_mla_bmm_f16_rdna2_accuracy_and_batch_invariant(heads):
+    from vllm import _custom_ops as ops
+    from vllm.platforms.rocm import on_gfx10x
+
+    if not on_gfx10x():
+        pytest.skip("Requires gfx10x target")
+
+    torch.manual_seed(2027 + heads)
+    max_m = 4096
+    q_full = torch.randn(max_m, heads, 256, device="cuda", dtype=torch.float16) * 0.25
+    w_uk_t = (
+        torch.randn(512, heads, 192, device="cuda", dtype=torch.float16) * 0.05
+    ).permute(1, 2, 0)  # [H, 192, 512], b.stride(1) == 1
+
+    o_in_all = torch.randn(max_m, heads, 512, device="cuda", dtype=torch.float16) * 0.25
+    w_uv = (
+        torch.randn(512, heads, 256, device="cuda", dtype=torch.float16) * 0.05
+    ).transpose(0, 1)  # [H, 512, 256], b.stride(2) == 1
+
+    ref_uk_out = torch.empty((max_m, heads, 512), device="cuda", dtype=torch.float16)
+    ref_uv_out = torch.empty((max_m, heads, 256), device="cuda", dtype=torch.float16)
+    ops.hy4_mla_bmm_f16_rdna2(
+        q_full[..., :192].transpose(0, 1), w_uk_t, ref_uk_out.transpose(0, 1)
+    )
+    ops.hy4_mla_bmm_f16_rdna2(
+        o_in_all.transpose(0, 1), w_uv, ref_uv_out.transpose(0, 1)
+    )
+
+    exp_uk = torch.bmm(
+        q_full[..., :192].transpose(0, 1).float(), w_uk_t.float()
+    ).transpose(0, 1)
+    exp_uv = torch.bmm(o_in_all.transpose(0, 1).float(), w_uv.float()).transpose(0, 1)
+    torch.testing.assert_close(ref_uk_out.float(), exp_uk, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(ref_uv_out.float(), exp_uv, rtol=1e-2, atol=1e-2)
+
+    for m in (1, 6, 16, 17, 64, 1374, 1709, 3083):
+        uk_m = torch.empty((m, heads, 512), device="cuda", dtype=torch.float16)
+        uv_m = torch.empty((m, heads, 256), device="cuda", dtype=torch.float16)
+        ops.hy4_mla_bmm_f16_rdna2(
+            q_full[:m, :, :192].transpose(0, 1), w_uk_t, uk_m.transpose(0, 1)
+        )
+        ops.hy4_mla_bmm_f16_rdna2(
+            o_in_all[:m].transpose(0, 1), w_uv, uv_m.transpose(0, 1)
+        )
+        assert torch.equal(uk_m, ref_uk_out[:m]), (
+            f"hy4_mla_bmm W_UK_T batch-diverged at heads={heads}, M={m}"
+        )
+        assert torch.equal(uv_m, ref_uv_out[:m]), (
+            f"hy4_mla_bmm W_UV batch-diverged at heads={heads}, M={m}"
+        )
+
+    uk_shift = torch.empty((1709, heads, 512), device="cuda", dtype=torch.float16)
+    uv_shift = torch.empty((1709, heads, 256), device="cuda", dtype=torch.float16)
+    ops.hy4_mla_bmm_f16_rdna2(
+        q_full[1374:3083, :, :192].clone().transpose(0, 1),
+        w_uk_t,
+        uk_shift.transpose(0, 1),
+    )
+    ops.hy4_mla_bmm_f16_rdna2(
+        o_in_all[1374:3083].clone().transpose(0, 1),
+        w_uv,
+        uv_shift.transpose(0, 1),
+    )
+    assert torch.equal(uk_shift, ref_uk_out[1374:3083])
+    assert torch.equal(uv_shift, ref_uv_out[1374:3083])
+
+
 def test_rdna_all_reduce_chunk_all_bit_exact():
     from vllm.distributed.device_communicators.rdna_all_reduce import (
         RdnaOneShotAllReduce,
@@ -1196,3 +1343,106 @@ def test_indexpool_logits_budget_bounds_expand_peak():
         chunk = max(1, budget // width_256k)
         assert chunk >= 1
         assert chunk * width_256k * 20 <= max(max_mb * 1024 * 1024, width_256k * 20)
+
+
+@pytest.mark.parametrize("batch_size", [16, 37, 64, 131])
+@pytest.mark.parametrize("page_size", [16, 64])
+@pytest.mark.parametrize("block_flat", [False, True])
+def test_indexpool_paged_mqa_prefill_q64_bit_exact(batch_size, page_size, block_flat):
+    torch.manual_seed(2028 + batch_size + page_size + int(block_flat))
+    max_model_len = 288 if page_size == 16 else 512
+    max_blocks = max_model_len // page_size
+    num_pages = max_blocks * 4
+    head_dim, num_heads = 128, 16
+
+    cache = torch.zeros(
+        (num_pages, page_size, 1, head_dim + 4), device="cuda", dtype=torch.uint8
+    )
+    kv_fp8 = (
+        torch.randn((num_pages, page_size, head_dim), device="cuda")
+        .clamp(-4.0, 4.0)
+        .to(torch.float8_e4m3fn)
+        .view(torch.uint8)
+    )
+    scales = (
+        torch.rand((num_pages, page_size), device="cuda", dtype=torch.float32) * 0.1
+        + 0.05
+    )
+    if block_flat:
+        flat_view = cache.view(num_pages, -1)
+        flat_view[:, : page_size * head_dim] = kv_fp8.reshape(num_pages, -1)
+        flat_view[:, page_size * head_dim : page_size * (head_dim + 4)] = scales.view(
+            torch.uint8
+        ).reshape(num_pages, -1)
+    else:
+        cache[:, :, 0, :head_dim] = kv_fp8
+        cache[:, :, 0, head_dim:] = scales.view(torch.uint8).view(
+            num_pages, page_size, 4
+        )
+
+    q_fp8 = (
+        torch.randn((batch_size, 1, num_heads, head_dim), device="cuda")
+        .clamp(-4.0, 4.0)
+        .to(torch.float8_e4m3fn)
+    )
+    weights = torch.randn((batch_size, num_heads), device="cuda", dtype=torch.float32)
+    bt = torch.empty((batch_size, max_blocks), device="cuda", dtype=torch.int32)
+    ctx_lens = torch.empty((batch_size,), device="cuda", dtype=torch.int32)
+
+    perm = torch.randperm(num_pages, device="cuda", dtype=torch.int32)
+    req_bts = [perm[k * max_blocks : (k + 1) * max_blocks] for k in range(4)]
+    for r in range(batch_size):
+        if r == 0:
+            bt[r] = req_bts[0]
+            ctx_lens[r] = 0
+        elif r < 14:
+            bt[r] = req_bts[0]
+            ctx_lens[r] = min(max_model_len, 23 + r * 3)
+        elif r < 60:
+            bt[r] = req_bts[1]
+            ctx_lens[r] = min(max_model_len, 70 + (r % 97))
+        elif r < 66:
+            bt[r] = req_bts[2]
+            ctx_lens[r] = min(max_model_len, 17 + (r % 53))
+        else:
+            bt[r] = req_bts[3]
+            ctx_lens[r] = max_model_len - (r % 19)
+
+    batched = torch.ops._rocm_C.paged_mqa_logits_decode_rdna2(
+        q_fp8, cache, weights, ctx_lens, bt, max_model_len, block_flat
+    )
+    refs = []
+    for r in range(batch_size):
+        ref_r = torch.ops._rocm_C.paged_mqa_logits_decode_rdna2(
+            q_fp8[r : r + 1],
+            cache,
+            weights[r : r + 1],
+            ctx_lens[r : r + 1],
+            bt[r : r + 1],
+            max_model_len,
+            block_flat,
+        )
+        refs.append(ref_r)
+    ref = torch.cat(refs, dim=0)
+    assert torch.equal(batched, ref), (
+        f"q64 diverged vs decode kernel for B={batch_size}, "
+        f"page={page_size}, flat={block_flat}"
+    )
+
+
+def test_rocm_rms_norm_batch_invariant():
+    """Verify _rocm_C.rms_norm is bit-identical across M < 256 and M >= 256."""
+    if not hasattr(torch.ops._rocm_C, "rms_norm"):
+        pytest.skip("Requires _rocm_C::rms_norm")
+    torch.manual_seed(17)
+    for hidden_size in (128, 512, 1024, 3072):
+        x = torch.randn(1024, hidden_size, device="cuda", dtype=torch.float16) * 0.5
+        w = torch.randn(hidden_size, device="cuda", dtype=torch.float16)
+        ref = torch.empty_like(x)
+        torch.ops._rocm_C.rms_norm(ref, x, w, 1e-6)
+        for m in (1, 6, 11, 86, 161, 255, 256, 344, 1024):
+            out = torch.empty_like(x[:m])
+            torch.ops._rocm_C.rms_norm(out, x[:m], w, 1e-6)
+            assert torch.equal(out, ref[:m]), (
+                f"_rocm_C.rms_norm diverged at H={hidden_size}, M={m}"
+            )

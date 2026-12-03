@@ -35,7 +35,9 @@ _GROUP_ALIASES: dict[str, str] = {
     "w2": "down",
 }
 _BLOCK_M_WIDE = 8
-_MAX_TOKENS_PER_CALL = 1024
+_MAX_TOKENS_PER_CALL = max(
+    64, int(os.environ.get("VLLM_HI2_MAX_TOKENS_PER_CALL", "1024") or 1024)
+)
 _WS_CHUNK_ELEMS = 256 * 1024
 
 

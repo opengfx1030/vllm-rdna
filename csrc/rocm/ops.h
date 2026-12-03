@@ -2054,6 +2054,8 @@ torch::Tensor sigmoid_gate_mul_rdna2(torch::Tensor const& x,
                                      torch::Tensor const& gate);
 torch::Tensor hy4_linear_f32_rdna2(torch::Tensor const& x,
                                    torch::Tensor const& weight);
+void hy4_mla_bmm_f16_rdna2(torch::Tensor const& a, torch::Tensor const& b,
+                           torch::Tensor& out);
 void gather_lookback_rdna2(torch::Tensor lookback, torch::Tensor idx_mapping,
                            torch::Tensor query_start_loc,
                            torch::Tensor positions, torch::Tensor all_token_ids,

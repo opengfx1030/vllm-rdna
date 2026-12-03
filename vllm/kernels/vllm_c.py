@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
+
 import torch
 from torch import Tensor
 
@@ -14,6 +16,32 @@ IS_ROCM = current_platform.is_rocm()
 """ROCm needs shape normalization before calling some vLLM C kernels."""
 GPGPU_DEVICE = CUDA_ALIKE or current_platform.is_xpu()
 
+# Opt-in ROCm fixed-block-dim RMSNorm for RDNA batch invariance across
+# M < 256 vs M >= 256 (avoids _C.rms_norm's M == 256 reduction-width switch).
+_RDNA_ROCM_RMS_NORM = IS_ROCM and os.environ.get("VLLM_RDNA_ROCM_RMS_NORM", "0") == "1"
+
+
+def _can_use_rocm_rms_norm(
+    op_name: str,
+    x: Tensor,
+    weight: Tensor | None,
+    residual: Tensor | None = None,
+) -> bool:
+    """Return True when the opt-in ROCm fixed-width RMSNorm op applies."""
+    return (
+        _RDNA_ROCM_RMS_NORM
+        and x.is_cuda
+        and x.numel() > 0
+        and x.dtype == torch.float16
+        and weight is not None
+        and weight.dim() == 1
+        and weight.dtype == torch.float16
+        and (residual is None or (residual.is_cuda and residual.dtype == torch.float16))
+        and hasattr(torch.ops, "_rocm_C")
+        and hasattr(torch.ops._rocm_C, op_name)
+    )
+
+
 rms_no_var_size = lambda x, weight, epsilon, variance_size=None: (
     variance_size is None and (weight is None or weight.dtype == x.dtype)
 )
@@ -27,6 +55,14 @@ def rms_norm(
     x: Tensor, weight: Tensor | None, epsilon: float, variance_size: int | None = None
 ) -> Tensor:
     assert variance_size is None
+    if _can_use_rocm_rms_norm("rms_norm", x, weight):
+        assert weight is not None
+        original_shape = x.shape
+        x_2d = x.reshape(-1, original_shape[-1]).contiguous()
+        output = torch.empty(x_2d.shape, device=x_2d.device, dtype=x_2d.dtype)
+        torch.ops._rocm_C.rms_norm(output, x_2d, weight.contiguous(), epsilon)
+        return output.reshape(original_shape)
+
     # ROCm's vLLM C RMSNorm kernel operates on contiguous 2D tensors.
     # Higher-rank callers still normalize over the last dimension, so flatten
     # all leading dims. reshape handles strided views from q/k/v splits.
@@ -71,6 +107,14 @@ def fused_add_rms_norm(
         )
         x.copy_(output)
         x_residual.copy_(residual)
+        return x, x_residual
+
+    if _can_use_rocm_rms_norm("fused_add_rms_norm", x, weight, x_residual):
+        assert weight is not None
+        original_shape = x.shape
+        x_2d = x.view(-1, original_shape[-1])
+        r_2d = x_residual.view(-1, original_shape[-1])
+        torch.ops._rocm_C.fused_add_rms_norm(x_2d, r_2d, weight.contiguous(), epsilon)
         return x, x_residual
 
     # ROCm's vLLM C RMSNorm kernel operates on contiguous 2D tensors.
