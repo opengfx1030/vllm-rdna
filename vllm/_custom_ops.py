@@ -2443,6 +2443,43 @@ def fitq_moe_unrot_reduce_rdna2(
     )
 
 
+def fitq_map_eids_rdna2(
+    topk_ids: torch.Tensor,
+    expert_map: torch.Tensor,
+    out_local_eids: torch.Tensor,
+) -> None:
+    """Map global topk expert IDs to local EP IDs on GPU in one launch."""
+    torch.ops._rocm_C.fitq_map_eids_rdna2(topk_ids, expert_map, out_local_eids)
+
+
+def fitq_moe_decode_splitk_a8_rdna2(
+    x_i8: torch.Tensor,
+    x_sc: torch.Tensor,
+    x_sum: torch.Tensor,
+    x_src_div: int,
+    local_eids: torch.Tensor,
+    w: dict[str, Any],
+    n: int,
+    k: int,
+    out: torch.Tensor,
+) -> None:
+    """Direct-pair Split-K=4 FITQ A8 sdot4 decode GEMM (no moe_align)."""
+    torch.ops._rocm_C.fitq_moe_decode_splitk_a8_rdna2(
+        x_i8,
+        x_sc,
+        x_sum,
+        x_src_div,
+        local_eids,
+        w["streams"],
+        w["expert_off"],
+        w["expert_code"],
+        w["eff_scale"],
+        out,
+        n,
+        k,
+    )
+
+
 if hasattr(torch.ops, "_rocm_C"):
     for _fitq_op in (
         "fitq_decode_tiles_rdna2",
@@ -2452,6 +2489,8 @@ if hasattr(torch.ops, "_rocm_C"):
         "fitq_moe_gemm_a8_rdna2",
         "fitq_moe_prefill_a8_rdna2",
         "fitq_moe_unrot_reduce_rdna2",
+        "fitq_map_eids_rdna2",
+        "fitq_moe_decode_splitk_a8_rdna2",
     ):
         if hasattr(torch.ops._rocm_C, _fitq_op):
 

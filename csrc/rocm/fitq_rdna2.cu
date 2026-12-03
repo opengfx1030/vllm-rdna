@@ -55,13 +55,20 @@ enum FitqCodeId {
 
 constexpr int kWave = 32;
 constexpr int kDecodeThreads = 64;  // 2 Wave32 = 4 row-tiles = 64 rows/CTA
+constexpr int kDecodeSplitK = 4;    // 4 half-waves across K per 16-row N-tile
 constexpr int kPrefillBM = 32;
-constexpr int kPrefillBN = 64;       // 4 row-tiles of 16
-constexpr int kPrefillBK = 64;       // 4 K-tiles of 16
-constexpr int kPrefillThreads = 64;  // 2 Wave32
+constexpr int kPrefillBN = 128;       // 8 row-tiles of 16 (4 Wave32s)
+constexpr int kPrefillBK = 128;       // 8 K-tiles of 16
+constexpr int kPrefillThreads = 128;  // 4 Wave32
 constexpr int kXformThreads = 256;
 constexpr int kXformWaves = kXformThreads / kWave;
 constexpr int kMaxBlockF = 4096;
+
+  #define FITQ_LAUNCH(...)             \
+    do {                               \
+      hipLaunchKernelGGL(__VA_ARGS__); \
+      C10_CUDA_KERNEL_LAUNCH_CHECK();  \
+    } while (0)
 
 typedef _Float16 v2h __attribute__((ext_vector_type(2)));
 
@@ -236,17 +243,48 @@ __device__ __forceinline__ uint32_t fitq_coarse_phase(uint32_t x, int phase) {
   return c;
 }
 
+// Precomputed per-lane decode plan (loop-invariant in r and half_base):
+//   * Fast 1-shfl path (t2, t4, t5, t6: Wc=16, kSc=8, L=32): only wc[prev]
+//     needs __shfl; p=0..2 extract via v_alignbit_b32 and p=3 uses wc0.
+//   * General path (t2p5, t3, t3p5): 3 consecutive words j0..j0+2 fetched once
+//     and selected with v_alignbit_b32 with zero % Bc inside the K-loop.
+struct FitqLanePlan {
+  int prev_lane;
+  int j_idx[3];
+  int lane_idx[3];
+  uint8_t hi_sel[4];
+  uint8_t lo_sel[4];
+  uint8_t rshift[4];
+};
+
 template <int CODE_ID>
-__device__ __forceinline__ uint32_t shfl_wc(uint32_t wc0, uint32_t wc1,
-                                            int half_base, int j) {
-  constexpr int Wc = FitqCodeMeta<CODE_ID>::Wc;
-  if constexpr (Wc <= 16) {
-    return __shfl(wc0, half_base | j, kWave);
+__device__ __forceinline__ FitqLanePlan make_lane_plan(int r, int half_base) {
+  using M = FitqCodeMeta<CODE_ID>;
+  FitqLanePlan plan{};
+  if constexpr (M::Wc == 16 && M::kSc == 8 && M::L == 32) {
+    plan.prev_lane = half_base | ((r + 15) & 15);
   } else {
-    const uint32_t a = __shfl(wc0, half_base | (j & 15), kWave);
-    const uint32_t b = __shfl(wc1, half_base | (j & 15), kWave);
-    return (j < 16) ? a : b;
+    constexpr int Bc = 32 * M::Wc;
+    const int j0 = (((4 * r + 1) * M::kSc + Bc - M::L) % Bc) >> 5;
+  #pragma unroll
+    for (int k = 0; k < 3; ++k) {
+      const int jk = (j0 + k >= M::Wc) ? (j0 + k - M::Wc) : (j0 + k);
+      plan.j_idx[k] = jk;
+      plan.lane_idx[k] = half_base | (jk & 15);
+    }
+  #pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      const int t = 4 * r + p;
+      const int s0 = ((t + 1) * M::kSc + Bc - M::L) % Bc;
+      const int jp = s0 >> 5;
+      const int off = s0 & 31;
+      const int diff = (jp >= j0) ? (jp - j0) : (jp + M::Wc - j0);
+      plan.hi_sel[p] = static_cast<uint8_t>(diff);
+      plan.lo_sel[p] = static_cast<uint8_t>((off == 0) ? diff : (diff + 1));
+      plan.rshift[p] = static_cast<uint8_t>((off == 0) ? 0 : (32 - off));
+    }
   }
+  return plan;
 }
 
 __device__ __forceinline__ uint32_t shfl_wf5(uint32_t wf0, uint32_t wf1,
@@ -256,13 +294,14 @@ __device__ __forceinline__ uint32_t shfl_wf5(uint32_t wf0, uint32_t wf1,
   return (idx < 16) ? a : b;
 }
 
-// Cooperative 16-lane decode of one 16x16 FITQ tile.
+// Cooperative 16-lane decode of one 16x16 FITQ tile using a precomputed plan.
 // r = lane & 15 selects row r of the 16x16 tile; half_base = lane & 16.
 // Outputs q[0..3] = 16 bytes (uint8 if RAW_U8=true, else sdot4-ready int8).
 template <int CODE_ID, bool RAW_U8>
-__device__ __forceinline__ void decode_fitq_tile_row(
-    const uint32_t* __restrict__ tile_ptr, int r, int half_base, uint32_t& q0,
-    uint32_t& q1, uint32_t& q2, uint32_t& q3) {
+__device__ __forceinline__ void decode_fitq_tile_row_planned(
+    const uint32_t* __restrict__ tile_ptr, int r, int half_base,
+    const FitqLanePlan& plan, uint32_t& q0, uint32_t& q1, uint32_t& q2,
+    uint32_t& q3) {
   using M = FitqCodeMeta<CODE_ID>;
   const uint32_t wc0 = (r < M::Wc) ? tile_ptr[r] : 0u;
   uint32_t wc1 = 0u;
@@ -286,20 +325,44 @@ __device__ __forceinline__ void decode_fitq_tile_row(
     wf_b = u.y;
   }
 
-  constexpr int Bc = 32 * M::Wc;
-  uint32_t out[4];
+  uint32_t raw_arr[4];
+  if constexpr (M::Wc == 16 && M::kSc == 8 && M::L == 32) {
+    const uint32_t wc_prev = __shfl(wc0, plan.prev_lane, kWave);
+    raw_arr[0] = __builtin_amdgcn_alignbit(wc_prev, wc0, 24);
+    raw_arr[1] = __builtin_amdgcn_alignbit(wc_prev, wc0, 16);
+    raw_arr[2] = __builtin_amdgcn_alignbit(wc_prev, wc0, 8);
+    raw_arr[3] = wc0;
+  } else {
+    uint32_t w0, w1, w2;
+    if constexpr (M::Wc <= 16) {
+      w0 = __shfl(wc0, plan.lane_idx[0], kWave);
+      w1 = __shfl(wc0, plan.lane_idx[1], kWave);
+      w2 = __shfl(wc0, plan.lane_idx[2], kWave);
+    } else {
+      const uint32_t a0 = __shfl(wc0, plan.lane_idx[0], kWave);
+      const uint32_t b0 = __shfl(wc1, plan.lane_idx[0], kWave);
+      w0 = (plan.j_idx[0] < 16) ? a0 : b0;
+      const uint32_t a1 = __shfl(wc0, plan.lane_idx[1], kWave);
+      const uint32_t b1 = __shfl(wc1, plan.lane_idx[1], kWave);
+      w1 = (plan.j_idx[1] < 16) ? a1 : b1;
+      const uint32_t a2 = __shfl(wc0, plan.lane_idx[2], kWave);
+      const uint32_t b2 = __shfl(wc1, plan.lane_idx[2], kWave);
+      w2 = (plan.j_idx[2] < 16) ? a2 : b2;
+    }
+  #pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      const uint8_t hs = plan.hi_sel[p];
+      const uint8_t ls = plan.lo_sel[p];
+      const uint32_t wh = (hs == 0) ? w0 : ((hs == 1) ? w1 : w2);
+      const uint32_t wl = (ls == 0) ? w0 : ((ls == 1) ? w1 : w2);
+      raw_arr[p] = __builtin_amdgcn_alignbit(wh, wl, plan.rshift[p]);
+    }
+  }
 
+  uint32_t out[4];
   #pragma unroll
   for (int p = 0; p < 4; ++p) {
-    const int t = 4 * r + p;
-    const int s0 = ((t + 1) * M::kSc + Bc - M::L) % Bc;
-    const int j = s0 >> 5;
-    const int off = s0 & 31;
-    const int j1 = (j + 1 == M::Wc) ? 0 : (j + 1);
-    const uint32_t w_hi = shfl_wc<CODE_ID>(wc0, wc1, half_base, j);
-    const uint32_t w_lo = shfl_wc<CODE_ID>(wc0, wc1, half_base, j1);
-    const uint32_t raw32 =
-        (off == 0) ? w_hi : ((w_hi << off) | (w_lo >> (32 - off)));
+    const uint32_t raw32 = raw_arr[p];
     const uint32_t state = (M::L == 24) ? (raw32 >> 8) : raw32;
 
     uint32_t res;
@@ -368,9 +431,10 @@ __global__ void __launch_bounds__(64)
   if (tile >= num_tiles) return;
 
   constexpr int W = FitqCodeMeta<CODE_ID>::W;
+  const FitqLanePlan plan = make_lane_plan<CODE_ID>(r, half_base);
   uint32_t q0, q1, q2, q3;
-  decode_fitq_tile_row<CODE_ID, true>(streams + tile * W, r, half_base, q0, q1,
-                                      q2, q3);
+  decode_fitq_tile_row_planned<CODE_ID, true>(streams + tile * W, r, half_base,
+                                              plan, q0, q1, q2, q3);
   uint4 packed = make_uint4(q0, q1, q2, q3);
   *reinterpret_cast<uint4*>(out_u8 + (tile * 16 + r) * 16) = packed;
 }
@@ -811,13 +875,14 @@ __device__ __forceinline__ void fitq_gemm_a8_loop(
     const int rt, const int r, const int half_base,
     const int8_t* __restrict__ const xap[BM], int32_t acc[BM]) {
   using M = FitqCodeMeta<CODE_ID>;
+  const FitqLanePlan plan = make_lane_plan<CODE_ID>(r, half_base);
   const uint32_t* __restrict__ row_tiles =
       tile_base + (static_cast<int64_t>(rt) * nt_k) * M::W;
 
   for (int kt = 0; kt < nt_k; ++kt) {
     uint32_t q0, q1, q2, q3;
-    decode_fitq_tile_row<CODE_ID, false>(row_tiles + kt * M::W, r, half_base,
-                                         q0, q1, q2, q3);
+    decode_fitq_tile_row_planned<CODE_ID, false>(
+        row_tiles + kt * M::W, r, half_base, plan, q0, q1, q2, q3);
   #pragma unroll
     for (int m = 0; m < BM; ++m) {
       if (xap[m] != nullptr) {
@@ -945,33 +1010,206 @@ __global__ void __launch_bounds__(kDecodeThreads) fitq_moe_gemm_a8_kernel(
 }
 
 // ---------------------------------------------------------------------------
-// 6. Stage 2 & 4 Prefill GEMM (tiled LDS A [32][64], 4 K-tiles per chunk)
+// 5b. Direct-Pair Split-K Decode & Fast local_eids Map (bypasses moe_align)
+// ---------------------------------------------------------------------------
+template <typename IdT>
+__global__ void __launch_bounds__(256)
+    fitq_map_eids_kernel(const IdT* __restrict__ topk_ids,
+                         const int32_t* __restrict__ expert_map,
+                         int32_t* __restrict__ out_local_eids, const int pairs,
+                         const int global_num_experts) {
+  const int p =
+      static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+  if (p >= pairs) return;
+  const int64_t g = static_cast<int64_t>(topk_ids[p]);
+  int32_t le = -1;
+  if (g >= 0 && g < global_num_experts) {
+    le = (expert_map != nullptr) ? expert_map[g] : static_cast<int32_t>(g);
+  }
+  out_local_eids[p] = le;
+}
+
+template <int SPLIT_K, int CODE_ID>
+__device__ __forceinline__ void fitq_gemm_splitk_loop(
+    const uint32_t* __restrict__ tile_base, const int nt_k, const int rt,
+    const int ks, const int r, const int half_base,
+    const int8_t* __restrict__ xap, int32_t& acc) {
+  using M = FitqCodeMeta<CODE_ID>;
+  const FitqLanePlan plan = make_lane_plan<CODE_ID>(r, half_base);
+  const uint32_t* __restrict__ row_tiles =
+      tile_base + (static_cast<int64_t>(rt) * nt_k) * M::W;
+
+  for (int kt = ks; kt < nt_k; kt += SPLIT_K) {
+    uint32_t q0, q1, q2, q3;
+    decode_fitq_tile_row_planned<CODE_ID, false>(
+        row_tiles + kt * M::W, r, half_base, plan, q0, q1, q2, q3);
+    const uint4 a = reinterpret_cast<const uint4*>(xap)[kt];
+    acc = sdot4_acc(q0, a.x, acc);
+    acc = sdot4_acc(q1, a.y, acc);
+    acc = sdot4_acc(q2, a.z, acc);
+    acc = sdot4_acc(q3, a.w, acc);
+  }
+}
+
+template <int SPLIT_K>
+__global__ void __launch_bounds__(64) fitq_moe_decode_splitk_a8_kernel(
+    const int8_t* __restrict__ x_i8, const float* __restrict__ x_sc,
+    const int32_t* __restrict__ x_sum, const int x_src_div,
+    const int32_t* __restrict__ local_eids,
+    const uint32_t* __restrict__ streams,
+    const int64_t* __restrict__ expert_off,
+    const int32_t* __restrict__ expert_code,
+    const float* __restrict__ eff_scale, __half* __restrict__ out,
+    const int pairs, const int local_num_experts, const int N, const int K) {
+  const int p = blockIdx.x;
+  const int rt = blockIdx.y;
+  if (p >= pairs || rt >= (N >> 4)) return;
+
+  const int tid = threadIdx.x;
+  const int ks = tid >> 4;
+  const int r = tid & 15;
+  const int half_base = tid & 16;
+  const int row = rt * 16 + r;
+
+  const int e = local_eids[p];
+  if (e < 0 || e >= local_num_experts) {
+    if (ks == 0 && row < N) {
+      out[static_cast<int64_t>(p) * N + row] = __float2half(0.0f);
+    }
+    return;
+  }
+
+  const int xid = p / x_src_div;
+  const int8_t* __restrict__ xap = x_i8 + static_cast<int64_t>(xid) * K;
+  const int nt_k = K >> 4;
+  const uint32_t* __restrict__ tile_base = streams + expert_off[e];
+  const int code = expert_code[e];
+
+  int32_t acc = 0;
+  float shift_c = 0.0f;
+  switch (code) {
+    case kCodeT2:
+      fitq_gemm_splitk_loop<SPLIT_K, kCodeT2>(tile_base, nt_k, rt, ks, r,
+                                              half_base, xap, acc);
+      shift_c = FitqCodeMeta<kCodeT2>::shiftC;
+      break;
+    case kCodeT2P5:
+      fitq_gemm_splitk_loop<SPLIT_K, kCodeT2P5>(tile_base, nt_k, rt, ks, r,
+                                                half_base, xap, acc);
+      shift_c = FitqCodeMeta<kCodeT2P5>::shiftC;
+      break;
+    case kCodeT3:
+      fitq_gemm_splitk_loop<SPLIT_K, kCodeT3>(tile_base, nt_k, rt, ks, r,
+                                              half_base, xap, acc);
+      shift_c = FitqCodeMeta<kCodeT3>::shiftC;
+      break;
+    case kCodeT3P5:
+      fitq_gemm_splitk_loop<SPLIT_K, kCodeT3P5>(tile_base, nt_k, rt, ks, r,
+                                                half_base, xap, acc);
+      shift_c = FitqCodeMeta<kCodeT3P5>::shiftC;
+      break;
+    case kCodeT4:
+      fitq_gemm_splitk_loop<SPLIT_K, kCodeT4>(tile_base, nt_k, rt, ks, r,
+                                              half_base, xap, acc);
+      shift_c = FitqCodeMeta<kCodeT4>::shiftC;
+      break;
+    case kCodeT5:
+      fitq_gemm_splitk_loop<SPLIT_K, kCodeT5>(tile_base, nt_k, rt, ks, r,
+                                              half_base, xap, acc);
+      shift_c = FitqCodeMeta<kCodeT5>::shiftC;
+      break;
+    case kCodeT6:
+      fitq_gemm_splitk_loop<SPLIT_K, kCodeT6>(tile_base, nt_k, rt, ks, r,
+                                              half_base, xap, acc);
+      shift_c = FitqCodeMeta<kCodeT6>::shiftC;
+      break;
+    default:
+      break;
+  }
+
+  __shared__ int32_t sh_red[SPLIT_K][16];
+  sh_red[ks][r] = acc;
+  __syncthreads();
+
+  if (ks == 0 && row < N) {
+    int32_t total = sh_red[0][r];
+  #pragma unroll
+    for (int s = 1; s < SPLIT_K; ++s) {
+      total += sh_red[s][r];
+    }
+    const float es = eff_scale[static_cast<int64_t>(e) * N + row];
+    const float val =
+        (static_cast<float>(total) + shift_c * static_cast<float>(x_sum[xid])) *
+        (x_sc[xid] * es);
+    out[static_cast<int64_t>(p) * N + row] = __float2half_rn(val);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Stage 2 & 4 Prefill GEMM (tiled LDS A [32][128], BN=128, BK=128, 4 waves)
 // ---------------------------------------------------------------------------
 template <int CODE_ID>
-__device__ __forceinline__ void fitq_prefill_tile_chunk(
-    const uint32_t* __restrict__ tile_base, const int nt_k, const int rt,
-    const int ktile0, const int r, const int half_base,
-    const int8_t (*lds_a)[kPrefillBK], const int nrows,
-    int32_t acc[kPrefillBM]) {
+__device__ __forceinline__ void fitq_prefill_run_code(
+    const int8_t* __restrict__ x_i8, const int32_t* __restrict__ sh_xrow,
+    int8_t (*lds_a)[kPrefillBK], const uint32_t* __restrict__ tile_base,
+    const int tid, const int r, const int half_base, const int rt,
+    const int nrows, const int nrg, const bool active, const int K,
+    const int nt_k, int32_t acc[kPrefillBM]) {
   using M = FitqCodeMeta<CODE_ID>;
-  const uint32_t* __restrict__ rt_ptr =
-      tile_base + (static_cast<int64_t>(rt) * nt_k + ktile0) * M::W;
+  const FitqLanePlan plan = make_lane_plan<CODE_ID>(r, half_base);
+  constexpr int kCPR = kPrefillBK / 16;                       // 8 uint4s/row
+  constexpr int kNS = (kPrefillBM * kCPR) / kPrefillThreads;  // 2 per thread
+  const int nchunks = (K + kPrefillBK - 1) / kPrefillBK;
+  const uint32_t* __restrict__ row_tiles =
+      tile_base + static_cast<int64_t>(rt) * nt_k * M::W;
 
+  for (int ck = 0; ck < nchunks; ++ck) {
+    const int64_t k0 = static_cast<int64_t>(ck) * kPrefillBK;
   #pragma unroll
-  for (int ksub = 0; ksub < 4; ++ksub) {
-    uint32_t q0, q1, q2, q3;
-    decode_fitq_tile_row<CODE_ID, false>(rt_ptr + ksub * M::W, r, half_base, q0,
-                                         q1, q2, q3);
-    const int a_off = ksub * 16;
-    for (int m = 0; m < nrows; ++m) {
-      const uint4 a = *reinterpret_cast<const uint4*>(&lds_a[m][a_off]);
-      int32_t c = acc[m];
-      c = sdot4_acc(q0, a.x, c);
-      c = sdot4_acc(q1, a.y, c);
-      c = sdot4_acc(q2, a.z, c);
-      c = sdot4_acc(q3, a.w, c);
-      acc[m] = c;
+    for (int i = 0; i < kNS; ++i) {
+      const int idx = tid + i * kPrefillThreads;
+      const int rr = idx / kCPR;
+      const int ch = idx - rr * kCPR;
+      const int xrow = sh_xrow[rr];
+      const int64_t kcol = k0 + ch * 16;
+      uint4 v = make_uint4(0u, 0u, 0u, 0u);
+      if (xrow >= 0 && rr < nrows && kcol < K) {
+        v = *reinterpret_cast<const uint4*>(
+            x_i8 + static_cast<int64_t>(xrow) * K + kcol);
+      }
+      *reinterpret_cast<uint4*>(&lds_a[rr][ch * 16]) = v;
     }
+    __syncthreads();
+
+    if (active) {
+      const int ktile0 = ck * 8;
+      const int k_tiles = min(8, nt_k - ktile0);
+      const uint32_t* __restrict__ rt_ptr = row_tiles + ktile0 * M::W;
+  #pragma unroll 1
+      for (int ksub = 0; ksub < k_tiles; ++ksub) {
+        uint32_t q0, q1, q2, q3;
+        decode_fitq_tile_row_planned<CODE_ID, false>(
+            rt_ptr + ksub * M::W, r, half_base, plan, q0, q1, q2, q3);
+        const int a_off = ksub * 16;
+        for (int rg = 0; rg < nrg; ++rg) {
+          const int m0 = rg * 8;
+  #pragma unroll
+          for (int mm = 0; mm < 8; ++mm) {
+            const int m = m0 + mm;
+            if (m < nrows) {
+              const uint4 a = *reinterpret_cast<const uint4*>(&lds_a[m][a_off]);
+              int32_t c = acc[m];
+              c = sdot4_acc(q0, a.x, c);
+              c = sdot4_acc(q1, a.y, c);
+              c = sdot4_acc(q2, a.z, c);
+              c = sdot4_acc(q3, a.w, c);
+              acc[m] = c;
+            }
+          }
+        }
+      }
+    }
+    __syncthreads();
   }
 }
 
@@ -984,8 +1222,6 @@ __global__ void __launch_bounds__(kPrefillThreads) fitq_prefill_a8_kernel(
     const int32_t* __restrict__ expert_code,
     const float* __restrict__ eff_scale, __half* __restrict__ out,
     const int pairs, const int local_num_experts, const int N, const int K) {
-  constexpr int kCPR = kPrefillBK / 16;  // 4 uint4s per row
-  constexpr int kNS = (kPrefillBM * kCPR) / kPrefillThreads;  // 2 per thread
   __shared__ __attribute__((aligned(16))) int8_t lds_a[kPrefillBM][kPrefillBK];
   __shared__ int sh_id[kPrefillBM];
   __shared__ int sh_xrow[kPrefillBM];
@@ -1009,12 +1245,13 @@ __global__ void __launch_bounds__(kPrefillThreads) fitq_prefill_a8_kernel(
   __syncthreads();
 
   const int nrows = min(kPrefillBM, ci.z);
+  const int nrg = __builtin_amdgcn_readfirstlane((nrows + 7) >> 3);
   const int nt_n = N >> 4;
   const int nt_k = K >> 4;
   const int half_id = tid >> 4;
   const int r = tid & 15;
   const int half_base = tid & 16;
-  const int rt = static_cast<int>(blockIdx.y) * 4 + half_id;
+  const int rt = static_cast<int>(blockIdx.y) * 8 + half_id;
   const int row = static_cast<int>(blockIdx.y) * kPrefillBN + tid;
   const bool active = (rt < nt_n && row < N);
 
@@ -1025,99 +1262,71 @@ __global__ void __launch_bounds__(kPrefillThreads) fitq_prefill_a8_kernel(
   #pragma unroll
   for (int m = 0; m < kPrefillBM; ++m) acc[m] = 0;
 
-  const int nchunks = K / kPrefillBK;
-  for (int ck = 0; ck < nchunks; ++ck) {
-    const int64_t k0 = static_cast<int64_t>(ck) * kPrefillBK;
-  #pragma unroll
-    for (int i = 0; i < kNS; ++i) {
-      const int idx = tid + i * kPrefillThreads;
-      const int rr = idx / kCPR;
-      const int ch = idx - rr * kCPR;
-      const int xrow = sh_xrow[rr];
-      uint4 v = make_uint4(0u, 0u, 0u, 0u);
-      if (xrow >= 0 && rr < nrows) {
-        v = *reinterpret_cast<const uint4*>(
-            x_i8 + static_cast<int64_t>(xrow) * K + k0 + ch * 16);
-      }
-      *reinterpret_cast<uint4*>(&lds_a[rr][ch * 16]) = v;
-    }
-    __syncthreads();
-
-    if (active) {
-      const int ktile0 = ck * 4;
-      switch (code) {
-        case kCodeT2:
-          fitq_prefill_tile_chunk<kCodeT2>(tile_base, nt_k, rt, ktile0, r,
-                                           half_base, lds_a, nrows, acc);
-          break;
-        case kCodeT2P5:
-          fitq_prefill_tile_chunk<kCodeT2P5>(tile_base, nt_k, rt, ktile0, r,
-                                             half_base, lds_a, nrows, acc);
-          break;
-        case kCodeT3:
-          fitq_prefill_tile_chunk<kCodeT3>(tile_base, nt_k, rt, ktile0, r,
-                                           half_base, lds_a, nrows, acc);
-          break;
-        case kCodeT3P5:
-          fitq_prefill_tile_chunk<kCodeT3P5>(tile_base, nt_k, rt, ktile0, r,
-                                             half_base, lds_a, nrows, acc);
-          break;
-        case kCodeT4:
-          fitq_prefill_tile_chunk<kCodeT4>(tile_base, nt_k, rt, ktile0, r,
-                                           half_base, lds_a, nrows, acc);
-          break;
-        case kCodeT5:
-          fitq_prefill_tile_chunk<kCodeT5>(tile_base, nt_k, rt, ktile0, r,
-                                           half_base, lds_a, nrows, acc);
-          break;
-        case kCodeT6:
-          fitq_prefill_tile_chunk<kCodeT6>(tile_base, nt_k, rt, ktile0, r,
-                                           half_base, lds_a, nrows, acc);
-          break;
-        default:
-          break;
-      }
-    }
-    __syncthreads();
-  }
-
-  if (!active) return;
-
   float shift_c = 0.0f;
   switch (code) {
     case kCodeT2:
+      fitq_prefill_run_code<kCodeT2>(x_i8, sh_xrow, lds_a, tile_base, tid, r,
+                                     half_base, rt, nrows, nrg, active, K, nt_k,
+                                     acc);
       shift_c = FitqCodeMeta<kCodeT2>::shiftC;
       break;
     case kCodeT2P5:
+      fitq_prefill_run_code<kCodeT2P5>(x_i8, sh_xrow, lds_a, tile_base, tid, r,
+                                       half_base, rt, nrows, nrg, active, K,
+                                       nt_k, acc);
       shift_c = FitqCodeMeta<kCodeT2P5>::shiftC;
       break;
     case kCodeT3:
+      fitq_prefill_run_code<kCodeT3>(x_i8, sh_xrow, lds_a, tile_base, tid, r,
+                                     half_base, rt, nrows, nrg, active, K, nt_k,
+                                     acc);
       shift_c = FitqCodeMeta<kCodeT3>::shiftC;
       break;
     case kCodeT3P5:
+      fitq_prefill_run_code<kCodeT3P5>(x_i8, sh_xrow, lds_a, tile_base, tid, r,
+                                       half_base, rt, nrows, nrg, active, K,
+                                       nt_k, acc);
       shift_c = FitqCodeMeta<kCodeT3P5>::shiftC;
       break;
     case kCodeT4:
+      fitq_prefill_run_code<kCodeT4>(x_i8, sh_xrow, lds_a, tile_base, tid, r,
+                                     half_base, rt, nrows, nrg, active, K, nt_k,
+                                     acc);
       shift_c = FitqCodeMeta<kCodeT4>::shiftC;
       break;
     case kCodeT5:
+      fitq_prefill_run_code<kCodeT5>(x_i8, sh_xrow, lds_a, tile_base, tid, r,
+                                     half_base, rt, nrows, nrg, active, K, nt_k,
+                                     acc);
       shift_c = FitqCodeMeta<kCodeT5>::shiftC;
       break;
     case kCodeT6:
+      fitq_prefill_run_code<kCodeT6>(x_i8, sh_xrow, lds_a, tile_base, tid, r,
+                                     half_base, rt, nrows, nrg, active, K, nt_k,
+                                     acc);
       shift_c = FitqCodeMeta<kCodeT6>::shiftC;
       break;
     default:
       break;
   }
 
+  if (!active) return;
+
   const float es = eff_scale[static_cast<int64_t>(e) * N + row];
-  for (int m = 0; m < nrows; ++m) {
-    const int pid = sh_id[m];
-    if (pid >= 0) {
-      const float val = (static_cast<float>(acc[m]) +
-                         shift_c * static_cast<float>(sh_xsum[m])) *
-                        (sh_xsc[m] * es);
-      out[static_cast<int64_t>(pid) * N + row] = __float2half_rn(val);
+  for (int rg = 0; rg < nrg; ++rg) {
+    const int m0 = rg * 8;
+  #pragma unroll
+    for (int mm = 0; mm < 8; ++mm) {
+      const int m = m0 + mm;
+      if (m < nrows) {
+        const int pid = sh_id[m];
+        if (pid >= 0) {
+          const float val = (static_cast<float>(acc[m]) +
+                             shift_c * static_cast<float>(sh_xsum[m])) *
+                            (sh_xsc[m] * es);
+          out[static_cast<int64_t>(pid) * N + row] = __float2half_rn(val);
+        }
+      }
     }
   }
 }
@@ -1240,37 +1449,36 @@ void fitq_decode_tiles_rdna2(torch::Tensor streams, int64_t code_id,
   auto* op = out_u8.data_ptr<uint8_t>();
   switch (code_id) {
     case kCodeT2:
-      hipLaunchKernelGGL((fitq_decode_tiles_kernel<kCodeT2>), grid, block, 0,
-                         stream, sp, op, num_tiles);
+      FITQ_LAUNCH((fitq_decode_tiles_kernel<kCodeT2>), grid, block, 0, stream,
+                  sp, op, num_tiles);
       break;
     case kCodeT2P5:
-      hipLaunchKernelGGL((fitq_decode_tiles_kernel<kCodeT2P5>), grid, block, 0,
-                         stream, sp, op, num_tiles);
+      FITQ_LAUNCH((fitq_decode_tiles_kernel<kCodeT2P5>), grid, block, 0, stream,
+                  sp, op, num_tiles);
       break;
     case kCodeT3:
-      hipLaunchKernelGGL((fitq_decode_tiles_kernel<kCodeT3>), grid, block, 0,
-                         stream, sp, op, num_tiles);
+      FITQ_LAUNCH((fitq_decode_tiles_kernel<kCodeT3>), grid, block, 0, stream,
+                  sp, op, num_tiles);
       break;
     case kCodeT3P5:
-      hipLaunchKernelGGL((fitq_decode_tiles_kernel<kCodeT3P5>), grid, block, 0,
-                         stream, sp, op, num_tiles);
+      FITQ_LAUNCH((fitq_decode_tiles_kernel<kCodeT3P5>), grid, block, 0, stream,
+                  sp, op, num_tiles);
       break;
     case kCodeT4:
-      hipLaunchKernelGGL((fitq_decode_tiles_kernel<kCodeT4>), grid, block, 0,
-                         stream, sp, op, num_tiles);
+      FITQ_LAUNCH((fitq_decode_tiles_kernel<kCodeT4>), grid, block, 0, stream,
+                  sp, op, num_tiles);
       break;
     case kCodeT5:
-      hipLaunchKernelGGL((fitq_decode_tiles_kernel<kCodeT5>), grid, block, 0,
-                         stream, sp, op, num_tiles);
+      FITQ_LAUNCH((fitq_decode_tiles_kernel<kCodeT5>), grid, block, 0, stream,
+                  sp, op, num_tiles);
       break;
     case kCodeT6:
-      hipLaunchKernelGGL((fitq_decode_tiles_kernel<kCodeT6>), grid, block, 0,
-                         stream, sp, op, num_tiles);
+      FITQ_LAUNCH((fitq_decode_tiles_kernel<kCodeT6>), grid, block, 0, stream,
+                  sp, op, num_tiles);
       break;
     default:
       TORCH_CHECK(false, "fitq_decode_tiles_rdna2: unknown code_id=", code_id);
   }
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
 #else
   TORCH_CHECK(false, "fitq_decode_tiles_rdna2 requires gfx1030");
 #endif
@@ -1435,40 +1643,99 @@ void fitq_moe_gemm_a8_rdna2(torch::Tensor x_i8, torch::Tensor x_sc,
 
   switch (bm) {
     case 1:
-      hipLaunchKernelGGL((fitq_moe_gemm_a8_kernel<1>), grid, block, 0, stream,
-                         xi8, xscp, xsump, static_cast<int>(x_src_div), sids,
-                         eids, ntppp, strm, eoff, ecod, escp, outp, pairs,
-                         local_num_experts, static_cast<int>(n),
-                         static_cast<int>(k));
+      FITQ_LAUNCH((fitq_moe_gemm_a8_kernel<1>), grid, block, 0, stream, xi8,
+                  xscp, xsump, static_cast<int>(x_src_div), sids, eids, ntppp,
+                  strm, eoff, ecod, escp, outp, pairs, local_num_experts,
+                  static_cast<int>(n), static_cast<int>(k));
       break;
     case 2:
-      hipLaunchKernelGGL((fitq_moe_gemm_a8_kernel<2>), grid, block, 0, stream,
-                         xi8, xscp, xsump, static_cast<int>(x_src_div), sids,
-                         eids, ntppp, strm, eoff, ecod, escp, outp, pairs,
-                         local_num_experts, static_cast<int>(n),
-                         static_cast<int>(k));
+      FITQ_LAUNCH((fitq_moe_gemm_a8_kernel<2>), grid, block, 0, stream, xi8,
+                  xscp, xsump, static_cast<int>(x_src_div), sids, eids, ntppp,
+                  strm, eoff, ecod, escp, outp, pairs, local_num_experts,
+                  static_cast<int>(n), static_cast<int>(k));
       break;
     case 4:
-      hipLaunchKernelGGL((fitq_moe_gemm_a8_kernel<4>), grid, block, 0, stream,
-                         xi8, xscp, xsump, static_cast<int>(x_src_div), sids,
-                         eids, ntppp, strm, eoff, ecod, escp, outp, pairs,
-                         local_num_experts, static_cast<int>(n),
-                         static_cast<int>(k));
+      FITQ_LAUNCH((fitq_moe_gemm_a8_kernel<4>), grid, block, 0, stream, xi8,
+                  xscp, xsump, static_cast<int>(x_src_div), sids, eids, ntppp,
+                  strm, eoff, ecod, escp, outp, pairs, local_num_experts,
+                  static_cast<int>(n), static_cast<int>(k));
       break;
     case 8:
-      hipLaunchKernelGGL((fitq_moe_gemm_a8_kernel<8>), grid, block, 0, stream,
-                         xi8, xscp, xsump, static_cast<int>(x_src_div), sids,
-                         eids, ntppp, strm, eoff, ecod, escp, outp, pairs,
-                         local_num_experts, static_cast<int>(n),
-                         static_cast<int>(k));
+      FITQ_LAUNCH((fitq_moe_gemm_a8_kernel<8>), grid, block, 0, stream, xi8,
+                  xscp, xsump, static_cast<int>(x_src_div), sids, eids, ntppp,
+                  strm, eoff, ecod, escp, outp, pairs, local_num_experts,
+                  static_cast<int>(n), static_cast<int>(k));
       break;
     default:
       TORCH_CHECK(false,
                   "fitq_moe_gemm_a8_rdna2: unsupported block_size_m=", bm);
   }
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
 #else
   TORCH_CHECK(false, "fitq_moe_gemm_a8_rdna2 requires gfx1030");
+#endif
+}
+
+void fitq_map_eids_rdna2(torch::Tensor topk_ids, torch::Tensor expert_map,
+                         torch::Tensor out_local_eids) {
+#if defined(__HIP__RDNA2__) || !defined(__HIP_DEVICE_COMPILE__)
+  const c10::cuda::CUDAGuard guard(topk_ids.device());
+  const hipStream_t stream = at::cuda::getCurrentHIPStream().stream();
+  const int pairs = static_cast<int>(topk_ids.numel());
+  if (pairs == 0) return;
+  TORCH_CHECK(topk_ids.is_contiguous(), "fitq_map_eids_rdna2: contiguous ids");
+  TORCH_CHECK(out_local_eids.scalar_type() == torch::kInt32 &&
+                  out_local_eids.numel() >= pairs,
+              "fitq_map_eids_rdna2: out_local_eids int32");
+  const int32_t* emap_ptr = nullptr;
+  int global_e = INT32_MAX;
+  if (expert_map.numel() > 0) {
+    TORCH_CHECK(
+        expert_map.scalar_type() == torch::kInt32 && expert_map.is_contiguous(),
+        "fitq_map_eids_rdna2: expert_map int32 contiguous");
+    emap_ptr = expert_map.data_ptr<int32_t>();
+    global_e = static_cast<int>(expert_map.numel());
+  }
+  const int nblk = (pairs + 255) / 256;
+  if (topk_ids.scalar_type() == torch::kInt32) {
+    FITQ_LAUNCH((fitq_map_eids_kernel<int32_t>), dim3(nblk), dim3(256), 0,
+                stream, topk_ids.data_ptr<int32_t>(), emap_ptr,
+                out_local_eids.data_ptr<int32_t>(), pairs, global_e);
+  } else if (topk_ids.scalar_type() == torch::kInt64) {
+    FITQ_LAUNCH((fitq_map_eids_kernel<int64_t>), dim3(nblk), dim3(256), 0,
+                stream, topk_ids.data_ptr<int64_t>(), emap_ptr,
+                out_local_eids.data_ptr<int32_t>(), pairs, global_e);
+  } else {
+    TORCH_CHECK(false, "fitq_map_eids_rdna2: topk_ids must be int32 or int64");
+  }
+#else
+  TORCH_CHECK(false, "fitq_map_eids_rdna2 requires gfx1030");
+#endif
+}
+
+void fitq_moe_decode_splitk_a8_rdna2(
+    torch::Tensor x_i8, torch::Tensor x_sc, torch::Tensor x_sum,
+    int64_t x_src_div, torch::Tensor local_eids, torch::Tensor streams,
+    torch::Tensor expert_off, torch::Tensor expert_code,
+    torch::Tensor eff_scale, torch::Tensor out, int64_t n, int64_t k) {
+#if defined(__HIP__RDNA2__) || !defined(__HIP_DEVICE_COMPILE__)
+  const c10::cuda::CUDAGuard guard(x_i8.device());
+  const hipStream_t stream = at::cuda::getCurrentHIPStream().stream();
+  const int pairs = static_cast<int>(out.size(0));
+  const int ny = static_cast<int>((n + 15) / 16);
+  if (pairs == 0 || ny == 0) return;
+  const int local_num_experts = static_cast<int>(expert_code.size(0));
+  FITQ_LAUNCH((fitq_moe_decode_splitk_a8_kernel<kDecodeSplitK>),
+              dim3(pairs, ny), dim3(kDecodeThreads), 0, stream,
+              x_i8.data_ptr<int8_t>(), x_sc.data_ptr<float>(),
+              x_sum.data_ptr<int32_t>(), static_cast<int>(x_src_div),
+              local_eids.data_ptr<int32_t>(),
+              reinterpret_cast<const uint32_t*>(streams.data_ptr()),
+              expert_off.data_ptr<int64_t>(), expert_code.data_ptr<int32_t>(),
+              eff_scale.data_ptr<float>(),
+              reinterpret_cast<__half*>(out.data_ptr<at::Half>()), pairs,
+              local_num_experts, static_cast<int>(n), static_cast<int>(k));
+#else
+  TORCH_CHECK(false, "fitq_moe_decode_splitk_a8_rdna2 requires gfx1030");
 #endif
 }
 
@@ -1523,29 +1790,28 @@ void fitq_moe_unrot_reduce_rdna2(torch::Tensor rows, torch::Tensor local_eids,
 
   if (w2_rot_out == 128 && (H % 128 == 0)) {
     const int nblk512 = (H + 511) / 512;
-    hipLaunchKernelGGL(
-        fitq_moe_unrot_reduce_128_kernel, dim3(nblk512, T), dim3(128), 0,
-        stream, reinterpret_cast<const __half*>(rows.data_ptr<at::Half>()),
-        local_eids.data_ptr<int32_t>(), topk_w.data_ptr<float>(),
-        reinterpret_cast<const uint32_t*>(w2_out_signs.data_ptr()),
-        reinterpret_cast<__half*>(out.data_ptr<at::Half>()), T, top_k, H,
-        w2_sw);
+    FITQ_LAUNCH(fitq_moe_unrot_reduce_128_kernel, dim3(nblk512, T), dim3(128),
+                0, stream,
+                reinterpret_cast<const __half*>(rows.data_ptr<at::Half>()),
+                local_eids.data_ptr<int32_t>(), topk_w.data_ptr<float>(),
+                reinterpret_cast<const uint32_t*>(w2_out_signs.data_ptr()),
+                reinterpret_cast<__half*>(out.data_ptr<at::Half>()), T, top_k,
+                H, w2_sw);
   } else {
     const int bsz = (w2_rot_out > 1) ? static_cast<int>(w2_rot_out) : 128;
     const int nblk = (H + bsz - 1) / bsz;
     const float inv_out =
         1.0f / std::sqrt(static_cast<float>(std::max<int64_t>(1, w2_rot_out)));
-    hipLaunchKernelGGL(
-        fitq_moe_unrot_reduce_generic_kernel, dim3(nblk, T), dim3(128), 0,
-        stream, reinterpret_cast<const __half*>(rows.data_ptr<at::Half>()),
-        local_eids.data_ptr<int32_t>(), topk_w.data_ptr<float>(),
-        w2_out_signs.numel()
-            ? reinterpret_cast<const uint32_t*>(w2_out_signs.data_ptr())
-            : nullptr,
-        reinterpret_cast<__half*>(out.data_ptr<at::Half>()), T, top_k, H,
-        static_cast<int>(w2_rot_out), w2_sw, inv_out);
+    FITQ_LAUNCH(fitq_moe_unrot_reduce_generic_kernel, dim3(nblk, T), dim3(128),
+                0, stream,
+                reinterpret_cast<const __half*>(rows.data_ptr<at::Half>()),
+                local_eids.data_ptr<int32_t>(), topk_w.data_ptr<float>(),
+                w2_out_signs.numel()
+                    ? reinterpret_cast<const uint32_t*>(w2_out_signs.data_ptr())
+                    : nullptr,
+                reinterpret_cast<__half*>(out.data_ptr<at::Half>()), T, top_k,
+                H, static_cast<int>(w2_rot_out), w2_sw, inv_out);
   }
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
 #else
   TORCH_CHECK(false, "fitq_moe_unrot_reduce_rdna2 requires gfx1030");
 #endif
@@ -1613,4 +1879,19 @@ void fitq_moe_unrot_reduce_rdna2(torch::Tensor rows, torch::Tensor local_eids,
                                  torch::Tensor out) {
   vllm::fitq::fitq_moe_unrot_reduce_rdna2(rows, local_eids, topk_w,
                                           w2_out_signs, w2_rot_out, out);
+}
+
+void fitq_map_eids_rdna2(torch::Tensor topk_ids, torch::Tensor expert_map,
+                         torch::Tensor out_local_eids) {
+  vllm::fitq::fitq_map_eids_rdna2(topk_ids, expert_map, out_local_eids);
+}
+
+void fitq_moe_decode_splitk_a8_rdna2(
+    torch::Tensor x_i8, torch::Tensor x_sc, torch::Tensor x_sum,
+    int64_t x_src_div, torch::Tensor local_eids, torch::Tensor streams,
+    torch::Tensor expert_off, torch::Tensor expert_code,
+    torch::Tensor eff_scale, torch::Tensor out, int64_t n, int64_t k) {
+  vllm::fitq::fitq_moe_decode_splitk_a8_rdna2(
+      x_i8, x_sc, x_sum, x_src_div, local_eids, streams, expert_off,
+      expert_code, eff_scale, out, n, k);
 }

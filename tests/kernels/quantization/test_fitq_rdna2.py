@@ -10,6 +10,7 @@ import os
 import struct
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
@@ -1162,3 +1163,202 @@ def test_fitq_reader_and_ple_int8row_lookup(tmp_path: Path):
     exp = ((full_u8 - 128.0) * full_sc)[np.array([16, 31, 32, 47, 0])]
     exp[4] = 0.0
     assert (out.cpu().float() - torch.from_numpy(exp)).abs().max().item() <= 2e-2
+
+
+@requires_fitq_gpu
+def test_fitq_map_eids_and_splitk_decode_exact_and_prefill_tail():
+    rng = np.random.default_rng(777)
+    emap_np = np.array([-1, 0, -1, 1, 2, -1, 3, -1], dtype=np.int32)
+    emap = torch.from_numpy(emap_np).cuda()
+    raw_ids = np.array([-1, 0, 1, 3, 4, 6, 7, 8, 2, 5], dtype=np.int64)
+    exp = np.array([-1, -1, 0, 1, 2, 3, -1, -1, -1, -1], dtype=np.int32)
+    for dt in (torch.int32, torch.int64):
+        ids_t = torch.from_numpy(raw_ids).to(dt).cuda()
+        out_le = torch.full((len(raw_ids),), 99, dtype=torch.int32, device="cuda")
+        ops.fitq_map_eids_rdna2(ids_t, emap, out_le)
+        assert torch.equal(out_le.cpu(), torch.from_numpy(exp))
+
+    # Split-K=4 direct-pair decode matches moe_align gemm_a8(bm=1) across
+    # all 7 codes; K=192 also verifies non-128-multiple prefill K tail.
+    tokens, top_k, n_rows, k_cols = 3, 4, 128, 192
+    local_e = 7
+    chunks, offs, codes, effs = [], [], [], []
+    cur = 0
+    for le in range(local_e):
+        nw = CODE_WORDS[le]
+        nt = (n_rows // 16) * (k_cols // 16)
+        words = rng.integers(0, 1 << 31, size=(nt * nw,), dtype=np.int32)
+        chunks.append(torch.from_numpy(words))
+        offs.append(cur)
+        cur += nt * nw
+        codes.append(le)
+        effs.append(
+            torch.from_numpy(
+                rng.uniform(0.002, 0.006, size=(n_rows,)).astype(np.float32)
+            )
+        )
+    w = {
+        "streams": torch.cat(chunks).cuda(),
+        "expert_off": torch.tensor(offs, dtype=torch.int64, device="cuda"),
+        "expert_code": torch.tensor(codes, dtype=torch.int32, device="cuda"),
+        "eff_scale": torch.stack(effs).cuda(),
+    }
+    x_i8 = torch.from_numpy(
+        rng.integers(-64, 64, size=(tokens, k_cols), dtype=np.int8)
+    ).cuda()
+    x_sc = torch.from_numpy(
+        rng.uniform(0.01, 0.05, size=(tokens,)).astype(np.float32)
+    ).cuda()
+    x_sum = x_i8.sum(dim=1, dtype=torch.int32).contiguous()
+    pairs = tokens * top_k
+    local_eids = torch.tensor(
+        [0, -1, 1, 2, 3, 4, -1, 5, 6, 0, 2, -1], dtype=torch.int32, device="cuda"
+    )
+    out_splitk = torch.empty((pairs, n_rows), dtype=torch.float16, device="cuda")
+    ops.fitq_moe_decode_splitk_a8_rdna2(
+        x_i8, x_sc, x_sum, top_k, local_eids, w, n_rows, k_cols, out_splitk
+    )
+
+    from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
+        moe_align_block_size,
+    )
+
+    sorted_ids, expert_ids, ntpp = moe_align_block_size(
+        local_eids.view(pairs, 1),
+        1,
+        local_e,
+        pad_sorted_ids=True,
+        ignore_invalid_experts=True,
+    )
+    out_bm1 = torch.zeros_like(out_splitk)
+    ops.fitq_moe_gemm_a8_rdna2(
+        x_i8,
+        x_sc,
+        x_sum,
+        top_k,
+        sorted_ids,
+        expert_ids,
+        ntpp,
+        w,
+        1,
+        n_rows,
+        k_cols,
+        out_bm1,
+    )
+    assert torch.equal(out_splitk, out_bm1)
+
+    s8, e8, n8 = moe_align_block_size(
+        local_eids.view(pairs, 1),
+        8,
+        local_e,
+        pad_sorted_ids=True,
+        ignore_invalid_experts=True,
+    )
+    cta = ops.moe_prefill_cta_rdna2(e8, n8, local_e, 8)
+    out_prefill = torch.zeros_like(out_splitk)
+    ops.fitq_moe_prefill_a8_rdna2(
+        x_i8, x_sc, x_sum, top_k, s8, cta, w, n_rows, k_cols, out_prefill
+    )
+    assert torch.equal(out_prefill, out_bm1)
+
+
+@requires_fitq_gpu
+@pytest.mark.parametrize("splitk_max,prefill_min", [(999, 999), (0, 999), (0, 1)])
+def test_fitq_moe_dispatch_paths_parity(splitk_max: int, prefill_min: int):
+    rng = np.random.default_rng(991)
+    hidden, inter, top_k, local_e, tokens = 512, 256, 4, 4, 20
+    emap = torch.arange(local_e, dtype=torch.int32, device="cuda")
+    moe_cfg = FusedMoEConfig(
+        num_experts=local_e,
+        experts_per_token=top_k,
+        hidden_dim=hidden,
+        intermediate_size=inter,
+        num_local_experts=local_e,
+        num_logical_experts=local_e,
+        activation=MoEActivation.SILU,
+        device="cuda",
+        routing_method=RoutingMethodType.Renormalize,
+        moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+        in_dtype=torch.float16,
+    )
+    method = FITQMoEMethod(moe_cfg)
+    method.splitk_max_tokens = splitk_max
+    method.prefill_min_tokens = prefill_min
+
+    class _L(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.layer_name = "dispatch_test"
+            self.global_num_experts = local_e
+            self.expert_map = emap
+            self.activation = "silu"
+            self._fitq_hidden_size = hidden
+            self._fitq_inter_per_part = inter
+            self._fitq_local_experts = local_e
+            self._fitq_weights: dict[str, dict[str, Any]] = {}
+            self._fitq_processed = True
+
+    layer = _L()
+
+    def _mk(rows: int, cols: int, shared_in: bool) -> dict[str, Any]:
+        offs, chunks, codes, effs, osigs = [], [], [], [], []
+        cur = 0
+        for le in range(local_e):
+            cid = le + 2  # t3..t5
+            nw = CODE_WORDS[cid]
+            nt = (rows // 16) * (cols // 16)
+            chunks.append(
+                torch.from_numpy(
+                    rng.integers(0, 1 << 31, size=(nt * nw,), dtype=np.int32)
+                )
+            )
+            offs.append(cur)
+            cur += nt * nw
+            codes.append(cid)
+            effs.append(
+                torch.from_numpy(
+                    rng.uniform(0.002, 0.006, size=(rows,)).astype(np.float32)
+                )
+            )
+            b = rng.integers(0, 2, size=rows, dtype=np.uint8)
+            osigs.append(
+                torch.from_numpy(np.packbits(b, bitorder="little").view(np.int32))
+            )
+        sb_in = rng.integers(0, 2, size=cols, dtype=np.uint8)
+        sin_t = torch.from_numpy(np.packbits(sb_in, bitorder="little").view(np.int32))
+        return {
+            "streams": torch.cat(chunks).cuda(),
+            "expert_off": torch.tensor(offs, dtype=torch.int64, device="cuda"),
+            "expert_code": torch.tensor(codes, dtype=torch.int32, device="cuda"),
+            "eff_scale": torch.stack(effs).cuda(),
+            "out_signs": torch.stack(osigs).cuda(),
+            "sign_in": (
+                sin_t.cuda()
+                if shared_in
+                else sin_t.unsqueeze(0).expand(local_e, -1).contiguous().cuda()
+            ),
+            "rot_in": 128,
+            "rot_out": 128,
+            "n": rows,
+            "k": cols,
+        }
+
+    layer._fitq_weights["w13"] = _mk(2 * inter, hidden, shared_in=True)
+    layer._fitq_weights["w2"] = _mk(hidden, inter, shared_in=False)
+    x = torch.from_numpy(
+        rng.normal(0.0, 0.4, size=(tokens, hidden)).astype(np.float16)
+    ).cuda()
+    ids = torch.stack(
+        [torch.randperm(local_e, device="cuda")[:top_k] for _ in range(tokens)]
+    )
+    w = torch.softmax(torch.randn(tokens, top_k, device="cuda"), dim=-1).float()
+    out = method.apply(layer, x, w, ids, None, None)
+    os.environ["VLLM_FITQ_REF"] = "1"
+    try:
+        ref = method.apply(layer, x, w, ids, None, None)
+    finally:
+        os.environ.pop("VLLM_FITQ_REF", None)
+    cos = F.cosine_similarity(
+        out.float().reshape(-1), ref.float().reshape(-1), dim=0
+    ).item()
+    assert cos >= 0.9999

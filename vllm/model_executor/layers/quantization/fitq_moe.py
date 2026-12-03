@@ -61,6 +61,16 @@ class _FITQMoEWorkspace:
         self.act_sc = torch.empty(0, dtype=torch.float32, device=device)
         self.act_sum = torch.empty(0, dtype=torch.int32, device=device)
         self.inter_f16 = torch.empty(0, dtype=torch.float16, device=device)
+        self.local_eids = torch.empty(0, dtype=torch.int32, device=device)
+
+    def ensure_eids(self, need_pairs: int) -> torch.Tensor:
+        if self.local_eids.numel() < need_pairs:
+            self.local_eids = torch.empty(
+                _align_up(need_pairs, _WS_CHUNK_ELEMS),
+                dtype=torch.int32,
+                device=self.device,
+            )
+        return self.local_eids.narrow(0, 0, need_pairs)
 
     def ensure(
         self, need_i8: int, need_sc: int, need_f16: int
@@ -147,8 +157,11 @@ class FITQMoEMethod(FusedMoEMethodBase):
 
     def __init__(self, moe: FusedMoEConfig) -> None:
         super().__init__(moe)
+        self.splitk_max_tokens = int(
+            os.environ.get("VLLM_FITQ_SPLITK_MAX_TOKENS", "24")
+        )
         self.prefill_min_tokens = int(
-            os.environ.get("VLLM_FITQ_PREFILL_MIN_TOKENS", "16")
+            os.environ.get("VLLM_FITQ_PREFILL_MIN_TOKENS", "896")
         )
 
     def get_fused_moe_quant_config(
@@ -481,32 +494,42 @@ class FITQMoEMethod(FusedMoEMethodBase):
         emap = getattr(layer, "expert_map", None)
 
         x16 = x.to(torch.float16).contiguous()
-        flat_global = topk_ids.to(torch.int32).reshape(-1).contiguous()
-        local_eids = (
-            flat_global
-            if emap is None
-            else emap[flat_global.long().clamp_min(0)]
-            .to(torch.int32)
-            .masked_fill(flat_global < 0, -1)
-            .contiguous()
-        )
+        ws = _get_workspace(device)
+        if emap is None:
+            flat_global = topk_ids.to(torch.int32).reshape(-1).contiguous()
+            local_eids = flat_global
+        else:
+            emap_i32 = (
+                emap if emap.dtype == torch.int32 else emap.to(torch.int32)
+            ).contiguous()
+            flat_ids = topk_ids.reshape(-1).contiguous()
+            local_eids = ws.ensure_eids(pairs)
+            ops.fitq_map_eids_rdna2(flat_ids, emap_i32, local_eids)
+            flat_global = None
 
-        prefill = tokens >= self.prefill_min_tokens and local_experts <= 1024
-        bm = 8 if prefill else _block_size_m(tokens, top_k, local_experts)
+        use_splitk = tokens <= self.splitk_max_tokens
+        if not use_splitk:
+            if flat_global is None:
+                flat_global = topk_ids.to(torch.int32).reshape(-1).contiguous()
+            prefill = tokens >= self.prefill_min_tokens and local_experts <= 1024
+            bm = 8 if prefill else _block_size_m(tokens, top_k, local_experts)
 
-        sorted_ids, expert_ids, ntpp = moe_align_block_size(
-            flat_global.view(pairs, 1),
-            bm,
-            layer.global_num_experts,
-            expert_map=emap,
-            pad_sorted_ids=True,
-            ignore_invalid_experts=True,
-        )
-        cta = (
-            ops.moe_prefill_cta_rdna2(expert_ids, ntpp, local_experts, bm)
-            if prefill
-            else None
-        )
+            sorted_ids, expert_ids, ntpp = moe_align_block_size(
+                flat_global.view(pairs, 1),
+                bm,
+                layer.global_num_experts,
+                expert_map=emap,
+                pad_sorted_ids=True,
+                ignore_invalid_experts=True,
+            )
+            cta = (
+                ops.moe_prefill_cta_rdna2(expert_ids, ntpp, local_experts, bm)
+                if prefill
+                else None
+            )
+        else:
+            sorted_ids = expert_ids = ntpp = cta = None
+            bm = 1
 
         w13 = layer._fitq_weights["w13"]
         w2 = layer._fitq_weights["w2"]
@@ -515,7 +538,6 @@ class FITQMoEMethod(FusedMoEMethodBase):
         need_sc = max(tokens, pairs)
         need_f16 = max(pairs * 2 * inter_dim, pairs * hidden_dim)
 
-        ws = _get_workspace(device)
         act_i8, act_sc, act_sum, inter_f16 = ws.ensure(need_i8, need_sc, need_f16)
         out = torch.empty((tokens, hidden_dim), dtype=torch.float16, device=device)
         topk_w_f32 = (
@@ -534,7 +556,11 @@ class FITQMoEMethod(FusedMoEMethodBase):
 
         # Stage 2: gate_up GEMM
         gu = inter_f16.narrow(0, 0, pairs * 2 * inter_dim).view(pairs, 2 * inter_dim)
-        if cta is not None:
+        if use_splitk:
+            ops.fitq_moe_decode_splitk_a8_rdna2(
+                x_i8, x_sc, x_sum, top_k, local_eids, w13, 2 * inter_dim, k13, gu
+            )
+        elif cta is not None:
             ops.fitq_moe_prefill_a8_rdna2(
                 x_i8, x_sc, x_sum, top_k, sorted_ids, cta, w13, 2 * inter_dim, k13, gu
             )
@@ -572,7 +598,11 @@ class FITQMoEMethod(FusedMoEMethodBase):
 
         # Stage 4: down GEMM
         y_rot = inter_f16.narrow(0, 0, pairs * hidden_dim).view(pairs, hidden_dim)
-        if cta is not None:
+        if use_splitk:
+            ops.fitq_moe_decode_splitk_a8_rdna2(
+                h_i8, h_sc, h_sum, 1, local_eids, w2, hidden_dim, k2, y_rot
+            )
+        elif cta is not None:
             ops.fitq_moe_prefill_a8_rdna2(
                 h_i8, h_sc, h_sum, 1, sorted_ids, cta, w2, hidden_dim, k2, y_rot
             )

@@ -2028,6 +2028,18 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
   rocm_ops.impl("fitq_moe_unrot_reduce_rdna2", torch::kCUDA,
                 &fitq_moe_unrot_reduce_rdna2);
 
+  rocm_ops.def(
+      "fitq_map_eids_rdna2(Tensor topk_ids, Tensor expert_map, "
+      "Tensor! out_local_eids) -> ()");
+  rocm_ops.impl("fitq_map_eids_rdna2", torch::kCUDA, &fitq_map_eids_rdna2);
+
+  rocm_ops.def(
+      "fitq_moe_decode_splitk_a8_rdna2(Tensor x_i8, Tensor x_sc, Tensor x_sum, "
+      "int x_src_div, Tensor local_eids, Tensor streams, Tensor expert_off, "
+      "Tensor expert_code, Tensor eff_scale, Tensor! out, int n, int k) -> ()");
+  rocm_ops.impl("fitq_moe_decode_splitk_a8_rdna2", torch::kCUDA,
+                &fitq_moe_decode_splitk_a8_rdna2);
+
   // HYV4-Flash RDNA2 kernels (csrc/rocm/rdna/hy4/).
   rocm_ops.def("sigmoid_gate_mul_rdna2(Tensor x, Tensor gate) -> Tensor");
   rocm_ops.impl("sigmoid_gate_mul_rdna2", torch::kCUDA,

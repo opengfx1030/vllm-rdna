@@ -2074,6 +2074,13 @@ void fitq_moe_unrot_reduce_rdna2(torch::Tensor rows, torch::Tensor local_eids,
                                  torch::Tensor topk_w,
                                  torch::Tensor w2_out_signs, int64_t w2_rot_out,
                                  torch::Tensor out);
+void fitq_map_eids_rdna2(torch::Tensor topk_ids, torch::Tensor expert_map,
+                         torch::Tensor out_local_eids);
+void fitq_moe_decode_splitk_a8_rdna2(
+    torch::Tensor x_i8, torch::Tensor x_sc, torch::Tensor x_sum,
+    int64_t x_src_div, torch::Tensor local_eids, torch::Tensor streams,
+    torch::Tensor expert_off, torch::Tensor expert_code,
+    torch::Tensor eff_scale, torch::Tensor out, int64_t n, int64_t k);
 // RDNA3.5 only: Fused Gated Delta Net prefill kernel.
 // Mutates `out` and `final_state` in place.
 void rdna35_gdn_chunked(torch::Tensor& q, torch::Tensor& k, torch::Tensor& v,
