@@ -41,16 +41,6 @@
 namespace vllm {
 namespace fitq {
 
-constexpr int kWave = 32;
-constexpr int kDecodeThreads = 64;  // 2 Wave32 = 4 row-tiles = 64 rows/CTA
-constexpr int kPrefillBM = 32;
-constexpr int kPrefillBN = 64;       // 4 row-tiles of 16
-constexpr int kPrefillBK = 64;       // 4 K-tiles of 16
-constexpr int kPrefillThreads = 64;  // 2 Wave32
-constexpr int kXformThreads = 256;
-constexpr int kXformWaves = kXformThreads / kWave;
-constexpr int kMaxBlockF = 4096;
-
 enum FitqCodeId {
   kCodeT2 = 0,
   kCodeT2P5 = 1,
@@ -62,6 +52,16 @@ enum FitqCodeId {
 };
 
 #if defined(__HIP__RDNA2__) || !defined(__HIP_DEVICE_COMPILE__)
+
+constexpr int kWave = 32;
+constexpr int kDecodeThreads = 64;  // 2 Wave32 = 4 row-tiles = 64 rows/CTA
+constexpr int kPrefillBM = 32;
+constexpr int kPrefillBN = 64;       // 4 row-tiles of 16
+constexpr int kPrefillBK = 64;       // 4 K-tiles of 16
+constexpr int kPrefillThreads = 64;  // 2 Wave32
+constexpr int kXformThreads = 256;
+constexpr int kXformWaves = kXformThreads / kWave;
+constexpr int kMaxBlockF = 4096;
 
 typedef _Float16 v2h __attribute__((ext_vector_type(2)));
 
