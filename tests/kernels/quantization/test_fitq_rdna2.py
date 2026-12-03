@@ -1362,3 +1362,224 @@ def test_fitq_moe_dispatch_paths_parity(splitk_max: int, prefill_min: int):
         out.float().reshape(-1), ref.float().reshape(-1), dim=0
     ).item()
     assert cos >= 0.9999
+
+
+def _write_synthetic_fitq(
+    fpath: Path,
+    *,
+    meta: dict[str, Any],
+    tensors: dict[str, dict[str, Any]],
+    payload: bytes,
+) -> None:
+    hbytes = json.dumps(
+        {"format": "FITQ", "version": 1, "meta": meta, "tensors": tensors}
+    ).encode("utf-8")
+    pad0 = (-(16 + len(hbytes))) % 64
+    with open(fpath, "wb") as f:
+        f.write(FORMAT_MAGIC)
+        f.write(struct.pack("<Q", len(hbytes)))
+        f.write(hbytes)
+        f.write(b"\x00" * pad0)
+        f.write(payload)
+
+
+def _add_fitq_payload_chunk(payload: bytearray, data: bytes) -> list[int]:
+    while len(payload) % 64:
+        payload.append(0)
+    off = len(payload)
+    payload.extend(data)
+    return [off, len(data)]
+
+
+@requires_fitq_gpu
+@pytest.mark.parametrize("rot_in", [512, 4096])
+@pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float16])
+def test_fitq_decode_packed_dense(tmp_path: Path, rot_in: int, out_dtype: torch.dtype):
+    from vllm.model_executor.model_loader.fitq_loader import _decode_packed
+    from vllm.model_executor.model_loader.fitq_reader import CODE_CENTRE_256
+
+    rng = np.random.default_rng(700 + rot_in)
+    rows, cols = 64, rot_in
+    cid = CODE_NAME_TO_ID["t6"]
+    nw = CODE_WORDS[cid]
+    nt = (rows // 16) * (cols // 16)
+    streams_u32 = rng.integers(0, 1 << 31, size=(nt, nw), dtype=np.uint32)
+    srow_f16 = rng.uniform(0.01, 0.05, size=(rows,)).astype(np.float16)
+    unit = 0.036778420209884644
+    centre = CODE_CENTRE_256[cid] / 256.0
+    sig_in_bits = rng.integers(0, 2, size=cols, dtype=np.uint8)
+    sig_in_u32 = np.packbits(sig_in_bits, bitorder="little").view(np.uint32)
+
+    payload = bytearray()
+    tensors = {
+        "DRAFT.in.fc": {
+            "kind": "signs",
+            "parts": {"bits": _add_fitq_payload_chunk(payload, sig_in_u32.tobytes())},
+        },
+        "fc.weight": {
+            "kind": "packed",
+            "code": "t6",
+            "shape": [rows, cols],
+            "rot_in": rot_in,
+            "rot_out": 1,
+            "centre": centre,
+            "unit": unit,
+            "sign_in": "DRAFT.in.fc",
+            "parts": {
+                "streams": _add_fitq_payload_chunk(payload, streams_u32.tobytes()),
+                "s_row": _add_fitq_payload_chunk(payload, srow_f16.tobytes()),
+            },
+        },
+    }
+    fpath = tmp_path / "packed_dense.fitq"
+    _write_synthetic_fitq(fpath, meta={}, tensors=tensors, payload=bytes(payload))
+
+    with FitqReader(fpath) as reader:
+        got = _decode_packed(
+            reader, "fc.weight", device=torch.device("cuda"), out_dtype=out_dtype
+        )
+
+    assert got.device.type == "cpu"
+    assert got.dtype == out_dtype
+    assert got.shape == (rows, cols)
+
+    q_tiles = torch.empty((nt, 16, 16), dtype=torch.uint8, device="cuda")
+    ops.fitq_decode_tiles_rdna2(
+        torch.from_numpy(streams_u32.view(np.int32).copy()).cuda(), cid, q_tiles
+    )
+    q_mat = (
+        q_tiles.cpu()
+        .view(rows // 16, cols // 16, 16, 16)
+        .permute(0, 2, 1, 3)
+        .reshape(rows, cols)
+        .numpy()
+        .astype(np.float64)
+    )
+    eff = srow_f16.astype(np.float64)[:, None] * unit
+    ref = (q_mat - centre) * eff
+    ref = _np_fwht(ref, rot_in) * np.where(sig_in_bits, -1.0, 1.0)[None, :]
+    ref_t = torch.from_numpy(ref).to(out_dtype)
+
+    cos = F.cosine_similarity(
+        got.float().reshape(-1), ref_t.float().reshape(-1), dim=0
+    ).item()
+    assert cos > (0.9999 if out_dtype == torch.bfloat16 else 0.99999)
+
+
+def test_fitq_get_draft_load_config():
+    from vllm.config.load import LoadConfig
+    from vllm.model_executor.model_loader.utils import get_draft_load_config
+
+    fitq_lc = LoadConfig(load_format="fitq")
+    cfg = SimpleNamespace(load_config=fitq_lc, speculative_config=None)
+    draft_lc = get_draft_load_config(cfg)  # type: ignore[arg-type]
+    assert draft_lc.load_format == "auto"
+    assert fitq_lc.load_format == "fitq"
+
+    explicit_lc = LoadConfig(load_format="safetensors")
+    cfg2 = SimpleNamespace(
+        load_config=fitq_lc,
+        speculative_config=SimpleNamespace(draft_load_config=explicit_lc),
+    )
+    assert get_draft_load_config(cfg2) is explicit_lc  # type: ignore[arg-type]
+
+
+@requires_fitq_gpu
+def test_fitq_drafter_load_weights(tmp_path: Path):
+    from vllm.config.load import LoadConfig
+    from vllm.model_executor.model_loader.fitq_loader import FITQModelLoader
+
+    rng = np.random.default_rng(1337)
+    rows, cols = 64, 512
+    cid = CODE_NAME_TO_ID["t6"]
+    nw = CODE_WORDS[cid]
+    nt = (rows // 16) * (cols // 16)
+    streams_u32 = rng.integers(0, 1 << 31, size=(nt, nw), dtype=np.uint32)
+    srow_f16 = rng.uniform(0.01, 0.05, size=(rows,)).astype(np.float16)
+    sig_bits = rng.integers(0, 2, size=cols, dtype=np.uint8)
+    sig_u32 = np.packbits(sig_bits, bitorder="little").view(np.uint32)
+    norm_bf16 = torch.from_numpy(
+        rng.normal(1.0, 0.1, size=(rows,)).astype(np.float32)
+    ).to(torch.bfloat16)
+
+    payload = bytearray()
+    tensors = {
+        "DRAFT.in.fc": {
+            "kind": "signs",
+            "parts": {"bits": _add_fitq_payload_chunk(payload, sig_u32.tobytes())},
+        },
+        "fc.weight": {
+            "kind": "packed",
+            "code": "t6",
+            "shape": [rows, cols],
+            "rot_in": 512,
+            "rot_out": 1,
+            "centre": 112.5,
+            "unit": 0.036778420209884644,
+            "sign_in": "DRAFT.in.fc",
+            "parts": {
+                "streams": _add_fitq_payload_chunk(payload, streams_u32.tobytes()),
+                "s_row": _add_fitq_payload_chunk(payload, srow_f16.tobytes()),
+            },
+        },
+        "norm.weight": {
+            "kind": "exact",
+            "dtype": "BF16",
+            "shape": [rows],
+            "parts": {
+                "data": _add_fitq_payload_chunk(
+                    payload, norm_bf16.view(torch.uint16).numpy().tobytes()
+                )
+            },
+        },
+    }
+    fpath = tmp_path / "drafter.fitq"
+    _write_synthetic_fitq(
+        fpath,
+        meta={"drafter": {"linear": "t6"}},
+        tensors=tensors,
+        payload=bytes(payload),
+    )
+
+    class _DummyDraft(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.model = torch.nn.Module()
+            self.model.embed_tokens = torch.nn.Module()
+            self.model.embed_tokens.weight = torch.nn.Parameter(
+                torch.zeros(16, rows, dtype=torch.bfloat16), requires_grad=False
+            )
+            self.model.fc = torch.nn.Module()
+            self.model.fc.weight = torch.nn.Parameter(
+                torch.zeros(rows, cols, dtype=torch.bfloat16), requires_grad=False
+            )
+            self.model.norm = torch.nn.Module()
+            self.model.norm.weight = torch.nn.Parameter(
+                torch.zeros(rows, dtype=torch.bfloat16), requires_grad=False
+            )
+            self.lm_head = torch.nn.Module()
+            self.lm_head.weight = torch.nn.Parameter(
+                torch.zeros(16, rows, dtype=torch.bfloat16), requires_grad=False
+            )
+
+        def load_weights(self, weights):
+            loaded: set[str] = set()
+            params = dict(self.named_parameters())
+            for name, w in weights:
+                vname = f"model.{name}" if "lm_head" not in name else name
+                params[vname].data.copy_(w)
+                loaded.add(vname)
+            return loaded
+
+    dummy = _DummyDraft().cuda()
+    loader = FITQModelLoader(LoadConfig(load_format="auto"))
+    loader._cached_target_device = torch.device("cuda")
+    mcfg = SimpleNamespace(
+        model=str(tmp_path),
+        revision=None,
+        dtype=torch.bfloat16,
+        hf_text_config=SimpleNamespace(num_hidden_layers=1, ple_layer_ids=None),
+    )
+    loader.load_weights(dummy, mcfg)  # type: ignore[arg-type]
+    assert torch.equal(dummy.model.norm.weight.cpu(), norm_bf16)
+    assert dummy.model.fc.weight.abs().sum().item() > 0.0

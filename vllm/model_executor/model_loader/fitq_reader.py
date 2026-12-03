@@ -92,6 +92,36 @@ def find_fitq_file(model_path: str | os.PathLike[str]) -> Path | None:
     return fitqs[0] if fitqs else None
 
 
+def resolve_fitq_file(
+    model_path: str | os.PathLike[str],
+    *,
+    download_dir: str | None = None,
+    revision: str | None = None,
+    local_files_only: bool = True,
+) -> Path | None:
+    """Resolve a ``*.fitq`` file from a local path or Hugging Face repo ID."""
+    resolved = find_fitq_file(model_path)
+    if resolved is not None:
+        return resolved
+    if Path(model_path).exists():
+        return None
+    from vllm.transformers_utils.repo_utils import hf_api
+
+    try:
+        snap_dir = hf_api().snapshot_download(
+            repo_id=str(model_path),
+            allow_patterns=["*.fitq"],
+            cache_dir=download_dir,
+            revision=revision,
+            local_files_only=local_files_only,
+        )
+    except Exception:
+        if local_files_only:
+            return None
+        raise
+    return find_fitq_file(snap_dir)
+
+
 class FitqReader:
     """Zero-copy mmap reader for a single ``*.fitq`` checkpoint file."""
 

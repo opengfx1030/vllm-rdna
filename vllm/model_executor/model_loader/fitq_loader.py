@@ -16,6 +16,7 @@ Routes:
 from __future__ import annotations
 
 import math
+import os
 from collections.abc import Iterator
 from typing import Any
 
@@ -32,10 +33,18 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.fitq import FITQConfig
 from vllm.model_executor.layers.quantization.fitq_moe import (
     FITQMoEMethod,
+    _apply_signs_torch,
+    _fwht_torch,
     fitq_kernels_available,
 )
 from vllm.model_executor.model_loader.base_loader import BaseModelLoader
-from vllm.model_executor.model_loader.fitq_reader import FitqReader, find_fitq_file
+from vllm.model_executor.model_loader.fitq_reader import (
+    CODE_CENTRE_256,
+    CODE_NAME_TO_ID,
+    CODE_WORDS,
+    FitqReader,
+    resolve_fitq_file,
+)
 from vllm.model_executor.model_loader.utils import (
     initialize_model,
     process_weights_after_loading,
@@ -180,6 +189,89 @@ def _decode_int8row(
     return out
 
 
+def _decode_packed(
+    reader: FitqReader,
+    name: str,
+    *,
+    device: torch.device,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Decode and unrotate a FITQ ``packed`` matrix into a CPU tensor."""
+    if not (device.type == "cuda" and fitq_kernels_available()):
+        raise NotImplementedError(
+            f"Decoding FITQ packed dense tensor {name!r} requires gfx1030 GPU kernels"
+        )
+    rec = reader.tensors[name]
+    rows, cols = map(int, rec["shape"])
+    if rows % 16 or cols % 16:
+        raise ValueError(
+            f"{name}: FITQ packed shape ({rows}, {cols}) must align to 16x16"
+        )
+    code_name = str(rec["code"])
+    if code_name not in CODE_NAME_TO_ID:
+        raise ValueError(f"{name}: unsupported FITQ code {code_name!r}")
+    cid = CODE_NAME_TO_ID[code_name]
+    nw = CODE_WORDS[cid]
+    tiles_per_row = cols // 16
+    expected_words = (rows // 16) * tiles_per_row * nw
+    strm_np = reader.part_array(name, "streams", "<u4")
+    if strm_np.size != expected_words:
+        raise ValueError(
+            f"{name}: stream word count {strm_np.size} != {expected_words}"
+        )
+
+    rot_in = int(rec.get("rot_in", 1))
+    rot_out = int(rec.get("rot_out", 1))
+    centre = float(rec["centre"]) if "centre" in rec else CODE_CENTRE_256[cid] / 256.0
+    srow_f32 = (
+        torch.from_numpy(reader.part_array(name, "s_row", "<u2").copy())
+        .view(torch.float16)
+        .to(torch.float32)
+    )
+    eff_scale_dev = (srow_f32 * float(rec["unit"])).to(device=device)
+    sign_in_dev = (
+        reader.sign_bits_i32(rec.get("sign_in"), cols).to(device=device)
+        if rot_in > 1
+        else torch.empty(0, dtype=torch.int32, device=device)
+    )
+    out_signs_all = (
+        reader.out_signs_i32(name) if rot_out > 1 else torch.empty(0, dtype=torch.int32)
+    )
+
+    align_r = max(32, rot_out)
+    target_rows = max(
+        align_r, (_PLAIN8_CHUNK_BYTES // max(1, cols * 4)) // align_r * align_r
+    )
+    out = torch.empty((rows, cols), dtype=out_dtype, device="cpu")
+    strm_i32 = strm_np.view(np.int32).reshape(rows // 16, tiles_per_row, nw)
+
+    for r0 in range(0, rows, target_rows):
+        r1 = min(r0 + target_rows, rows)
+        cnt = r1 - r0
+        rt0, rt1 = r0 // 16, r1 // 16
+        nt_chunk = (rt1 - rt0) * tiles_per_row
+        tiles_dev = torch.from_numpy(strm_i32[rt0:rt1].reshape(nt_chunk, nw).copy()).to(
+            device=device
+        )
+        q_tiles = torch.empty((nt_chunk, 16, 16), dtype=torch.uint8, device=device)
+        ops.fitq_decode_tiles_rdna2(tiles_dev, cid, q_tiles)
+        q_mat = (
+            q_tiles.view(cnt // 16, tiles_per_row, 16, 16)
+            .permute(0, 2, 1, 3)
+            .reshape(cnt, cols)
+        )
+        w = (q_mat.to(torch.float32) - centre) * eff_scale_dev[r0:r1, None]
+        if rot_in > 1:
+            w = _apply_signs_torch(_fwht_torch(w, rot_in), sign_in_dev)
+        if rot_out > 1:
+            w = _fwht_torch(w.t().contiguous(), rot_out).t().contiguous()
+            if out_signs_all.numel():
+                osig_dev = out_signs_all[r0 // 32 : (r1 + 31) // 32].to(device=device)
+                w = _apply_signs_torch(w.t(), osig_dev).t()
+        out[r0:r1].copy_(w.to(out_dtype).cpu())
+    return out
+
+
 def _extract_ple_payload(reader: FitqReader) -> tuple[dict[str, Any] | None, set[str]]:
     """Build ``fitq_ple_payload`` from ``int8row`` PLE shard records."""
     found: list[tuple[int, str, dict[str, Any]]] = []
@@ -232,7 +324,13 @@ class FITQModelLoader(BaseModelLoader):
         self._cached_target_device = torch.device("cpu")
 
     def download_model(self, model_config: ModelConfig) -> None:
-        resolved = find_fitq_file(model_config.model)
+        offline = os.environ.get("HF_HUB_OFFLINE", "") in ("1", "true", "True")
+        resolved = resolve_fitq_file(
+            model_config.model,
+            download_dir=self.load_config.download_dir,
+            revision=model_config.revision,
+            local_files_only=offline,
+        )
         if resolved is None:
             raise FileNotFoundError(
                 f"FITQModelLoader could not find a *.fitq file at "
@@ -267,6 +365,13 @@ class FITQModelLoader(BaseModelLoader):
                         reader, name, device=decode_device, out_dtype=out_dtype
                     ),
                 )
+            elif kind == "packed":
+                yield (
+                    name,
+                    _decode_packed(
+                        reader, name, device=decode_device, out_dtype=out_dtype
+                    ),
+                )
             else:
                 raise ValueError(
                     f"Unsupported FITQ non-expert tensor kind {kind!r} on {name}"
@@ -296,7 +401,12 @@ class FITQModelLoader(BaseModelLoader):
 
     def load_weights(self, model: nn.Module, model_config: ModelConfig) -> None:
         target_device = self._cached_target_device
-        fitq_path = find_fitq_file(model_config.model)
+        fitq_path = resolve_fitq_file(
+            model_config.model,
+            download_dir=self.load_config.download_dir,
+            revision=model_config.revision,
+            local_files_only=True,
+        )
         if fitq_path is None:
             raise FileNotFoundError(f"No *.fitq file found at {model_config.model!r}")
 
@@ -308,7 +418,7 @@ class FITQModelLoader(BaseModelLoader):
             _, ple_shard_names = _extract_ple_payload(reader)
             consumed: set[str] = set(ple_shard_names)
 
-            loaded_dense = lm_module.load_weights(
+            raw_loaded = lm_module.load_weights(
                 self._iter_lm_weights(
                     reader,
                     consumed,
@@ -316,35 +426,48 @@ class FITQModelLoader(BaseModelLoader):
                     out_dtype=model_config.dtype,
                 )
             )
+            if raw_loaded is None:
+                if "drafter" not in reader.meta:
+                    raise TypeError(
+                        f"{type(lm_module).__name__}.load_weights returned None; "
+                        "expected set of loaded parameter names"
+                    )
+                loaded_dense = set(lm_params)
+            else:
+                loaded_dense = raw_loaded
 
-            # Load routed experts directly onto target_device
+            # Load routed experts directly onto target_device when present.
             loaded_experts: set[str] = set()
             text_config = model_config.hf_text_config
-            num_layers = int(text_config.num_hidden_layers)
-            num_experts = int(text_config.num_experts)
-            has_lm_prefix = any(
-                k.startswith("model.language_model.layers.") for k in reader.tensors
-            )
-            base_prefix = (
-                "model.language_model.layers" if has_lm_prefix else "model.layers"
-            )
-            for layer_idx in range(num_layers):
-                routed = lm_module.model.layers[layer_idx].mlp.experts.routed_experts
-                quant_method = getattr(routed, "quant_method", None)
-                if not isinstance(quant_method, FITQMoEMethod):
-                    raise TypeError(
-                        f"Layer {layer_idx} routed_experts requires FITQMoEMethod, "
-                        f"got {type(quant_method).__name__}"
-                    )
-                exp_prefix = f"{base_prefix}.{layer_idx}.mlp.experts"
-                quant_method.load_layer_experts(
-                    routed, reader, exp_prefix, device=target_device
+            has_experts = any(_EXPERT_RE.match(k) for k in reader.tensors)
+            if has_experts:
+                num_layers = int(text_config.num_hidden_layers)
+                num_experts = int(text_config.num_experts)
+                has_lm_prefix = any(
+                    k.startswith("model.language_model.layers.") for k in reader.tensors
                 )
-                for e_id in range(num_experts):
-                    consumed.add(f"{exp_prefix}.{e_id}.gate_up")
-                    consumed.add(f"{exp_prefix}.{e_id}.down")
-                pbase = f"model.layers.{layer_idx}.mlp.experts.routed_experts"
-                loaded_experts.update({f"{pbase}.w13_weight", f"{pbase}.w2_weight"})
+                base_prefix = (
+                    "model.language_model.layers" if has_lm_prefix else "model.layers"
+                )
+                for layer_idx in range(num_layers):
+                    routed = lm_module.model.layers[
+                        layer_idx
+                    ].mlp.experts.routed_experts
+                    quant_method = getattr(routed, "quant_method", None)
+                    if not isinstance(quant_method, FITQMoEMethod):
+                        raise TypeError(
+                            f"Layer {layer_idx} routed_experts requires FITQMoEMethod, "
+                            f"got {type(quant_method).__name__}"
+                        )
+                    exp_prefix = f"{base_prefix}.{layer_idx}.mlp.experts"
+                    quant_method.load_layer_experts(
+                        routed, reader, exp_prefix, device=target_device
+                    )
+                    for e_id in range(num_experts):
+                        consumed.add(f"{exp_prefix}.{e_id}.gate_up")
+                        consumed.add(f"{exp_prefix}.{e_id}.down")
+                    pbase = f"model.layers.{layer_idx}.mlp.experts.routed_experts"
+                    loaded_experts.update({f"{pbase}.w13_weight", f"{pbase}.w2_weight"})
 
             ple_params: set[str] = set()
             if getattr(text_config, "ple_layer_ids", None):
@@ -357,12 +480,27 @@ class FITQModelLoader(BaseModelLoader):
                         {f"{ple_base}.weight", f"{ple_base}.weight_scale"}
                     )
 
-            accounted = loaded_dense | loaded_experts | ple_params
+            draft_optional: set[str] = set()
+            if "drafter" in reader.meta:
+                draft_optional = {
+                    p_name
+                    for p_name in lm_params
+                    if any(
+                        tok in p_name
+                        for tok in (
+                            "embed_tokens",
+                            "lm_head",
+                            "mask_embedding",
+                            "draft_id_to_target_id",
+                        )
+                    )
+                }
+
+            accounted = loaded_dense | loaded_experts | ple_params | draft_optional
             unloaded = sorted(set(lm_params) - accounted)
             if unloaded:
                 raise ValueError(
-                    f"Unloaded Qwen4Exp FITQ parameters ({len(unloaded)}): "
-                    f"{unloaded[:8]}"
+                    f"Unloaded FITQ parameters ({len(unloaded)}): {unloaded[:8]}"
                 )
 
             if hasattr(model, "visual") and not getattr(
@@ -413,14 +551,24 @@ class FITQModelLoader(BaseModelLoader):
 
         target_device = torch.device(vllm_config.device_config.device)
         self._cached_target_device = target_device
-        fitq_path = find_fitq_file(model_config.model)
+        fitq_path = resolve_fitq_file(
+            model_config.model,
+            download_dir=self.load_config.download_dir,
+            revision=model_config.revision,
+            local_files_only=True,
+        )
         if fitq_path is None:
             raise FileNotFoundError(f"No *.fitq file found at {model_config.model!r}")
 
         with FitqReader(fitq_path, verify_header=False) as reader:
             ple_payload, _ = _extract_ple_payload(reader)
+            has_experts = any(_EXPERT_RE.match(k) for k in reader.tensors)
 
-        vllm_config.quant_config = FITQConfig(fitq_ple_payload=ple_payload)
+        vllm_config.quant_config = (
+            FITQConfig(fitq_ple_payload=ple_payload)
+            if has_experts or ple_payload is not None
+            else None
+        )
         with set_default_torch_dtype(model_config.dtype):
             with target_device:
                 model = initialize_model(
