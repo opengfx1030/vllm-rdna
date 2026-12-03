@@ -2302,6 +2302,164 @@ if hasattr(torch.ops, "_rocm_C") and hasattr(
                 return
 
 
+def fitq_decode_tiles_rdna2(
+    streams: torch.Tensor,
+    code_id: int,
+    out_u8: torch.Tensor,
+) -> None:
+    """Decode FITQ trellis tiles [num_tiles, W] u32 -> [num_tiles, 16, 16] uint8."""
+    torch.ops._rocm_C.fitq_decode_tiles_rdna2(streams, code_id, out_u8)
+
+
+def fitq_unrotate_plain8_rdna2(
+    u8: torch.Tensor,
+    s_row: torch.Tensor,
+    sign_in: torch.Tensor,
+    rot_in: int,
+    out_signs: torch.Tensor,
+    rot_out: int,
+    out_f16: torch.Tensor,
+) -> None:
+    """Unrotate FITQ plain8 weight matrix into fp16."""
+    torch.ops._rocm_C.fitq_unrotate_plain8_rdna2(
+        u8, s_row, sign_in, rot_in, out_signs, rot_out, out_f16
+    )
+
+
+def fitq_moe_transform_i8_rdna2(
+    x: torch.Tensor,
+    sign_in: torch.Tensor,
+    rot_in: int,
+    out_i8: torch.Tensor,
+    out_sc: torch.Tensor,
+    out_sum: torch.Tensor,
+) -> None:
+    """Apply FITQ Hadamard input rotation and symmetric per-token INT8 quant."""
+    torch.ops._rocm_C.fitq_moe_transform_i8_rdna2(
+        x, sign_in, rot_in, out_i8, out_sc, out_sum
+    )
+
+
+def fitq_moe_swiglu_transform_i8_rdna2(
+    gu_f16: torch.Tensor,
+    local_eids: torch.Tensor,
+    w13_out_signs: torch.Tensor,
+    w13_rot_out: int,
+    w2_sign_in: torch.Tensor,
+    w2_rot_in: int,
+    out_i8: torch.Tensor,
+    out_sc: torch.Tensor,
+    out_sum: torch.Tensor,
+) -> None:
+    """Fused w13 output unrotation + SwiGLU + w2 input rotation/INT8 quant."""
+    torch.ops._rocm_C.fitq_moe_swiglu_transform_i8_rdna2(
+        gu_f16,
+        local_eids,
+        w13_out_signs,
+        w13_rot_out,
+        w2_sign_in,
+        w2_rot_in,
+        out_i8,
+        out_sc,
+        out_sum,
+    )
+
+
+def fitq_moe_gemm_a8_rdna2(
+    x_i8: torch.Tensor,
+    x_sc: torch.Tensor,
+    x_sum: torch.Tensor,
+    x_src_div: int,
+    sorted_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    ntpp: torch.Tensor,
+    w: dict[str, Any],
+    block_size_m: int,
+    n: int,
+    k: int,
+    out: torch.Tensor,
+) -> None:
+    """Single-launch zero-LDS FITQ A8 sdot4 decode GEMM."""
+    torch.ops._rocm_C.fitq_moe_gemm_a8_rdna2(
+        x_i8,
+        x_sc,
+        x_sum,
+        x_src_div,
+        sorted_ids,
+        expert_ids,
+        ntpp,
+        w["streams"],
+        w["expert_off"],
+        w["expert_code"],
+        w["eff_scale"],
+        out,
+        block_size_m,
+        n,
+        k,
+    )
+
+
+def fitq_moe_prefill_a8_rdna2(
+    x_i8: torch.Tensor,
+    x_sc: torch.Tensor,
+    x_sum: torch.Tensor,
+    x_src_div: int,
+    sorted_ids: torch.Tensor,
+    cta_info: torch.Tensor,
+    w: dict[str, Any],
+    n: int,
+    k: int,
+    out: torch.Tensor,
+) -> None:
+    """Tiled LDS FITQ A8 sdot4 prefill GEMM."""
+    torch.ops._rocm_C.fitq_moe_prefill_a8_rdna2(
+        x_i8,
+        x_sc,
+        x_sum,
+        x_src_div,
+        sorted_ids,
+        cta_info,
+        w["streams"],
+        w["expert_off"],
+        w["expert_code"],
+        w["eff_scale"],
+        out,
+        n,
+        k,
+    )
+
+
+def fitq_moe_unrot_reduce_rdna2(
+    rows: torch.Tensor,
+    local_eids: torch.Tensor,
+    topk_w: torch.Tensor,
+    w2_out_signs: torch.Tensor,
+    w2_rot_out: int,
+    out: torch.Tensor,
+) -> None:
+    """Fused w2 output unrotation and top-k weighted reduction."""
+    torch.ops._rocm_C.fitq_moe_unrot_reduce_rdna2(
+        rows, local_eids, topk_w, w2_out_signs, w2_rot_out, out
+    )
+
+
+if hasattr(torch.ops, "_rocm_C"):
+    for _fitq_op in (
+        "fitq_decode_tiles_rdna2",
+        "fitq_unrotate_plain8_rdna2",
+        "fitq_moe_transform_i8_rdna2",
+        "fitq_moe_swiglu_transform_i8_rdna2",
+        "fitq_moe_gemm_a8_rdna2",
+        "fitq_moe_prefill_a8_rdna2",
+        "fitq_moe_unrot_reduce_rdna2",
+    ):
+        if hasattr(torch.ops._rocm_C, _fitq_op):
+
+            @register_fake(f"_rocm_C::{_fitq_op}")
+            def _fitq_fake(*args) -> None:
+                return
+
+
 if hasattr(torch.ops, "_rocm_C") and hasattr(
     torch.ops._rocm_C, "rdna_hint_flex_dense_gemm_rdna2"
 ):

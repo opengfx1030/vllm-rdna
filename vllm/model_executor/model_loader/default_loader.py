@@ -13,7 +13,7 @@ import torch
 from torch import nn
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
-from vllm.config import ModelConfig, get_current_vllm_config_or_none
+from vllm.config import ModelConfig, VllmConfig, get_current_vllm_config_or_none
 from vllm.config.load import LoadConfig
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import StackedColumnParallelLinear
@@ -399,7 +399,26 @@ class DefaultModelLoader(BaseModelLoader):
         for source in secondary_weights:
             yield from self._get_weights_iterator(source)
 
+    def _fitq_auto_loader(self, model_config: ModelConfig):
+        if self.load_config.load_format != "auto":
+            return None
+        from vllm.model_executor.model_loader.fitq_reader import find_fitq_file
+
+        if find_fitq_file(model_config.model) is None:
+            return None
+        if os.path.isdir(model_config.model) and glob.glob(
+            os.path.join(model_config.model, "*.safetensors")
+        ):
+            return None
+        from vllm.model_executor.model_loader.fitq_loader import FITQModelLoader
+
+        return FITQModelLoader(self.load_config)
+
     def download_model(self, model_config: ModelConfig) -> None:
+        fitq_loader = self._fitq_auto_loader(model_config)
+        if fitq_loader is not None:
+            fitq_loader.download_model(model_config)
+            return
         self._prepare_weights(
             model_name_or_path=model_config.model,
             subfolder=None,
@@ -407,6 +426,14 @@ class DefaultModelLoader(BaseModelLoader):
             fall_back_to_pt=True,
             allow_patterns_overrides=None,
         )
+
+    def load_model(
+        self, vllm_config: VllmConfig, model_config: ModelConfig, prefix: str = ""
+    ) -> nn.Module:
+        fitq_loader = self._fitq_auto_loader(model_config)
+        if fitq_loader is not None:
+            return fitq_loader.load_model(vllm_config, model_config, prefix=prefix)
+        return super().load_model(vllm_config, model_config, prefix=prefix)
 
     def _init_mm_encoder_only_weight_filter(
         self, model: nn.Module, model_config: ModelConfig
