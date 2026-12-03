@@ -8,6 +8,8 @@ FITQ Specification v1 (https://github.com/Morrowmake/fitq).
 
 from __future__ import annotations
 
+import contextlib
+import gc
 import hashlib
 import json
 import mmap
@@ -232,9 +234,15 @@ class FitqReader:
         return h.hexdigest()
 
     def close(self) -> None:
-        if self._mm is not None:
-            self._mm.close()
+        mm = self._mm
+        if mm is not None:
             self._mm = None
+            try:
+                mm.close()
+            except BufferError:
+                gc.collect()
+                with contextlib.suppress(BufferError):
+                    mm.close()
 
     def __enter__(self) -> FitqReader:
         return self
