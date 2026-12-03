@@ -402,13 +402,17 @@ class DefaultModelLoader(BaseModelLoader):
     def _fitq_auto_loader(self, model_config: ModelConfig):
         if self.load_config.load_format != "auto":
             return None
-        from vllm.model_executor.model_loader.fitq_reader import find_fitq_file
+        from vllm.model_executor.model_loader.fitq_reader import resolve_fitq_file
 
-        if find_fitq_file(model_config.model) is None:
+        fitq_path = resolve_fitq_file(
+            model_config.model,
+            download_dir=self.load_config.download_dir,
+            revision=model_config.revision,
+            local_files_only=True,
+        )
+        if fitq_path is None:
             return None
-        if os.path.isdir(model_config.model) and glob.glob(
-            os.path.join(model_config.model, "*.safetensors")
-        ):
+        if glob.glob(os.path.join(str(fitq_path.parent), "*.safetensors")):
             return None
         from vllm.model_executor.model_loader.fitq_loader import FITQModelLoader
 
