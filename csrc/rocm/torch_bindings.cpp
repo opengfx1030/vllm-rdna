@@ -1979,6 +1979,67 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
   rocm_ops.impl("hi2_moe_forward_a8_rdna2", torch::kCUDA,
                 &hi2_moe_forward_a8_rdna2);
 
+  // FITQ RDNA2 kernels (csrc/rocm/fitq_rdna2.cu).
+  rocm_ops.def(
+      "fitq_decode_tiles_rdna2(Tensor streams, int code_id, "
+      "Tensor! out_u8) -> ()");
+  rocm_ops.impl("fitq_decode_tiles_rdna2", torch::kCUDA,
+                &fitq_decode_tiles_rdna2);
+
+  rocm_ops.def(
+      "fitq_unrotate_plain8_rdna2(Tensor u8, Tensor s_row, Tensor sign_in, "
+      "int rot_in, Tensor out_signs, int rot_out, Tensor! out_f16) -> ()");
+  rocm_ops.impl("fitq_unrotate_plain8_rdna2", torch::kCUDA,
+                &fitq_unrotate_plain8_rdna2);
+
+  rocm_ops.def(
+      "fitq_moe_transform_i8_rdna2(Tensor x, Tensor sign_in, int rot_in, "
+      "Tensor! out_i8, Tensor! out_sc, Tensor! out_sum) -> ()");
+  rocm_ops.impl("fitq_moe_transform_i8_rdna2", torch::kCUDA,
+                &fitq_moe_transform_i8_rdna2);
+
+  rocm_ops.def(
+      "fitq_moe_swiglu_transform_i8_rdna2(Tensor gu_f16, Tensor local_eids, "
+      "Tensor w13_out_signs, int w13_rot_out, Tensor w2_sign_in, int "
+      "w2_rot_in, "
+      "Tensor! out_i8, Tensor! out_sc, Tensor! out_sum) -> ()");
+  rocm_ops.impl("fitq_moe_swiglu_transform_i8_rdna2", torch::kCUDA,
+                &fitq_moe_swiglu_transform_i8_rdna2);
+
+  rocm_ops.def(
+      "fitq_moe_gemm_a8_rdna2(Tensor x_i8, Tensor x_sc, Tensor x_sum, "
+      "int x_src_div, Tensor sorted_ids, Tensor expert_ids, Tensor ntpp, "
+      "Tensor streams, Tensor expert_off, Tensor expert_code, "
+      "Tensor eff_scale, Tensor! out, int block_size_m, int n, int k) -> ()");
+  rocm_ops.impl("fitq_moe_gemm_a8_rdna2", torch::kCUDA,
+                &fitq_moe_gemm_a8_rdna2);
+
+  rocm_ops.def(
+      "fitq_moe_prefill_a8_rdna2(Tensor x_i8, Tensor x_sc, Tensor x_sum, "
+      "int x_src_div, Tensor sorted_ids, Tensor cta_info, Tensor streams, "
+      "Tensor expert_off, Tensor expert_code, Tensor eff_scale, Tensor! out, "
+      "int n, int k) -> ()");
+  rocm_ops.impl("fitq_moe_prefill_a8_rdna2", torch::kCUDA,
+                &fitq_moe_prefill_a8_rdna2);
+
+  rocm_ops.def(
+      "fitq_moe_unrot_reduce_rdna2(Tensor rows, Tensor local_eids, "
+      "Tensor topk_w, Tensor w2_out_signs, int w2_rot_out, Tensor! out) -> ()");
+  rocm_ops.impl("fitq_moe_unrot_reduce_rdna2", torch::kCUDA,
+                &fitq_moe_unrot_reduce_rdna2);
+
+  rocm_ops.def(
+      "fitq_map_eids_rdna2(Tensor topk_ids, Tensor expert_map, "
+      "Tensor! out_local_eids) -> ()");
+  rocm_ops.impl("fitq_map_eids_rdna2", torch::kCUDA, &fitq_map_eids_rdna2);
+
+  rocm_ops.def(
+      "fitq_moe_decode_splitk_a8_rdna2(Tensor x_i8, Tensor x_sc, Tensor x_sum, "
+      "int x_src_div, Tensor local_eids, Tensor streams, Tensor expert_off, "
+      "Tensor expert_code, Tensor eff_scale, Tensor! out, int n, int k) -> ()");
+  rocm_ops.impl("fitq_moe_decode_splitk_a8_rdna2", torch::kCUDA,
+                &fitq_moe_decode_splitk_a8_rdna2);
+
   // HYV4-Flash RDNA2 kernels (csrc/rocm/rdna/hy4/).
   rocm_ops.def("sigmoid_gate_mul_rdna2(Tensor x, Tensor gate) -> Tensor");
   rocm_ops.impl("sigmoid_gate_mul_rdna2", torch::kCUDA,

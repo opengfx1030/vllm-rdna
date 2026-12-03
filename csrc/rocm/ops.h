@@ -2041,6 +2041,46 @@ void hi2_moe_forward_a8_rdna2(
     int64_t hidden_dim, int64_t k13, int64_t k2, double gate_cap, double up_cap,
     int64_t act_mode, torch::Tensor act_i8, torch::Tensor act_sc,
     torch::Tensor inter_f16, torch::Tensor out);
+
+// FITQ RDNA2 (gfx1030) kernels (csrc/rocm/fitq_rdna2.cu).
+void fitq_decode_tiles_rdna2(torch::Tensor streams, int64_t code_id,
+                             torch::Tensor out_u8);
+void fitq_unrotate_plain8_rdna2(torch::Tensor u8, torch::Tensor s_row,
+                                torch::Tensor sign_in, int64_t rot_in,
+                                torch::Tensor out_signs, int64_t rot_out,
+                                torch::Tensor out_f16);
+void fitq_moe_transform_i8_rdna2(torch::Tensor x, torch::Tensor sign_in,
+                                 int64_t rot_in, torch::Tensor out_i8,
+                                 torch::Tensor out_sc, torch::Tensor out_sum);
+void fitq_moe_swiglu_transform_i8_rdna2(
+    torch::Tensor gu_f16, torch::Tensor local_eids, torch::Tensor w13_out_signs,
+    int64_t w13_rot_out, torch::Tensor w2_sign_in, int64_t w2_rot_in,
+    torch::Tensor out_i8, torch::Tensor out_sc, torch::Tensor out_sum);
+void fitq_moe_gemm_a8_rdna2(torch::Tensor x_i8, torch::Tensor x_sc,
+                            torch::Tensor x_sum, int64_t x_src_div,
+                            torch::Tensor sorted_ids, torch::Tensor expert_ids,
+                            torch::Tensor ntpp, torch::Tensor streams,
+                            torch::Tensor expert_off, torch::Tensor expert_code,
+                            torch::Tensor eff_scale, torch::Tensor out,
+                            int64_t block_size_m, int64_t n, int64_t k);
+void fitq_moe_prefill_a8_rdna2(torch::Tensor x_i8, torch::Tensor x_sc,
+                               torch::Tensor x_sum, int64_t x_src_div,
+                               torch::Tensor sorted_ids, torch::Tensor cta_info,
+                               torch::Tensor streams, torch::Tensor expert_off,
+                               torch::Tensor expert_code,
+                               torch::Tensor eff_scale, torch::Tensor out,
+                               int64_t n, int64_t k);
+void fitq_moe_unrot_reduce_rdna2(torch::Tensor rows, torch::Tensor local_eids,
+                                 torch::Tensor topk_w,
+                                 torch::Tensor w2_out_signs, int64_t w2_rot_out,
+                                 torch::Tensor out);
+void fitq_map_eids_rdna2(torch::Tensor topk_ids, torch::Tensor expert_map,
+                         torch::Tensor out_local_eids);
+void fitq_moe_decode_splitk_a8_rdna2(
+    torch::Tensor x_i8, torch::Tensor x_sc, torch::Tensor x_sum,
+    int64_t x_src_div, torch::Tensor local_eids, torch::Tensor streams,
+    torch::Tensor expert_off, torch::Tensor expert_code,
+    torch::Tensor eff_scale, torch::Tensor out, int64_t n, int64_t k);
 // RDNA3.5 only: Fused Gated Delta Net prefill kernel.
 // Mutates `out` and `final_state` in place.
 void rdna35_gdn_chunked(torch::Tensor& q, torch::Tensor& k, torch::Tensor& v,

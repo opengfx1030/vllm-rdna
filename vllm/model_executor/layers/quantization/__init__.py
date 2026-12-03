@@ -41,6 +41,7 @@ QuantizationMethods = Literal[
     "gpt_oss_mxfp4",
     "deepseek_v4_fp8",
     "exl3",
+    "fitq",
     "online",
     # Below are online quant shorthand names (see vllm.config.quantization).
     # Listed here as strings to avoid a circular import; kept in sync with
@@ -158,6 +159,7 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
     from .exl3 import Exl3Config
     from .experts_int8 import ExpertsInt8Config
     from .fbgemm_fp8 import FBGEMMFp8Config
+    from .fitq import FITQConfig
     from .fp8 import Fp8Config
     from .hi2 import HI2Config
     from .humming import HummingConfig
@@ -198,6 +200,7 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
         "mxfp4": Mxfp4Config,
         "gpt_oss_mxfp4": GptOssMxfp4Config,
         "exl3": Exl3Config,
+        "fitq": FITQConfig,
         **{name: RdnaHintFlexConfig for name in RDNA_HINT_FLEX_QUANT_METHOD_NAMES},
         **{name: HI2Config for name in HI2_QUANT_METHOD_NAMES},
         "deepseek_v4_fp8": deepseek_config,
