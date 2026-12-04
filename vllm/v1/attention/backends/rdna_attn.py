@@ -4,18 +4,20 @@
 
 Independent of RocmAttentionImpl/rocm_attn.py so upstream changes to the
 ROCM dispatcher cannot touch FA-RDNA2. Kernels live in
-``csrc/rocm/fa_rdna2.cu`` and are loaded by
-``vllm/v1/attention/ops/fa_rdna2_backend.py`` via compiled ROCm custom ops.
+``csrc/rocm/fa_rdna2_*.cu`` and ``csrc/rocm/int8_fp16_kv_cache.cu`` and are
+loaded by ``vllm/v1/attention/ops/fa_rdna2_backend.py`` via compiled ROCm
+custom ops.
 
 Selected on gfx1030 when VLLM_USE_RDNA2_FA=1 (see platforms/rocm.py).
 Coverage: head_size {128, 256}, fp16 or bf16, with a non-quantized KV cache
-or the opt-in int4_fp16_block KV cache (fp16 only). Unsupported combinations
-are rejected during backend selection.
+or the opt-in int4_fp16_block / int8_fp16_block KV caches (fp16 only).
+Unsupported combinations are rejected during backend selection.
 """
 
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, ClassVar
 
@@ -46,6 +48,7 @@ from vllm.v1.attention.ops.int4_fp16_kv_layout import (
     int4_fp16_cache_view,
     int4_fp16_read_views,
     int4_fp16_record_bytes,
+    int4_kv_rht_enabled,
 )
 from vllm.v1.attention.ops.int8_fp16_kv_layout import (
     int8_fp16_cache_view,
@@ -93,15 +96,51 @@ def _on_gfx10x() -> bool:
 
 
 def is_available() -> bool:
-    return os.environ.get("VLLM_USE_RDNA2_FA", "1") == "1" and _on_gfx10x()
+    return (
+        os.environ.get("VLLM_USE_RDNA2_FA", "1").strip().lower()
+        not in ("0", "false", "no", "off")
+        and _on_gfx10x()
+    )
+
+
+def _env_flag(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() not in ("0", "false", "no", "off", "")
+
+
+@dataclass(frozen=True)
+class RdnaAttnConfig:
+    """Typed runtime configuration parsed once per RDNA_ATTN component init."""
+
+    gqa_mode: str = "subgroup"
+    split_decode: bool = True
+    verify_full_graph: bool = True
+    unfused_prefill: unfused_prefill.UnfusedPrefillConfig | None = None
+    int4_kv_rht: bool = True
+
+    @classmethod
+    def from_env(cls) -> RdnaAttnConfig:
+        gqa_mode = (
+            os.environ.get("VLLM_FA_RDNA2_GQA_MODE", "subgroup").strip().lower()
+            or "subgroup"
+        )
+        return cls(
+            gqa_mode=gqa_mode,
+            split_decode=_env_flag("VLLM_FA_RDNA2_SPLIT_DECODE", True),
+            verify_full_graph=_env_flag("VLLM_FA_RDNA2_VERIFY_FULL_GRAPH", True),
+            unfused_prefill=unfused_prefill.config_from_env(),
+            int4_kv_rht=int4_kv_rht_enabled(),
+        )
 
 
 def _gqa_mode() -> str:
-    return os.environ.get("VLLM_FA_RDNA2_GQA_MODE", "subgroup")
+    return RdnaAttnConfig.from_env().gqa_mode
 
 
 def _split_decode_enabled() -> bool:
-    return os.environ.get("VLLM_FA_RDNA2_SPLIT_DECODE", "1") == "1"
+    return RdnaAttnConfig.from_env().split_decode
 
 
 _fa_rdna2_module = None
@@ -206,12 +245,17 @@ class RdnaAttentionMetadataBuilder(AttentionMetadataBuilder[RdnaAttentionMetadat
     # metadata updates in place between speculative steps (skip the rebuild).
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
     supports_draft_decode_metadata_update = True
+    _unfused_min_q: int = 0
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        unfused_cfg = unfused_prefill.config_from_env()
-        self._unfused_min_q = unfused_cfg.min_q if unfused_cfg is not None else 0
-        if _split_decode_enabled():
+        self._config = RdnaAttnConfig.from_env()
+        self._unfused_min_q = (
+            self._config.unfused_prefill.min_q
+            if self._config.unfused_prefill is not None
+            else 0
+        )
+        if self._config.split_decode:
             self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
 
     @classmethod
@@ -220,12 +264,10 @@ class RdnaAttentionMetadataBuilder(AttentionMetadataBuilder[RdnaAttentionMetadat
         vllm_config: VllmConfig,
         kv_cache_spec: KVCacheSpec,
     ) -> AttentionCGSupport:
-        if (
-            _split_decode_enabled()
-            and os.environ.get("VLLM_FA_RDNA2_VERIFY_FULL_GRAPH", "1") == "1"
-        ):
+        cfg = RdnaAttnConfig.from_env()
+        if cfg.split_decode and cfg.verify_full_graph:
             return AttentionCGSupport.UNIFORM_BATCH
-        return cls._cudagraph_support
+        return AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
 
     def build(
         self,
@@ -353,9 +395,10 @@ class RdnaAttentionImpl(AttentionImpl):
             self.sliding_window = (-1, -1)
         else:
             self.sliding_window = (sliding_window - 1, 0)
+        self._config = RdnaAttnConfig.from_env()
         # Opt-in: long prefill chunks as rocBLAS GEMMs (VLLM_FA_RDNA2_UNFUSED_PREFILL).
         self._unfused = (
-            unfused_prefill.config_from_env()
+            self._config.unfused_prefill
             if head_size in _UNFUSED_HEAD_SIZES and not self._is_packed_fp16
             else None
         )
@@ -390,6 +433,70 @@ class RdnaAttentionImpl(AttentionImpl):
         num_kv_heads = key_cache.shape[1] if key_cache.dim() >= 2 else 0
         return not (
             num_q_heads > 0 and num_kv_heads > 0 and num_q_heads % num_kv_heads != 0
+        )
+
+    def _dispatch_decode_prefill_split(
+        self,
+        q: torch.Tensor,
+        dst: torch.Tensor,
+        attn_metadata: RdnaAttentionMetadata,
+        *,
+        max_split_decode_rows: int | None,
+        run_decode: Callable[
+            [
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor | None,
+                torch.Tensor,
+            ],
+            None,
+        ],
+        run_prefill: Callable[
+            [torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int],
+            None,
+        ],
+    ) -> None:
+        num_tokens = attn_metadata.num_actual_tokens
+        if attn_metadata.max_query_len <= 1:
+            run_decode(
+                q,
+                attn_metadata.block_table,
+                attn_metadata.seq_lens,
+                attn_metadata.query_start_loc,
+                dst,
+            )
+            return
+        nd = attn_metadata.num_decodes
+        nd_tok = attn_metadata.num_decode_tokens
+        if nd_tok and (
+            max_split_decode_rows is None
+            or nd_tok * self.num_heads <= max_split_decode_rows
+        ):
+            run_decode(
+                q[:nd_tok],
+                attn_metadata.block_table[:nd],
+                attn_metadata.seq_lens[:nd],
+                attn_metadata.decode_query_start_loc,
+                dst[:nd_tok],
+            )
+            if nd_tok < num_tokens:
+                run_prefill(
+                    q[nd_tok:],
+                    attn_metadata.block_table[nd:],
+                    attn_metadata.prefill_query_start_loc,
+                    attn_metadata.seq_lens[nd:],
+                    dst[nd_tok:],
+                    nd,
+                )
+            return
+        run_prefill(
+            q,
+            attn_metadata.block_table,
+            attn_metadata.query_start_loc,
+            attn_metadata.seq_lens,
+            dst,
+            0,
         )
 
     def forward(
@@ -430,21 +537,6 @@ class RdnaAttentionImpl(AttentionImpl):
         seqused_k = attn_metadata.seq_lens
         block_table = attn_metadata.block_table
 
-        # FA-RDNA2 + MTP-verify has known online-softmax split-K drift
-        # versus the Triton fallback; the prior gate used a `max_seqlen_q
-        # == 3` heuristic, but that fired on every chunked-prefill step
-        # with three tokens-per-sequence (Qwen3.5 hybrid) producing the
-        # 'RDNA_ATTN: MTP verify pass routed to fallback for numerics.'
-        # crash on non-MTP probes. We have not measured MTP on this path
-        # so the gate is opt-in via VLLM_FARDNA2_ENABLE_SPEC_GATE=1.
-        _spec_gate_enabled = os.environ.get("VLLM_FARDNA2_ENABLE_SPEC_GATE", "0") == "1"
-        if _spec_gate_enabled:
-            _spec_q = int(os.environ.get("VLLM_FARDNA2_SPEC_VERIFY_Q_LEN", "3"))
-            if max_seqlen_q == _spec_q and num_actual_tokens <= 16 * seqused_k.size(0):
-                raise NotImplementedError(
-                    "RDNA_ATTN: MTP verify pass routed to fallback for numerics."
-                )
-
         fa = _get_fa_rdna2_module()
         sliding_window = (
             self.sliding_window[0] + 1 if self.sliding_window[0] >= 0 else 0
@@ -480,90 +572,83 @@ class RdnaAttentionImpl(AttentionImpl):
                 dst,
                 causal=attn_metadata.causal,
             )
-        elif max_seqlen_q <= 1:
-            # hippihx V1 (VLLM_HIPPIHX=1): writes straight into `output`
-            # when its attention.fa_fdot2 plan is ready; otherwise the
-            # extras kernel below runs unchanged.
-            if hippihx_v1.enabled() and hippihx_v1.fa_fdot2_decode(
+        elif (
+            max_seqlen_q <= 1
+            and hippihx_v1.enabled()
+            and hippihx_v1.fa_fdot2_decode(
                 query[:num_actual_tokens],
                 key_cache,
                 value_cache,
                 block_table,
                 seqused_k,
-                output[:num_actual_tokens].view(
-                    num_actual_tokens, self.num_heads, self.head_size
-                ),
+                out,
                 block_size=paged_block_size,
                 kv_splits=16,
                 sliding_window=sliding_window,
                 scale=self.scale,
-            ):
-                return output
-            # kv_splits=16: sweep 2026-09-04 showed s16 >= s8 at every
-            # (ctx, batch) cell for both D=256 geometries (Ornith
-            # H_q16/H_kv4, Qwen3.8-27B-rank H_q6/H_kv1); decode CTAs are
-            # few (B*H_q) so more splits = more occupancy, and the
-            # combine stage costs <10 us.
-            fa.fa_rdna2_decode_paged(
-                q,
-                key_cache,
-                value_cache,
-                block_table,
-                seqused_k,
-                paged_block_size,
-                kv_splits=16,
-                sliding_window=sliding_window,
-                scale=self.scale,
-                out=dst,
             )
+        ):
+            return output
         else:
-            nd = attn_metadata.num_decodes
-            nd_tok = attn_metadata.num_decode_tokens
-            if nd_tok and nd_tok * self.num_heads <= _SPLIT_DECODE_MAX_ROWS:
-                # Verify rows and short extends: one split-K CTA group per
-                # query token instead of one prefill CTA walking the whole
-                # KV range per 16-64 query rows.
+
+            def _run_fp16_decode(
+                q_part: torch.Tensor,
+                bt_part: torch.Tensor,
+                seq_part: torch.Tensor,
+                cu_query: torch.Tensor | None,
+                target: torch.Tensor,
+            ) -> None:
+                # kv_splits=16: higher CU occupancy at small decoded token counts.
                 fa.fa_rdna2_decode_paged(
-                    q[:nd_tok],
+                    q_part,
                     key_cache,
                     value_cache,
-                    block_table[:nd],
-                    seqused_k[:nd],
+                    bt_part,
+                    seq_part,
                     paged_block_size,
                     kv_splits=16,
                     sliding_window=sliding_window,
                     scale=self.scale,
-                    out=dst[:nd_tok],
-                    cu_query_lens=attn_metadata.decode_query_start_loc,
+                    out=target,
+                    cu_query_lens=None if max_seqlen_q <= 1 else cu_query,
                 )
-                if nd_tok < num_actual_tokens:
-                    self._forward_prefill(
-                        q[nd_tok:],
-                        key_cache,
-                        value_cache,
-                        block_table[nd:],
-                        attn_metadata.prefill_query_start_loc,
-                        seqused_k[nd:],
-                        attn_metadata.max_prefill_seq_len,
-                        paged_block_size,
-                        sliding_window,
-                        dst[nd_tok:],
-                        host_rows=self._host_rows(attn_metadata, nd),
-                    )
-            else:
+
+            def _run_fp16_prefill(
+                q_part: torch.Tensor,
+                bt_part: torch.Tensor,
+                cu_q: torch.Tensor,
+                seq_part: torch.Tensor,
+                target: torch.Tensor,
+                first_row: int,
+            ) -> None:
+                max_k = (
+                    attn_metadata.max_prefill_seq_len
+                    if first_row > 0
+                    else attn_metadata.max_seq_len
+                )
                 self._forward_prefill(
-                    q,
+                    q_part,
                     key_cache,
                     value_cache,
-                    block_table,
-                    attn_metadata.query_start_loc,
-                    seqused_k,
-                    attn_metadata.max_seq_len,
+                    bt_part,
+                    cu_q,
+                    seq_part,
+                    max_k,
                     paged_block_size,
                     sliding_window,
-                    dst,
-                    host_rows=self._host_rows(attn_metadata, 0),
+                    target,
+                    host_rows=self._host_rows(attn_metadata, first_row),
                 )
+
+            self._dispatch_decode_prefill_split(
+                q,
+                dst,
+                attn_metadata,
+                max_split_decode_rows=_SPLIT_DECODE_MAX_ROWS,
+                run_decode=_run_fp16_decode,
+                run_prefill=_run_fp16_prefill,
+            )
+
         if dst is not out:
             out.copy_(dst)
         return output
@@ -618,6 +703,16 @@ class RdnaAttentionImpl(AttentionImpl):
             if self._is_int4_fp16
             else fa.fa_rdna2_paged_int8_fp16_block
         )
+        extra_kwargs = (
+            {"use_rht": self._config.int4_kv_rht} if self._is_int4_fp16 else {}
+        )
+
+        if (
+            metadata.max_query_len > 1
+            and metadata.num_decode_tokens
+            and metadata.decode_query_start_loc is None
+        ):
+            raise ValueError(f"{self.kv_cache_dtype} decode query ranges are missing")
 
         def run(q_part, table, cu_query, seq_lens, decode, target):
             attn_fn(
@@ -635,60 +730,21 @@ class RdnaAttentionImpl(AttentionImpl):
                 scale=self.scale,
                 decode=decode,
                 out=target,
+                **extra_kwargs,
             )
 
-        nd, nd_tokens = metadata.num_decodes, metadata.num_decode_tokens
-        if metadata.max_query_len <= 1:
-            run(
-                q,
-                metadata.block_table,
-                metadata.query_start_loc,
-                metadata.seq_lens,
-                True,
-                dst,
-            )
-        elif nd_tokens:
-            # Mixed batch: the decode rows take the split-K decode kernel and
-            # the prefill rows the streaming prefill kernel.
-            #
-            # There is deliberately no row-count gate here. The prefill
-            # kernel has no split-K over the KV range, so a decode row routed
-            # through it gets one CTA that walks the whole context: at a 16k
-            # context that is a handful of CTAs on a 72-CU GPU. The decode
-            # kernel splits the KV range 16 ways, so it stays occupied
-            # whatever the batch size. Gating the split on the row count
-            # therefore turned a high-concurrency batch into a streaming
-            # kernel with almost no parallelism.
-            if metadata.decode_query_start_loc is None:
-                raise ValueError(
-                    f"{self.kv_cache_dtype} decode query ranges are missing"
-                )
-            run(
-                q[:nd_tokens],
-                metadata.block_table[:nd],
-                metadata.decode_query_start_loc,
-                metadata.seq_lens[:nd],
-                True,
-                dst[:nd_tokens],
-            )
-            if nd_tokens < num_tokens:
-                run(
-                    q[nd_tokens:],
-                    metadata.block_table[nd:],
-                    metadata.prefill_query_start_loc,
-                    metadata.seq_lens[nd:],
-                    False,
-                    dst[nd_tokens:],
-                )
-        else:
-            run(
-                q,
-                metadata.block_table,
-                metadata.query_start_loc,
-                metadata.seq_lens,
-                False,
-                dst,
-            )
+        # Packed INT4/INT8 keep max_split_decode_rows=None (no row-count gate)
+        # so split-K decode continues across all decode batches.
+        self._dispatch_decode_prefill_split(
+            q,
+            dst,
+            metadata,
+            max_split_decode_rows=None,
+            run_decode=lambda qp, bt, sl, cu, tgt: run(qp, bt, cu, sl, True, tgt),
+            run_prefill=lambda qp, bt, cu, sl, tgt, _row: run(
+                qp, bt, cu, sl, False, tgt
+            ),
+        )
         if dst is not out:
             out.copy_(dst)
         return output
@@ -846,7 +902,7 @@ class RdnaAttentionImpl(AttentionImpl):
         logger.info_once("RDNA_ATTN: unfused prefill attention is serving long chunks")
         return True
 
-    def _forward_prefill_kernels(
+    def _forward_prefill_legacy(
         self,
         q: torch.Tensor,
         key_cache: torch.Tensor,
@@ -858,33 +914,11 @@ class RdnaAttentionImpl(AttentionImpl):
         paged_block_size: int,
         sliding_window: int,
         dst: torch.Tensor,
-        causal: bool = True,
     ) -> None:
         fa = _get_fa_rdna2_module()
-        _num_seqs = seqused_k.size(0)
-        _kv_splits = min(8, (max_seqlen_k + 1023) // 1024)
-        if (
-            self.num_kv_heads
-            and self.num_heads % self.num_kv_heads == 0
-            and (_gqa_mode() == "subgroup" or q.dtype == torch.bfloat16 or not causal)
-        ):
-            # O and softmax stay in registers. BF16 groups of four use four
-            # heads per CTA; FP16 keeps its existing two-head or one-head
-            # tiles. Other FP16 GQA modes use the kernels below.
-            fa.fa_rdna2_prefill_paged_varlen_gqa(
-                q,
-                key_cache,
-                value_cache,
-                block_table,
-                cu_seqlens_q,
-                seqused_k,
-                paged_block_size,
-                causal=causal,
-                sliding_window=sliding_window,
-                scale=self.scale,
-                out=dst,
-            )
-        elif max_seqlen_k < 4096 and self.head_size == 128:
+        num_seqs = seqused_k.size(0)
+        kv_splits = min(8, (max_seqlen_k + 1023) // 1024)
+        if max_seqlen_k < 4096 and self.head_size == 128:
             fa.fa_rdna2_prefill_paged_varlen_short(
                 q,
                 key_cache,
@@ -898,7 +932,7 @@ class RdnaAttentionImpl(AttentionImpl):
                 scale=self.scale,
                 out=dst,
             )
-        elif _kv_splits >= 2 and _num_seqs <= 4 and self.num_heads * _kv_splits >= 64:
+        elif kv_splits >= 2 and num_seqs <= 4 and self.num_heads * kv_splits >= 64:
             fa.fa_rdna2_prefill_paged_varlen_splitk(
                 q,
                 key_cache,
@@ -908,7 +942,7 @@ class RdnaAttentionImpl(AttentionImpl):
                 seqused_k,
                 paged_block_size,
                 causal=True,
-                kv_splits=_kv_splits,
+                kv_splits=kv_splits,
                 sliding_window=sliding_window,
                 scale=self.scale,
                 out=dst,
@@ -928,6 +962,56 @@ class RdnaAttentionImpl(AttentionImpl):
                 out=dst,
             )
 
+    def _forward_prefill_kernels(
+        self,
+        q: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        block_table: torch.Tensor,
+        cu_seqlens_q: torch.Tensor,
+        seqused_k: torch.Tensor,
+        max_seqlen_k: int,
+        paged_block_size: int,
+        sliding_window: int,
+        dst: torch.Tensor,
+        causal: bool = True,
+    ) -> None:
+        if (
+            self.num_kv_heads
+            and self.num_heads % self.num_kv_heads == 0
+            and (
+                self._config.gqa_mode == "subgroup"
+                or q.dtype == torch.bfloat16
+                or not causal
+            )
+        ):
+            _get_fa_rdna2_module().fa_rdna2_prefill_paged_varlen_gqa(
+                q,
+                key_cache,
+                value_cache,
+                block_table,
+                cu_seqlens_q,
+                seqused_k,
+                paged_block_size,
+                causal=causal,
+                sliding_window=sliding_window,
+                scale=self.scale,
+                out=dst,
+            )
+            return
+        self._forward_prefill_legacy(
+            q,
+            key_cache,
+            value_cache,
+            block_table,
+            cu_seqlens_q,
+            seqused_k,
+            max_seqlen_k,
+            paged_block_size,
+            sliding_window,
+            dst,
+        )
+
     forward_includes_kv_cache_update: bool = False
 
     @eager_break_during_capture
@@ -944,7 +1028,7 @@ class RdnaAttentionImpl(AttentionImpl):
         if self._is_int4_fp16:
             cache = _int4_fp16_cache_view(kv_cache, self.num_kv_heads, self.head_size)
             _get_fa_rdna2_module().reshape_and_cache_int4_fp16_rdna2(
-                key, value, cache, slot_mapping
+                key, value, cache, slot_mapping, use_rht=self._config.int4_kv_rht
             )
             return
         if self._is_int8_fp16:

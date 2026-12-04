@@ -170,7 +170,16 @@ if TYPE_CHECKING:
     VLLM_RDNA_MOE_RESIDENT: bool = False
     VLLM_RDNA_MOE_RESIDENT_SKINNY: bool = False
     VLLM_ROCM_SHUFFLE_KV_CACHE_LAYOUT: bool = False
-    VLLM_USE_RDNA2_FA: bool = True
+    VLLM_USE_RDNA2_FA: bool = False
+    VLLM_FA_RDNA2_GQA_DECODE: bool = False
+    VLLM_FA_RDNA2_GQA_MODE: str = "subgroup"
+    VLLM_FA_RDNA2_SPLIT_DECODE: bool = True
+    VLLM_FA_RDNA2_VERIFY_FULL_GRAPH: bool = True
+    VLLM_FA_RDNA2_UNFUSED_PREFILL: bool = False
+    VLLM_FA_RDNA2_UNFUSED_PREFILL_MIN_Q: int = 64
+    VLLM_FA_RDNA2_UNFUSED_PREFILL_SCRATCH_MB: int = 768
+    VLLM_FA_RDNA2_UNFUSED_PREFILL_QBLOCK: int = 512
+    VLLM_RDNA_INT4_KV_RHT: bool = True
     VLLM_FORCE_CUSTOM_ALL_REDUCE: bool = False
     # MoE epilogue accumulation mode for the gfx1030 RDNA2 kernels. Default
     # (False): the legacy packed-fp16 CAS-64 atomic add (atomic_add_pk4_f16),
@@ -1612,6 +1621,37 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # here so users explicitly enable it; the rdna_fork flips this to True.
     "VLLM_USE_RDNA2_FA": lambda: (
         os.getenv("VLLM_USE_RDNA2_FA", "False").lower() in ("true", "1")
+    ),
+    # RDNA_ATTN (FA-RDNA2) configuration and kernel tuning knobs.
+    "VLLM_FA_RDNA2_GQA_DECODE": lambda: (
+        os.getenv("VLLM_FA_RDNA2_GQA_DECODE", "0").lower() in ("true", "1")
+    ),
+    "VLLM_FA_RDNA2_GQA_MODE": lambda: (
+        os.getenv("VLLM_FA_RDNA2_GQA_MODE", "subgroup").strip().lower() or "subgroup"
+    ),
+    "VLLM_FA_RDNA2_SPLIT_DECODE": lambda: (
+        os.getenv("VLLM_FA_RDNA2_SPLIT_DECODE", "1").strip().lower()
+        not in ("0", "false", "no", "off")
+    ),
+    "VLLM_FA_RDNA2_VERIFY_FULL_GRAPH": lambda: (
+        os.getenv("VLLM_FA_RDNA2_VERIFY_FULL_GRAPH", "1").strip().lower()
+        not in ("0", "false", "no", "off")
+    ),
+    "VLLM_FA_RDNA2_UNFUSED_PREFILL": lambda: (
+        os.getenv("VLLM_FA_RDNA2_UNFUSED_PREFILL", "0").strip().lower() in ("true", "1")
+    ),
+    "VLLM_FA_RDNA2_UNFUSED_PREFILL_MIN_Q": lambda: int(
+        os.getenv("VLLM_FA_RDNA2_UNFUSED_PREFILL_MIN_Q", "64")
+    ),
+    "VLLM_FA_RDNA2_UNFUSED_PREFILL_SCRATCH_MB": lambda: int(
+        os.getenv("VLLM_FA_RDNA2_UNFUSED_PREFILL_SCRATCH_MB", "768")
+    ),
+    "VLLM_FA_RDNA2_UNFUSED_PREFILL_QBLOCK": lambda: int(
+        os.getenv("VLLM_FA_RDNA2_UNFUSED_PREFILL_QBLOCK", "512")
+    ),
+    "VLLM_RDNA_INT4_KV_RHT": lambda: (
+        os.getenv("VLLM_RDNA_INT4_KV_RHT", "1").strip().lower()
+        not in ("0", "false", "no", "off")
     ),
     # Bypass the "no more than two PCIe-only GPUs" XGMI-topology gate in
     # CustomAllreduce. For RDNA systems where PCIe P2P actually works

@@ -188,8 +188,18 @@ def main():
     parser.add_argument("--stress-scales", action="store_true")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[3]
+    if args.fa_source:
+        fa_sources = [args.fa_source]
+    else:
+        fa_sources = [
+            root / "csrc/rocm/fa_rdna2_cache.cu",
+            root / "csrc/rocm/fa_rdna2_decode.cu",
+            root / "csrc/rocm/fa_rdna2_int4.cu",
+            root / "csrc/rocm/fa_rdna2_legacy.cu",
+            root / "csrc/rocm/fa_rdna2_prefill.cu",
+        ]
     sources = [
-        args.fa_source or root / "csrc/rocm/fa_rdna2.cu",
+        *fa_sources,
         root / "csrc/rocm/int4_fp16_kv_cache.cu",
         Path(__file__).with_name("native_bindings.cpp"),
     ]
