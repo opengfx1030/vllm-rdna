@@ -3,12 +3,14 @@
 """fp16 prefill GEMM on gfx1030: the dense HIP designs vs rocBLAS (F.linear).
 
 For each weight shape [N, K] and batch M, times rocBLAS and every design of
-rdna_hint_flex_dense_gemm_rdna2 (designs 0..5, see
+rdna_hint_flex_dense_gemm_rdna2 (designs 0..11, see
 csrc/rocm/rdna_hint_flex_dense_gemm_rdna2.cu), and checks whether a token's
 output row depends on M or on the design: the first rows of every (M, design)
 result are compared bitwise with design 0 at the largest M, and rocBLAS rows
 with rocBLAS at the largest M. Weights rotate over a pool larger than the
 128 MiB Infinity Cache. Times are CUDA-graph replays, median, microseconds.
+Up to 32 rows the decode kernels (gemv_f16_rdna2, and rdna_gemm_smallm where
+it takes the shape) are timed too.
 Set the serving TunableOp environment so rocBLAS runs what serving runs.
 
   HIP_VISIBLE_DEVICES=<gpu> python \\
@@ -36,7 +38,7 @@ SHAPES = [
     (272, 8192),
     (8192, 256),
 ]
-DESIGNS = range(6)
+DESIGNS = range(12)
 ROWS = 16  # rows compared for batch/design invariance
 
 
@@ -65,7 +67,7 @@ def main() -> None:
         "--m",
         type=int,
         nargs="+",
-        default=[16, 20, 32, 64, 128, 160, 256, 512, 1024, 2048],
+        default=[9, 12, 16, 20, 24, 32, 64, 128, 160, 256, 512, 1024, 2048],
     )
     p.add_argument("--pool-mib", type=int, default=384)
     args = p.parse_args()
@@ -94,6 +96,24 @@ def main() -> None:
             x = xa[:m]
             out = torch.empty(m, n, device=dev, dtype=torch.float16)
             res = {"rocblas": _graph_us([lambda w=w: torch.mm(x, w.t()) for w in ws])}
+            other = {}
+            if m <= 32:
+                other["gemv"] = _graph_us(
+                    [
+                        lambda w=w: torch.ops._rocm_C.gemv_f16_rdna2(x, w, None)
+                        for w in ws
+                    ]
+                )
+                try:
+                    torch.ops._rocm_C.rdna_gemm_smallm(x, ws[0])
+                    other["smallm"] = _graph_us(
+                        [
+                            lambda w=w: torch.ops._rocm_C.rdna_gemm_smallm(x, w)
+                            for w in ws
+                        ]
+                    )
+                except RuntimeError:
+                    pass
             lin = torch.mm(x, ws[0].t())
             same = []
             for d in DESIGNS:
@@ -120,6 +140,7 @@ def main() -> None:
                 + " ".join(f"{res.get(d, float('nan')):>9.1f}" for d in DESIGNS)
                 + f"  d{bd}  {sp:6.2f}x  {','.join(same) or '-':<18}"
                 f" {'same' if lin_same else 'differs'}"
+                + "".join(f"  {k} {v:.1f}" for k, v in other.items())
             )
 
 

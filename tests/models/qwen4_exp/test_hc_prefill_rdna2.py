@@ -484,3 +484,31 @@ def test_prefill_rows_do_not_depend_on_batch_qwen4_geometry(
     small_out, small_inj = _q4_mix(xn[:20], w_down, w_up, mode, monkeypatch)
     torch.testing.assert_close(small_inj, big_inj[:20], atol=2e-3, rtol=2e-3)
     torch.testing.assert_close(small_out, big_out[:20], atol=2e-3, rtol=1e-2)
+
+
+@pytest.mark.parametrize("mode", [0, 1])
+def test_hip_prefill_gemm_down_matches_torch(weights, mode, monkeypatch):
+    """VLLM_RDNA_HIP_PREFILL_GEMM moves the rocBLAS down (and torch-mode up)
+    GEMM to the dense HIP kernel."""
+    from vllm.model_executor.layers import utils
+
+    w_down, w_up = weights
+    xn = torch.randn(300, HC * HIDDEN, device="cuda").half()
+    ref_out, ref_inj = _mix(xn, w_down, w_up, 0, monkeypatch)
+    monkeypatch.setattr(utils, "_RDNA_HIP_PREFILL_GEMM", True)
+    out, inj = _mix(xn, w_down, w_up, mode, monkeypatch)
+    torch.testing.assert_close(out, ref_out, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(inj, ref_inj, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("mode", [0, 1])
+def test_hip_prefill_gemm_rows_do_not_depend_on_batch(weights, mode, monkeypatch):
+    from vllm.model_executor.layers import utils
+
+    monkeypatch.setattr(utils, "_RDNA_HIP_PREFILL_GEMM", True)
+    w_down, w_up = weights
+    xn = torch.randn(2048, HC * HIDDEN, device="cuda").half()
+    out, inj = _mix(xn, w_down, w_up, mode, monkeypatch)
+    for m in (33, 64, 160, 300):
+        o, i = _mix(xn[:m].contiguous(), w_down, w_up, mode, monkeypatch)
+        assert torch.equal(o, out[:m]) and torch.equal(i, inj[:m]), m

@@ -67,6 +67,16 @@ using D4 = Design<256, 128, 32, 8, 16, 2, 0, 4, 8, true, 1, 1, 1, 0, 0, 1>;
 // Not in the dispatch table: tail_design().
 using D5 = Design<32, 128, 64, 4, 8, 2, 0, 0, 8, true, 1, 0, 1, 0, 0, 1>;
 using D6 = Design<64, 128, 64, 8, 8, 2, 0, 0, 8, true, 1, 0, 1, 0, 0, 1>;
+// Small-N tiles for batches of 9 to ~256 rows: D5's knobs with a 16-, 32- or
+// 64-column weight tile and 64 threads (8 x 8), so a 2048- or 3072-column
+// weight still spreads over 64-192 blocks (BN 128 gives 16-24 on 72 CUs). Every
+// accumulator still sums k in the order of every other design: same bits.
+using D7 = Design<16, 16, 64, 2, 2, 2, 0, 0, 8, true, 1, 0, 1, 0, 0, 1>;
+using D8 = Design<16, 32, 64, 2, 4, 2, 0, 0, 8, true, 1, 0, 1, 0, 0, 1>;
+using D9 = Design<32, 32, 64, 4, 4, 2, 0, 0, 8, true, 1, 0, 1, 0, 0, 1>;
+using D10 = Design<32, 64, 64, 4, 8, 2, 0, 0, 8, true, 1, 0, 1, 0, 0, 1>;
+using D11 = Design<64, 64, 64, 8, 8, 2, 0, 0, 8, true, 1, 0, 1, 0, 0, 1>;
+using D12 = Design<16, 64, 64, 2, 8, 2, 0, 0, 8, true, 1, 0, 1, 0, 0, 1>;
 
 namespace {
 
@@ -82,6 +92,12 @@ constexpr DesignInfo kDesigns[] = {
     {"256x128k32t8x16n2p0r4g16b0w0s1m0u1l8z+brot+skip+buf", 256, 128, 32},
     {"32x128k64t4x8n2p0r0g16b0w0s1m0u1l8z+skip+buf", 32, 128, 64},
     {"64x128k64t8x8n2p0r0g16b0w0s1m0u1l8z+skip+buf", 64, 128, 64},
+    {"16x16k64t2x2n2p0r0g16b0w0s1m0u1l8z+skip+buf", 16, 16, 64},
+    {"16x32k64t2x4n2p0r0g16b0w0s1m0u1l8z+skip+buf", 16, 32, 64},
+    {"32x32k64t4x4n2p0r0g16b0w0s1m0u1l8z+skip+buf", 32, 32, 64},
+    {"32x64k64t4x8n2p0r0g16b0w0s1m0u1l8z+skip+buf", 32, 64, 64},
+    {"64x64k64t8x8n2p0r0g16b0w0s1m0u1l8z+skip+buf", 64, 64, 64},
+    {"16x64k64t2x8n2p0r0g16b0w0s1m0u1l8z+skip+buf", 16, 64, 64},
 };
 constexpr int kNumDesigns = sizeof(kDesigns) / sizeof(kDesigns[0]);
 
@@ -164,9 +180,29 @@ bool launch(int design, const void* A, const void* W, void* C, int64_t M,
     case 4:
       launch_design<D5>(A, W, C, M, N, K, lda, ldw, ldc, stream);
       break;
-    default:
+    case 5:
       launch_design<D6>(A, W, C, M, N, K, lda, ldw, ldc, stream);
       break;
+    case 6:
+      launch_design<D7>(A, W, C, M, N, K, lda, ldw, ldc, stream);
+      break;
+    case 7:
+      launch_design<D8>(A, W, C, M, N, K, lda, ldw, ldc, stream);
+      break;
+    case 8:
+      launch_design<D9>(A, W, C, M, N, K, lda, ldw, ldc, stream);
+      break;
+    case 9:
+      launch_design<D10>(A, W, C, M, N, K, lda, ldw, ldc, stream);
+      break;
+    case 10:
+      launch_design<D11>(A, W, C, M, N, K, lda, ldw, ldc, stream);
+      break;
+    case 11:
+      launch_design<D12>(A, W, C, M, N, K, lda, ldw, ldc, stream);
+      break;
+    default:
+      return false;
   }
   return true;
 }

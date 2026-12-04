@@ -55,20 +55,63 @@ _RDNA_GEMV_F16_MAX_M = max(8, int(os.environ.get("VLLM_RDNA_GEMV_F16_MAX_M", "8"
 # M >= 256, slower on some K = 2048 shapes at M <= 128
 # (benchmarks/kernels/benchmark_rdna2_dense_prefill_gemm.py).
 _RDNA_HIP_PREFILL_GEMM = os.environ.get("VLLM_RDNA_HIP_PREFILL_GEMM", "0") == "1"
+if _RDNA_HIP_PREFILL_GEMM:
+    logger.info(
+        "VLLM_RDNA_HIP_PREFILL_GEMM=1: fp16 prefill GEMMs on the dense HIP kernel"
+    )
+# Rows from which the dense HIP kernel takes a GEMM. Decode and MTP verify
+# batches (<= 32 rows) stay on gemv / rdna_gemm_smallm / rocBLAS: at 24 rows the
+# dense kernel cost MTP=2 c=8 12-15 % ITL on Qwen4-35B-A3B. The LM head is the
+# exception (its tile, design 8, beats rocBLAS from 20 rows).
+_RDNA_HIP_PREFILL_MIN_ROWS = 32
+_RDNA_LM_HEAD_ROWS = 16384
 
 
 def _rdna_dense_gemm_design(n: int, m: int, k: int) -> int:
-    """Design for n rows of an [m, k] weight: the fastest measured on a V620
-    for the Qwen4-35B-A3B TP4 shapes. Speed only: every design gives the same
-    bits."""
-    if m <= 1024:  # narrow outputs (QSA, router-sized projections, HC down)
-        return 4 if n <= 512 else 2
-    if n <= 32:
-        return 4  # 32x128 tile
-    if n <= 64:
-        return 5  # 64x128 tile
+    """Design for n rows of an [m, k] weight (K % 64 == 0): the fastest
+    measured on a V620 for the Qwen4-35B-A3B TP4 shapes
+    (benchmarks/kernels/benchmark_rdna2_dense_prefill_gemm.py). Speed only:
+    every design gives the same bits. 2-5: 128-256 row tiles; 6-11: 16x16,
+    16x32, 32x32, 32x64, 64x64 and 16x64 tiles that keep 9-512 row batches
+    spread over the 72 CUs."""
+    if m >= 16384:  # LM head
+        return 8 if n <= 32 else 10 if n <= 64 else 2 if n <= 256 else 3
+    if m <= 1024:  # QSA projections, router-sized weights, HC down
+        if n <= 160:
+            return 6
+        if n <= 512:
+            return 8 if m <= 320 or k >= 4096 else 9
+        if n <= 1024:
+            return 8 if k >= 4096 else 9 if m <= 320 else 2
+        return 2
     if k <= 256:
-        return 0 if n >= 160 else 2  # 128x128 BK32 / 128x64 BK64
+        if n <= 16:
+            return 7
+        if n <= 32:
+            return 9
+        if n <= 64:
+            return 10
+        if n <= 128:
+            return 2
+        return 0 if n <= 512 else 1 if n <= 1024 else 3
+    if k <= 1024:
+        if n <= 16:
+            return 6
+        if n <= 32:
+            return 7
+        if n <= 64:
+            return 8
+        if n <= 160:
+            return 9
+        return 2 if n <= 512 else 3
+    if n <= 16:
+        return 6 if m <= 2048 else 7
+    if n <= 32:
+        return 7 if m <= 2048 else 8
+    if n <= 64:
+        return 8 if m <= 2048 else 9
+    if n <= 160:
+        return 9 if m <= 2048 else 2
     return 2
 
 
@@ -78,7 +121,7 @@ def _rdna_hip_prefill_gemm(
     n, k = x.numel() // x.size(-1), weight.shape[1]
     m = weight.shape[0]
     if (
-        k % 64
+        k % 32
         or n * k >= 1 << 30
         or m * k >= 1 << 30
         or not weight.is_contiguous()
@@ -90,9 +133,9 @@ def _rdna_hip_prefill_gemm(
     if x2.stride(-1) != 1 or x2.stride(0) % 8 or x2.data_ptr() % 16:
         x2 = x2.contiguous()
     out = torch.empty((n, m), dtype=x.dtype, device=x.device)
-    ops.rdna_hint_flex_dense_gemm_rdna2(
-        x2, weight, out, _rdna_dense_gemm_design(n, m, k)
-    )
+    # K % 64 != 0: design 0 (BK = 32), the only one that takes it.
+    design = _rdna_dense_gemm_design(n, m, k) if k % 64 == 0 else 0
+    ops.rdna_hint_flex_dense_gemm_rdna2(x2, weight, out, design)
     if bias is not None:
         out.add_(bias)
     return out.reshape(*x.shape[:-1], m)
@@ -100,10 +143,11 @@ def _rdna_hip_prefill_gemm(
 
 def _gemv_rows_for_layer(layer: torch.nn.Module) -> int:
     """Rows up to which the dense gfx10x GEMV serves this layer's GEMM."""
-    if _RDNA_LM_HEAD_GEMV_MAX_M > _RDNA_GEMV_F16_MAX_M and any(
-        cls.__name__ == "ParallelLMHead" for cls in type(layer).__mro__
-    ):
-        return _RDNA_LM_HEAD_GEMV_MAX_M
+    if any(cls.__name__ == "ParallelLMHead" for cls in type(layer).__mro__):
+        # An explicit LM-head cap also lowers the head below the dense cap.
+        if "VLLM_RDNA_LM_HEAD_GEMV_MAX_M" in os.environ:
+            return _RDNA_LM_HEAD_GEMV_MAX_M
+        return max(_RDNA_LM_HEAD_GEMV_MAX_M, _RDNA_GEMV_F16_MAX_M)
     return _RDNA_GEMV_F16_MAX_M
 
 
@@ -539,6 +583,31 @@ def rocm_unquantized_gemm_impl(
     m = weight.shape[0]
     k = weight.shape[1]
 
+    # Small-weight decode GEMMs (MoE router, GDN in_proj_ba, QSA projections:
+    # <= 4 MiB of weight, 9-32 rows) are latency bound; rocBLAS runs them as a
+    # GSU kernel plus a reduction kernel, the ticketed split-K op is one launch
+    # (tools/rdna/port_v031/gemv_crossover_bench.py --cold). With
+    # VLLM_RDNA_HIP_PREFILL_GEMM it also comes before a raised gemv cap;
+    # otherwise the gemv keeps the rows it covers.
+    if (
+        _RDNA_SMALLM_MAX_BYTES > 0
+        and (n > max_gemv_rows or _RDNA_HIP_PREFILL_GEMM)
+        and on_gfx10x()
+        and x.dtype == torch.float16
+        and weight.dtype == torch.float16
+        and 8 < n <= 32
+        and bias is None
+        and k % 32 == 0
+        and m % 4 == 0
+        and m <= 6144
+        and m * k * 2 <= _RDNA_SMALLM_MAX_BYTES
+        and weight.is_contiguous()
+        and weight.data_ptr() % 16 == 0
+    ):
+        x_view = x.reshape(-1, k).contiguous()
+        if x_view.data_ptr() % 16 == 0:
+            return ops.rdna_gemm_smallm(x_view, weight).reshape(*x.shape[:-1], m)
+
     # gfx10x decode path: wvSplitK/LLMM1 are gfx9/gfx11+ only and their RDNA
     # build is numerically wrong on gfx1030. Use gemv_f16_rdna2 for M<=8 (the LM
     # head passes max_gemv_rows up to 32, _RDNA_LM_HEAD_GEMV_MAX_M). Above that,
@@ -570,6 +639,7 @@ def rocm_unquantized_gemm_impl(
         and x.dtype == torch.float16
         and weight.dtype == torch.float16
         and n > max_gemv_rows
+        and (n > _RDNA_HIP_PREFILL_MIN_ROWS or m >= _RDNA_LM_HEAD_ROWS)
     ):
         out = _rdna_hip_prefill_gemm(x, weight, bias)
         if out is not None:
@@ -594,29 +664,6 @@ def rocm_unquantized_gemm_impl(
         if x_view.data_ptr() % 16 == 0:
             out = ops.gemv_f32acc_rdna2(x_view, weight, bias, False)
             return out.reshape(*x.shape[:-1], m)
-
-    # Small-weight decode GEMMs above the gemv range (MoE router, GDN
-    # in_proj_ba, QSA projections: <= 4 MiB of weight, 9-32 rows) are latency
-    # bound; rocBLAS runs them as a GSU kernel plus a reduction kernel, the
-    # ticketed split-K op is one launch (tools/rdna/port_v031/
-    # gemv_crossover_bench.py --cold).
-    if (
-        _RDNA_SMALLM_MAX_BYTES > 0
-        and on_gfx10x()
-        and x.dtype == torch.float16
-        and weight.dtype == torch.float16
-        and 8 < n <= 32
-        and bias is None
-        and k % 32 == 0
-        and m % 4 == 0
-        and m <= 6144
-        and m * k * 2 <= _RDNA_SMALLM_MAX_BYTES
-        and weight.is_contiguous()
-        and weight.data_ptr() % 16 == 0
-    ):
-        x_view = x.reshape(-1, k).contiguous()
-        if x_view.data_ptr() % 16 == 0:
-            return ops.rdna_gemm_smallm(x_view, weight).reshape(*x.shape[:-1], m)
 
     cu_count = num_compute_units()
 

@@ -98,6 +98,10 @@ def _w8a8_prefill_ok(x: torch.Tensor, weight_i8: torch.Tensor) -> bool:
 # Shared-expert fused kernels cover MTP verify batches (fp16 weights). 8 keeps
 # the torch path above the exact-MT range; 0 turns the fused kernels off.
 _SE_DECODE_MAX = int(os.environ.get("VLLM_RDNA_SE_DECODE_MAX", "32") or 0)
+# Above this many rows VLLM_RDNA_HIP_PREFILL_GEMM moves the shared-expert and
+# HC GEMMs to the dense HIP kernel; up to it (decode, MTP verify) the SE tile
+# kernels serve (same bound as utils._RDNA_HIP_PREFILL_MIN_ROWS).
+_HIP_PREFILL_MIN_ROWS = 32
 # From this many tokens up (fp16 weights) the gate_up half runs as one split-K
 # GEMM with a silu*mul epilogue instead of a wave per output pair; 0 keeps the
 # wave-per-pair kernel for every M.
@@ -385,7 +389,30 @@ def _hc_fused_prefill_ok(
     )
 
 
+def _hip_prefill_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor | None:
+    """X @ weight.T on the batch-invariant dense HIP GEMM when
+    VLLM_RDNA_HIP_PREFILL_GEMM is on (gfx1030, fp16, more rows than the decode
+    GEMVs take); None when it does not apply."""
+    from vllm.model_executor.layers import utils
+
+    if not (
+        utils._RDNA_HIP_PREFILL_GEMM
+        and x.dtype == torch.float16
+        and weight.dtype == torch.float16
+        and x.numel() // max(1, x.size(-1)) > _HIP_PREFILL_MIN_ROWS
+    ):
+        return None
+    from vllm.platforms.rocm import on_gfx1030
+
+    if not on_gfx1030():
+        return None
+    return utils._rdna_hip_prefill_gemm(x, weight, None)
+
+
 def _linear_padded_m(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    out = _hip_prefill_linear(x, weight)
+    if out is not None:
+        return out
     m = x.shape[0]
     if _HC_PAD_M <= 0 or x.dim() != 2 or m % _HC_PAD_M == 0:
         return F.linear(x, weight)
@@ -437,6 +464,17 @@ def _rdna_shared_expert(
     """Per-rank partial of sigmoid(w_gate.x) * down(silu(gate)*up); caller reduces."""
     n = _ntok(x)
     se_max = _DECODE_I8_MAX if w1_i8 is not None else _SE_DECODE_MAX
+    if w1_i8 is None and w2_i8 is None and w2.shape[-1] % 32 == 0:
+        # Beyond the GEMV rows the split-K tile kernels and rocBLAS both give a
+        # token a result that depends on its batch; the dense HIP GEMM does not.
+        hip_gu = _hip_prefill_linear(x, w1) if n > _HIP_PREFILL_MIN_ROWS else None
+        if hip_gu is not None:
+            half = hip_gu.shape[-1] // 2
+            act = F.silu(hip_gu[..., :half]) * hip_gu[..., half:]
+            out = _hip_prefill_linear(act, w2)
+            gate = _hip_prefill_linear(x, w_gate.reshape(1, -1))
+            if out is not None and gate is not None:
+                return torch.sigmoid(gate) * out
     if (
         0 < n <= se_max
         and x.dtype == torch.float16
