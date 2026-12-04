@@ -489,3 +489,43 @@ def test_rocm_unquantized_gemm_gfx10x_bf16_gemv_real_kernel(monkeypatch, rows):
     torch.testing.assert_close(
         out, torch.nn.functional.linear(x, weight), atol=5e-2, rtol=2e-2
     )
+
+
+def _on_gfx1030() -> bool:
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx1030
+
+    return on_gfx1030()
+
+
+@pytest.mark.skipif(not _on_gfx1030(), reason="gfx1030-only kernel test")
+@pytest.mark.parametrize("n, k", [(3072, 2048), (272, 8192), (8192, 256), (640, 2048)])
+@pytest.mark.parametrize("rows", [9, 20, 64, 160, 512])
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_rdna_hip_prefill_gemm_matches_reference(monkeypatch, n, k, rows, with_bias):
+    monkeypatch.setattr(utils, "_RDNA_HIP_PREFILL_GEMM", True)
+    g = torch.Generator(device="cuda").manual_seed(0)
+    x = torch.randn(rows, k, dtype=torch.half, device="cuda", generator=g)
+    w = torch.randn(n, k, dtype=torch.half, device="cuda", generator=g) * 0.02
+    b = torch.randn(n, dtype=torch.half, device="cuda", generator=g)
+    bias = b if with_bias else None
+    out = utils.rocm_unquantized_gemm_impl(x, w, bias)
+    ref = x.float() @ w.float().t() + (b.float() if with_bias else 0)
+    torch.testing.assert_close(out.float(), ref, atol=2e-2, rtol=1e-2)
+
+
+@pytest.mark.skipif(not _on_gfx1030(), reason="gfx1030-only kernel test")
+@pytest.mark.parametrize("n, k", [(3072, 2048), (2048, 1024), (8192, 256)])
+def test_rdna_hip_prefill_gemm_rows_do_not_depend_on_batch(monkeypatch, n, k):
+    """A token's row is bit-equal whether its prefill batch holds 20 or 512
+    rows (each size picks a different tile design)."""
+    monkeypatch.setattr(utils, "_RDNA_HIP_PREFILL_GEMM", True)
+    g = torch.Generator(device="cuda").manual_seed(1)
+    x = torch.randn(512, k, dtype=torch.half, device="cuda", generator=g)
+    w = torch.randn(n, k, dtype=torch.half, device="cuda", generator=g) * 0.02
+    full = utils.rocm_unquantized_gemm_impl(x, w, None)
+    for rows in (9, 20, 64, 160):
+        assert torch.equal(
+            utils.rocm_unquantized_gemm_impl(x[:rows], w, None), full[:rows]
+        )

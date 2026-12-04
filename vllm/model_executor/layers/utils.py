@@ -48,6 +48,55 @@ _RDNA_LM_HEAD_GEMV_MAX_M = min(
 # rdna_gemm_smallm, and rocBLAS on batch-sensitive models (e.g. HYV4-Flash).
 _RDNA_GEMV_F16_MAX_M = max(8, int(os.environ.get("VLLM_RDNA_GEMV_F16_MAX_M", "8") or 8))
 
+# Opt-in: fp16 GEMMs above the gemv rows run the zero-split-K dense HIP kernel
+# (rdna_hint_flex_dense_gemm_rdna2) instead of rocBLAS. Every design sums K in
+# the same order, so a token's row does not depend on the batch it was
+# prefilled in (rocBLAS changes kernels with M). Same speed as rocBLAS at
+# M >= 256, slower on some K = 2048 shapes at M <= 128
+# (benchmarks/kernels/benchmark_rdna2_dense_prefill_gemm.py).
+_RDNA_HIP_PREFILL_GEMM = os.environ.get("VLLM_RDNA_HIP_PREFILL_GEMM", "0") == "1"
+
+
+def _rdna_dense_gemm_design(n: int, m: int, k: int) -> int:
+    """Design for n rows of an [m, k] weight: the fastest measured on a V620
+    for the Qwen4-35B-A3B TP4 shapes. Speed only: every design gives the same
+    bits."""
+    if m <= 1024:  # narrow outputs (QSA, router-sized projections, HC down)
+        return 4 if n <= 512 else 2
+    if n <= 32:
+        return 4  # 32x128 tile
+    if n <= 64:
+        return 5  # 64x128 tile
+    if k <= 256:
+        return 0 if n >= 160 else 2  # 128x128 BK32 / 128x64 BK64
+    return 2
+
+
+def _rdna_hip_prefill_gemm(
+    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None
+) -> torch.Tensor | None:
+    n, k = x.numel() // x.size(-1), weight.shape[1]
+    m = weight.shape[0]
+    if (
+        k % 64
+        or n * k >= 1 << 30
+        or m * k >= 1 << 30
+        or not weight.is_contiguous()
+        or weight.data_ptr() % 16
+        or (bias is not None and bias.dtype != x.dtype)
+    ):
+        return None
+    x2 = x.reshape(-1, k)
+    if x2.stride(-1) != 1 or x2.stride(0) % 8 or x2.data_ptr() % 16:
+        x2 = x2.contiguous()
+    out = torch.empty((n, m), dtype=x.dtype, device=x.device)
+    ops.rdna_hint_flex_dense_gemm_rdna2(
+        x2, weight, out, _rdna_dense_gemm_design(n, m, k)
+    )
+    if bias is not None:
+        out.add_(bias)
+    return out.reshape(*x.shape[:-1], m)
+
 
 def _gemv_rows_for_layer(layer: torch.nn.Module) -> int:
     """Rows up to which the dense gfx10x GEMV serves this layer's GEMM."""
@@ -483,6 +532,7 @@ def rocm_unquantized_gemm_impl(
         on_gfx10x,
         on_gfx11,
         on_gfx950,
+        on_gfx1030,
     )
 
     n = x.numel() // x.size(-1)
@@ -513,6 +563,17 @@ def rocm_unquantized_gemm_impl(
                 e = min(s + 32, n)
                 out[s:e] = ops.gemv_f16_rdna2(x_view[s:e], weight, bias)
         return out.reshape(*x.shape[:-1], m)
+
+    if (
+        _RDNA_HIP_PREFILL_GEMM
+        and on_gfx1030()
+        and x.dtype == torch.float16
+        and weight.dtype == torch.float16
+        and n > max_gemv_rows
+    ):
+        out = _rdna_hip_prefill_gemm(x, weight, bias)
+        if out is not None:
+            return out
 
     # gfx10x bf16 decode path (opt-in): rocBLAS runs bf16 at M<=8 as Tensile
     # tiles at ~20% of bandwidth (no bf16 dot on gfx1030). gemv_f32acc_rdna2

@@ -170,8 +170,8 @@ def _reference(x, w13, w2, ids, w, emap, mul_weight=True):
     return out
 
 
-# m >= 64 takes the grouped prefill GEMM instead of the pair GEMV.
-@pytest.mark.parametrize("m", [1, 3, 8, 24, 64, 200])
+# m >= prefill_min_tokens (288) takes the grouped prefill GEMM, not the pair GEMV.
+@pytest.mark.parametrize("m", [1, 3, 8, 24, 64, 200, 300])
 def test_hip_matches_fp32_reference(m):
     experts = _experts()
     x, w13, w2, ids, w, emap = _inputs(m)
@@ -180,7 +180,7 @@ def test_hip_matches_fp32_reference(m):
     torch.testing.assert_close(out.float(), ref, atol=ATOL, rtol=RTOL)
 
 
-@pytest.mark.parametrize("m", [8, 96])
+@pytest.mark.parametrize("m", [8, 300])
 def test_hip_matches_fp32_reference_on_later_ep_rank(m):
     """EP rank > 0: the local experts are a middle slice of the global ids."""
     experts = _experts()
@@ -196,12 +196,12 @@ def test_hip_matches_fp32_reference_on_later_ep_rank(m):
 
 def test_prefill_rows_match_decode_rows():
     """A token's MoE output must not depend on the batch it rides in: the
-    prefill GEMM (m >= 64) and the decode GEMV agree on every row to fp16
+    prefill GEMM (m >= 288) and the decode GEMV agree on every row to fp16
     rounding."""
     experts = _experts()
-    x, w13, w2, ids, w, emap = _inputs(96)
+    x, w13, w2, ids, w, emap = _inputs(300)
     big, _ = _run(experts, x, w13, w2, ids, w, emap)
-    for i in (0, 37, 95):
+    for i in (0, 37, 299):
         sl = slice(i, i + 1)
         one, _ = _run(experts, x[sl], w13, w2, ids[sl], w[sl], emap)
         torch.testing.assert_close(one, big[sl], atol=ATOL, rtol=RTOL)
@@ -365,7 +365,7 @@ def test_served_workspace_aliasing_does_not_corrupt_the_activations():
     )
 
 
-@pytest.mark.parametrize("m", [8, 96])
+@pytest.mark.parametrize("m", [8, 300])
 def test_output_may_be_the_input(m):
     """The experts declare `rocm_output_alias_safe`, so the modular runner
     hands them the layer's output buffer, which can be the input itself
@@ -412,3 +412,14 @@ def test_missing_binding_raises(monkeypatch):
     monkeypatch.setattr(m, "rdna2_unquantized_moe_available", lambda: False)
     with pytest.raises(RuntimeError, match="refusing to fall back"):
         m._require_ops()
+
+
+def test_rows_below_the_grouped_threshold_do_not_depend_on_batch():
+    """Below prefill_min_tokens every batch takes the pair GEMV, so a token's
+    row is bit-equal at 20 and 160 rows (a lone prompt and the same prompt
+    prefilled with others)."""
+    experts = _experts()
+    x, w13, w2, ids, w, emap = _inputs(160)
+    big, _ = _run(experts, x, w13, w2, ids, w, emap)
+    small, _ = _run(experts, x[:20], w13, w2, ids[:20], w[:20], emap)
+    assert torch.equal(small, big[:20])
