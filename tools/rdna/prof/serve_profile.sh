@@ -25,6 +25,7 @@
 # GPU kernels and HIP API events as well; the offload launcher hard-sets PYTHONPATH, so offload torch traces are
 # CPU-only (use the rocprofv3 branch there). The stop-time device-time table is disabled (it blocks every worker for
 # minutes on a with_stack trace).
+# TORCH_INJECT=1 sends one fresh 16k prompt as each window opens (prefill profiles; pair with INJECT=0).
 # Windows are triggered by server state: TORCH_STATES="mixed decode" opens one TORCH_S-second window (default 3) per
 # state, each waiting up to TORCH_WAIT s (120) on /metrics for CDEC running requests and prompt tokens moving (mixed)
 # or not moving (decode); the load clients are stopped after the last window. Without TORCH_STATES: TORCH_AT seconds
@@ -161,6 +162,11 @@ wait_state() { # wait_state decode|mixed MAX_S: all CDEC decoders running and pr
 torch_window() { # torch_window NAME STATE SECONDS [MAXWAIT]: trigger on server state, not on a fixed delay
     if [[ $2 == fixed ]]; then :; elif wait_state "$2" "${4:-120}"; then log "state $2 reached"; else log "state $2 NOT reached; profiling anyway"; fi
     curl -sf -X POST "localhost:$PT/start_profile" && log "torch profile $1 started"
+    # TORCH_INJECT=1: send one fresh 16k prompt inside the window, so its prefill
+    # chunks are traced (the mixed-state probe only fires after a prefill ends)
+    if [[ ${TORCH_INJECT:-0} == 1 ]]; then
+        BSEED=$((${SEED:-777} + 5000 + ${#1})) bench "tinject_$1" 16384 16 1 1 &
+    fi
     sleep "$3"
     curl -sf -X POST "localhost:$PT/stop_profile" && log "torch profile $1 stopped"
 }
