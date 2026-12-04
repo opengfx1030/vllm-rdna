@@ -513,7 +513,7 @@ class QSAIndexer(nn.Module):
             self.compress_ratio,
             out,
             max_seq_len=metadata.max_seq_len
-            if metadata.num_prefills or self._mono_qsa is not None
+            if metadata.num_prefills or self._hip_qsa is not None
             else None,
         )
 

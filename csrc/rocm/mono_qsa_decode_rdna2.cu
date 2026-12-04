@@ -1160,7 +1160,8 @@ struct Args {
   int requests, ratio;
   qsa_store3::Store c;  // compressed key cache, c.slots
   qsa_store3::Store r;  // raw key ring (r.slots = raw slots)
-  qsa_store3::Store p;  // RoPE position ring (int64 x 3)
+  qsa_store3::Store p;  // RoPE position ring (int64 x 3), when has_p
+  int has_p;
   int64_t n;
 };
 
@@ -1248,7 +1249,7 @@ __global__ void __launch_bounds__(kThreads) epi_k(Args a) {
     const int64_t dd = a.r.s_dim / 2;
 #pragma unroll
     for (int j = 0; j < 4; ++j) dst[(lane + 32 * j) * dd] = k[lane + 32 * j];
-    if (lane < 3) {
+    if (a.has_p && lane < 3) {
       int64_t* pd =
           reinterpret_cast<int64_t*>(const_cast<char*>(ring_at(a.p, slot)));
       pd[lane * (a.p.s_dim / 8)] = ld_pos(a, a.has_mrope ? lane : 0, row);
@@ -1295,8 +1296,11 @@ __global__ void __launch_bounds__(kThreads) epi_k(Args a) {
     v[j] = __half2float(__float2half_rn(acc[j] / (float)a.ratio));
   // the first member's RoPE position (t, h, w)
   const int64_t first = end - a.ratio + 1;
+  // without a position ring the positions are the logical ones (t = h = w)
   int64_t fp[3] = {0, 0, 0};
-  if (valid) {
+  if (valid && !a.has_p) {
+    fp[0] = fp[1] = fp[2] = first;
+  } else if (valid) {
     if (first >= chunk0) {
       const int64_t rr = q0 + first - chunk0;
       if (rr >= q0 && rr < q1 && rr < a.n)
@@ -1316,6 +1320,7 @@ __global__ void __launch_bounds__(kThreads) epi_k(Args a) {
 }
 
 // Cache geometry of a Store (no source rows: the kernel writes its own).
+// An empty p_cache means the layer keeps no RoPE position ring.
 qsa_store3::Store geom(const torch::Tensor& cache, const torch::Tensor& slots,
                        int64_t n, const char* what) {
   TORCH_CHECK(cache.dim() == 4 && cache.size(2) == 1,
@@ -1382,14 +1387,16 @@ void mono_qsa_epilogue_rdna2(
                   end_positions.is_contiguous() && token_to_req.numel() >= n &&
                   end_positions.numel() >= n,
               "mono_qsa_epilogue_rdna2: metadata dtypes/shapes");
+  const bool has_p = p_cache.numel() > 0;
   TORCH_CHECK(c_cache.scalar_type() == torch::kHalf &&
                   r_cache.scalar_type() == torch::kHalf &&
-                  p_cache.scalar_type() == torch::kInt64 &&
-                  p_cache.size(3) == 3 && c_cache.size(3) == kHD &&
-                  r_cache.size(3) == kHD &&
-                  r_cache.size(1) == p_cache.size(1) &&
+                  c_cache.size(3) == kHD && r_cache.size(3) == kHD &&
                   r_cache.size(1) >= compress_ratio && compress_ratio > 0,
               "mono_qsa_epilogue_rdna2: cache layouts");
+  TORCH_CHECK(
+      !has_p || (p_cache.scalar_type() == torch::kInt64 && p_cache.dim() == 4 &&
+                 p_cache.size(3) == 3 && r_cache.size(1) == p_cache.size(1)),
+      "mono_qsa_epilogue_rdna2: rope position cache layout");
   if (n == 0) return;
   const at::cuda::OptionalCUDAGuard device_guard(device_of(qk));
   Args a;
@@ -1420,7 +1427,8 @@ void mono_qsa_epilogue_rdna2(
   a.ratio = (int)compress_ratio;
   a.c = geom(c_cache, c_slots, n, "compressed");
   a.r = geom(r_cache, r_slots, n, "raw");
-  a.p = geom(p_cache, r_slots, n, "rope");
+  a.p = has_p ? geom(p_cache, r_slots, n, "rope") : qsa_store3::Store{};
+  a.has_p = has_p ? 1 : 0;
   a.n = n;
   TORCH_CHECK(a.requests >= 1, "mono_qsa_epilogue_rdna2: no requests");
   const auto stream = at::cuda::getCurrentCUDAStream();

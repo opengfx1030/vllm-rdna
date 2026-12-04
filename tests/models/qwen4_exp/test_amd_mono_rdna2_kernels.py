@@ -1278,17 +1278,20 @@ def test_qsa_mqa_matches_triton(group, shape, width, rows):
         )
 
 
+@pytest.mark.parametrize("rope_ring", [True, False])
 @pytest.mark.parametrize("width", [1, 3])
 @pytest.mark.parametrize("n_req", [1, 5, 8])
-def test_qsa_epilogue_matches_today(default_vllm_config, width, n_req):
+def test_qsa_epilogue_matches_today(default_vllm_config, width, n_req, rope_ring):
     """mono_qsa_epilogue_rdna2 (one launch) leaves q, the compressed key
     cache and the raw-key / RoPE-position ring as today's chain does
-    (norm_rope q, qsa_compress_groups, norm_rope k, store_rows3): q and the
-    compressed keys to rounding, the pooled input and both rings bitwise,
-    with the serve's ring (key + int64 RoPE tail in one fp16 page, size
-    ratio * cdiv(ratio + nspec, ratio)), MRoPE positions, groups whose
-    members come from the ring and from this step's rows, and PAD compressed
-    slots."""
+    (norm_rope q, qsa_compress_groups, norm_rope k, the ring stores): q and
+    the compressed keys to rounding, the pooled input and the rings bitwise,
+    with groups whose members come from the ring and from this step's rows,
+    PAD compressed slots and a state table wider than one block per request.
+    rope_ring: the serve's ring (key + int64 RoPE tail in one fp16 page, size
+    ratio * cdiv(ratio + nspec, ratio)) with [3, n] MRoPE positions; without
+    it (text-only, no RoPE position ring) 1-D positions under the same MRoPE
+    rotary, and the compressed keys rotate by the logical positions."""
     from vllm.model_executor.layers.layernorm import GemmaRMSNorm
     from vllm.model_executor.layers.rotary_embedding import get_rope
     from vllm.models.qwen4_exp.amd.mono.rdna2 import qsa as mono_qsa
@@ -1315,18 +1318,30 @@ def test_qsa_epilogue_matches_today(default_vllm_config, width, n_req):
     end = (ctx[t2r.long()] - 1 - off).long()
     qsl = torch.arange(0, n + 1, width, device=DEV).int()
     blocks = 2 * n_req + 1
-    state_table = torch.randperm(blocks, generator=g, device=DEV)[:n_req]
-    state_table = state_table.int().view(-1, 1)
-    r_slots = state_table[t2r.long(), 0].long() * ring + end % ring
+    perm = torch.randperm(blocks, generator=g, device=DEV)[:n_req].int()
+    # three blocks per request row, the ring in the first
+    state_table = torch.full((n_req, 3), -1, dtype=torch.int32, device=DEV)
+    state_table[:, 0] = perm
+    r_slots = perm[t2r.long()].long() * ring + end % ring
     pages, page = 64, 64
     c_slots = torch.randperm(pages * page, generator=g, device=DEV)[:n].long()
     c_slots[(end + 1) % ratio != 0] = -1  # tokens that close no group
-    # [3, n] MRoPE positions: t = logical position, h / w offset
-    pos = torch.stack((end, end + 3, end + 7))
+    if rope_ring:
+        # [3, n] MRoPE positions: t = logical position, h / w offset
+        pos = torch.stack((end, end + 3, end + 7))
+        rows = canonical_qsa_rope_positions(pos)
+    else:
+        pos = end.clone()
+        rows = end.view(-1, 1, 1).expand(-1, 1, 3)
 
-    kv = torch.randn(blocks, ring, 1, 140, generator=g, device=DEV).half()
-    rope_ring = kv[..., 128:].view(torch.int64)
-    rope_ring.copy_(torch.randint(0, 100000, rope_ring.shape, generator=g, device=DEV))
+    kv = torch.randn(
+        blocks, ring, 1, 140 if rope_ring else 128, generator=g, device=DEV
+    ).half()
+    if rope_ring:
+        rope_ring_t = kv[..., 128:].view(torch.int64)
+        rope_ring_t.copy_(
+            torch.randint(0, 100000, rope_ring_t.shape, generator=g, device=DEV)
+        )
     comp = torch.randn(pages, page, 1, 128, generator=g, device=DEV).half()
     qk = torch.randn(n, 640, generator=g, device=DEV).half()
     raw_md = SimpleNamespace(
@@ -1339,54 +1354,30 @@ def test_qsa_epilogue_matches_today(default_vllm_config, width, n_req):
     )
     comp_md = SimpleNamespace(slot_mapping=c_slots)
 
+    def views(kv_x):
+        return kv_x[..., :128], (
+            kv_x[..., 128:].view(torch.int64) if rope_ring else None
+        )
+
     # today's chain
     kv_a, comp_a = kv.clone(), comp.clone()
+    key_a, rp_a = views(kv_a)
     q_a = mono_qsa.norm_rope(qn, rope, pos, qk[:, :512].view(n, 4, 128))
     token_k = qk[:, 512:].reshape(n, 1, 128)
-    rows = canonical_qsa_rope_positions(pos)
     pooled, first = qsa_ops.qsa_compress_groups_with_ratio(
-        token_k,
-        rows,
-        kv_a[..., :128],
-        state_table,
-        t2r,
-        qsl,
-        end,
-        c_slots,
-        ratio,
-        kv_a[..., 128:].view(torch.int64),
+        token_k, rows, key_a, state_table, t2r, qsl, end, c_slots, ratio, rp_a
     )
     normed = mono_qsa.norm_rope(kn, rope, first.transpose(0, 1), pooled)
-    old = mono_qsa._has_hip_store3
-    try:
-        mono_qsa._has_hip_store3 = lambda: False
-        assert mono_qsa.store_rows3(
-            comp_a,
-            c_slots,
-            normed,
-            kv_a[..., :128],
-            r_slots,
-            token_k,
-            kv_a[..., 128:].view(torch.int64),
-            rows,
-        )
-    finally:
-        mono_qsa._has_hip_store3 = old
+    qsa_ops.qsa_store_cache_rows(comp_a, c_slots, normed)
+    qsa_ops.qsa_store_cache_rows(key_a, r_slots, token_k)
+    if rope_ring:
+        qsa_ops.qsa_store_cache_rows(rp_a, r_slots, rows)
 
     # one launch
     kv_b, comp_b = kv.clone(), comp.clone()
+    key_b, rp_b = views(kv_b)
     q_b = mono_qsa.epilogue(
-        qn,
-        kn,
-        rope,
-        qk,
-        pos,
-        raw_md,
-        comp_md,
-        ratio,
-        comp_b,
-        kv_b[..., :128],
-        kv_b[..., 128:].view(torch.int64),
+        qn, kn, rope, qk, pos, raw_md, comp_md, ratio, comp_b, key_b, rp_b
     )
     assert q_b is not None
     torch.testing.assert_close(q_b, q_a, rtol=0, atol=4e-3)
