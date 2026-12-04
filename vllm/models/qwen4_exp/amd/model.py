@@ -92,7 +92,8 @@ logger = init_logger(__name__)
 
 # Transformers v5.18 renamed `qwen_sparse_attention` to `indexed_attention`
 # TODO: Delete qwen_... once Transformers 5.18.0 is the minimum required version.
-_QSA_LAYER_TYPES = ("qwen_sparse_attention", "indexed_attention")
+# Checkpoints name QSA layers "full_attention"; the indexer fields mark them.
+_QSA_LAYER_TYPES = ("qwen_sparse_attention", "indexed_attention", "full_attention")
 
 
 def _qwen4_exp_store_mtp_hidden(dst: torch.Tensor, src: torch.Tensor) -> None:
