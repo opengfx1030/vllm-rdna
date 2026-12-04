@@ -318,7 +318,8 @@ int64_t rdna_ar_fast_calls(int64_t handle);
 // the RDNA_ATTN backend (vllm/v1/attention/backends/rdna_attn.py) for
 // decode (split-K) and prefill (paged varlen). Each op writes the attention
 // output into `out` ([num_tokens, H_q, D] fp16, contiguous, like Q) and
-// scales Q.K^T by `scale`. Definitions live in fa_rdna2.cu.
+// scales Q.K^T by `scale`. Definitions live in
+// fa_rdna2_{decode,prefill,int4,cache,legacy}.cu.
 void fa_rdna2_decode_paged(torch::Tensor Q, torch::Tensor key_cache,
                            torch::Tensor value_cache, torch::Tensor block_table,
                            torch::Tensor seq_lens, int64_t block_size,
@@ -1139,18 +1140,6 @@ void sparse_mla_prefill_rdna2(
     int64_t num_kv, double scale,
     torch::Tensor attn_sink,  // [H] fp32 or empty
     torch::Tensor out);
-
-void reshape_and_cache_int8_rdna2(
-    torch::Tensor key,          // [num_tokens, H_kv, D] fp16
-    torch::Tensor value,        // [num_tokens, H_kv, D] fp16
-    torch::Tensor kv_cache,     // [2, num_blocks, H_kv, D + 4, block_size] int8
-    torch::Tensor slot_mapping  // [num_tokens] int32 (-1 = skip)
-);
-
-void reshape_and_cache_flash_rdna2(torch::Tensor key, torch::Tensor value,
-                                   torch::Tensor key_cache,
-                                   torch::Tensor value_cache,
-                                   torch::Tensor slot_mapping);
 
 void gdn_decode_rdna2(
     torch::Tensor mixed_qkv,          // [B, 2*H*K + HV*V] fp16

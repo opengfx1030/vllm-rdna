@@ -599,8 +599,7 @@ def test_forward_split_decode(D, H_q, H_kv, bs, batch, threshold):
     impl.forward(None, Q, None, None, kv_cache.transpose(0, 1), meta, out)
     cu_l = cm.query_start_loc_cpu.tolist()
     ref = _ref_attention(Q, per_seq_kv, cu_l, H_kv, causal=True)
-    err = _max_rel_err(out, ref)
-    assert err < 5e-3, f"forward {batch} D={D} thr={threshold}: {err}"
+    _assert_gqa_close(out, ref, f"forward {batch} D={D} thr={threshold}")
 
 
 def test_metadata_carries_causal():
