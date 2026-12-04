@@ -117,12 +117,24 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "-> ()");
   rocm_ops.impl("dequant_i8_f16_rdna2", torch::kCUDA, &dequant_i8_f16_rdna2);
   rocm_ops.def(
+      "gemm_w8a8_i8_prequant_rdna2(Tensor a_i8, Tensor a_scale, Tensor a_base, "
+      "Tensor w_i8, Tensor w_scale, Tensor? bias, int design=-1, "
+      "Tensor? w_colsum=None, bool asym=False) -> Tensor");
+  rocm_ops.impl("gemm_w8a8_i8_prequant_rdna2", torch::kCUDA,
+                &gemm_w8a8_i8_prequant_rdna2);
+  rocm_ops.def(
       "rdna_hc_up_gate_mix_prefill_i8(Tensor dai, Tensor w_up_i8, "
       "Tensor w_up_scale, Tensor xn, int lora_rank, int hc_count, "
       "Tensor? w_colsum=None, bool asym=False, Tensor? shift=None, "
-      "Tensor? bias=None, int rot=0) -> Tensor");
+      "Tensor? bias=None, int rot=0, Tensor(a!)? inj_out=None) -> Tensor");
   rocm_ops.impl("rdna_hc_up_gate_mix_prefill_i8", torch::kCUDA,
                 &rdna_hc_up_gate_mix_prefill_i8);
+  rocm_ops.def("se_gate_mul_f16_rdna2(Tensor x, Tensor w_gate, Tensor(a!) out) -> ()");
+  rocm_ops.impl("se_gate_mul_f16_rdna2", torch::kCUDA, &se_gate_mul_f16_rdna2);
+  rocm_ops.def(
+      "gemm_skinny_n_f16_rdna2(Tensor x, Tensor w, Tensor? bias=None) -> Tensor");
+  rocm_ops.impl("gemm_skinny_n_f16_rdna2", torch::kCUDA,
+                &gemm_skinny_n_f16_rdna2);
   // HC prefill (M > 8): fused silu/up/sigmoid/mix, optional split-K down.
   rocm_ops.def(
       "rdna_hc_up_gate_mix_prefill(Tensor dai, Tensor w_up, Tensor xn, "
@@ -593,7 +605,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "Tensor num_tokens_post_padded, "
       "int top_k, int block_size_m, bool mul_topk_weight, "
       "int output_topk=0, bool use_v2_format=False, "
-      "bool fp32_accum=True) -> ()");
+      "bool fp32_accum=True, bool fused_silu_mul=False) -> ()");
   rocm_ops.impl("moe_w4a8_gemm_rdna2", torch::kCUDA, &moe_w4a8_gemm_rdna2);
 
   // W8A16 (INT8 weight + fp16 act) fused MoE kernel for RDNA2.
@@ -1068,6 +1080,14 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "Tensor(a!) y, int hc_count, float eps) -> ()");
   rocm_ops.impl("hc_combine_norm_rdna2", torch::kCUDA, &hc_combine_norm_rdna2);
 
+  rocm_ops.def(
+      "hc_combine_norm_quant_rdna2(Tensor residual, Tensor block_output, "
+      "Tensor injection_logits, Tensor norm_weight, Tensor? chan_shift, "
+      "Tensor(a!) out, Tensor(a!) y, Tensor(b!) y_i8, Tensor(c!) y_scale, "
+      "Tensor(d!) y_base, int hc_count, float eps, bool asym) -> ()");
+  rocm_ops.impl("hc_combine_norm_quant_rdna2", torch::kCUDA,
+                &hc_combine_norm_quant_rdna2);
+
   // Qwen4Exp QSA decode HIP (opt-in: VLLM_RDNA_QSA_HIP=1).
   rocm_ops.def(
       "qsa_store_cache_rows_rdna2(Tensor rows, Tensor slots, "
@@ -1106,6 +1126,13 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "Tensor token_to_req, Tensor? out) -> Tensor");
   rocm_ops.impl("qsa_sparse_paged_attention_rdna2", torch::kCUDA,
                 &qsa_sparse_paged_attention_rdna2);
+  rocm_ops.def(
+      "qsa_dense_causal_paged_attention_rdna2(Tensor q, Tensor k_cache, "
+      "Tensor v_cache, Tensor block_table, Tensor query_start_loc, "
+      "Tensor logical_positions, int max_query_len, "
+      "Tensor? out=None) -> Tensor");
+  rocm_ops.impl("qsa_dense_causal_paged_attention_rdna2", torch::kCUDA,
+                &qsa_dense_causal_paged_attention_rdna2);
 
   // Packed INT4 + FP16 block-scale main KV cache. The scale views alias the
   // tail of the same physical records as the payload views.
