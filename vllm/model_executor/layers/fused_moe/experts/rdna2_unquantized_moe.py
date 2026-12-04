@@ -59,6 +59,10 @@ def _require_ops() -> None:
 
 
 class Rdna2UnquantizedExperts(mk.FusedMoEExpertsModular):
+    # apply() reads its inputs and workspaces only, and its last op (moe_sum)
+    # writes every output row, so it may write the layer output in place.
+    rocm_output_alias_safe = True
+
     @staticmethod
     def is_monolithic() -> bool:
         return False

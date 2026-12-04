@@ -110,6 +110,7 @@ def _run(
     apply_router_weight_on_input=False,
     alias_output=False,
     ws2=None,
+    out=None,
 ):
     m = x.shape[0]
     topk = ids.shape[1]
@@ -118,12 +119,12 @@ def _run(
         device=x.device,
         dtype=torch.float16,
     )
-    if alias_output:
+    if out is None and alias_output:
         # Exactly what the modular runner passes: workspace13 is the whole
         # common_workspace and fused_out is its first M*K elements
         # (modular_kernel.py:_allocate_buffers -> get_simultaneous/fused_out).
         out = ws13.flatten()[: m * x.shape[1]].view(m, x.shape[1])
-    else:
+    elif out is None:
         out = torch.empty(m, x.shape[1], device=x.device, dtype=torch.float16)
     if ws2 is None:
         ws2 = torch.empty(
@@ -362,6 +363,20 @@ def test_served_workspace_aliasing_does_not_corrupt_the_activations():
     torch.testing.assert_close(
         aliased.float(), _reference(x, w13, w2, ids, w, emap), atol=ATOL, rtol=RTOL
     )
+
+
+@pytest.mark.parametrize("m", [8, 96])
+def test_output_may_be_the_input(m):
+    """The experts declare `rocm_output_alias_safe`, so the modular runner
+    hands them the layer's output buffer, which can be the input itself
+    (in-place MoE): every read of the input happens before the final write."""
+    assert Rdna2UnquantizedExperts.rocm_output_alias_safe
+    experts = _experts()
+    x, w13, w2, ids, w, emap = _inputs(m)
+    separate, _ = _run(experts, x, w13, w2, ids, w, emap)
+    x_inplace = x.clone()
+    inplace, _ = _run(experts, x_inplace, w13, w2, ids, w, emap, out=x_inplace)
+    assert torch.equal(inplace, separate)
 
 
 class _PoisonedTriton:
