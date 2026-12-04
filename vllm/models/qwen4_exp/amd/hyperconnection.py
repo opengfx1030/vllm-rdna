@@ -74,6 +74,20 @@ def _rdna_fused_ok(x: torch.Tensor) -> bool:
     return os.getenv("VLLM_RDNA_FUSED_HC", "1") == "1"
 
 
+def fill_hc_alignment_padding(model: nn.Module) -> None:
+    """Zero the alignment rows of every merged HC down/inject projection.
+
+    No checkpoint tensor maps to the padding shard, so mark it as loaded for
+    the loader's per-shard completeness check.
+    """
+    for module in model.modules():
+        if isinstance(module, GatedResidual) and module.pad_size:
+            layer = module.input_mix_weight_down_block_inject
+            with torch.no_grad():
+                layer.weight[-module.pad_size :].zero_()
+            layer.validate_shard_id(2, layer.weight)
+
+
 class GatedResidual(nn.Module):
     """Gated HyperConnection with learnable low-rank mixing and injection.
 

@@ -15,26 +15,16 @@ from vllm.triton_utils import tl, triton
 
 
 @triton.jit
-def _fused_qk_rmsnorm_rope_gate_kernel(
-    q_gate_ptr,
-    k_ptr,
-    q_out_ptr,
-    k_out_ptr,
-    gate_out_ptr,
-    q_weight_ptr,
-    k_weight_ptr,
+def _qk_head_rmsnorm_rope(
+    in_base,
+    w_ptr,
+    out_base,
+    token,
     cos_sin_cache_ptr,
     positions_ptr,
-    q_gate_stride_t,
-    k_stride_t,
-    q_out_stride_t,
-    k_out_stride_t,
-    gate_out_stride_t,
     cache_stride_p,
     positions_stride_m,
     positions_stride_t,
-    num_q_heads: tl.constexpr,
-    num_kv_heads: tl.constexpr,
     head_dim: tl.constexpr,
     rotary_dim: tl.constexpr,
     half_rotary: tl.constexpr,
@@ -48,21 +38,6 @@ def _fused_qk_rmsnorm_rope_gate_kernel(
     MROPE_SECTION_H: tl.constexpr,
     MROPE_SECTION_W: tl.constexpr,
 ):
-    # int64 so that token * stride does not overflow int32 for large batches.
-    token = tl.program_id(0).to(tl.int64)
-    head = tl.program_id(1)
-    is_k = head >= num_q_heads
-    local_head = tl.where(is_k, head - num_q_heads, head)
-
-    if is_k:
-        in_base = k_ptr + token * k_stride_t + local_head * head_dim
-        w_ptr = k_weight_ptr
-        out_base = k_out_ptr + token * k_out_stride_t + local_head * head_dim
-    else:
-        in_base = q_gate_ptr + token * q_gate_stride_t + local_head * 2 * head_dim
-        w_ptr = q_weight_ptr
-        out_base = q_out_ptr + token * q_out_stride_t + local_head * head_dim
-
     # --- RMSNorm: variance over the full head_dim ---
     head_offs = tl.arange(0, HEAD_BLOCK)
     head_mask = head_offs < head_dim
@@ -129,11 +104,103 @@ def _fused_qk_rmsnorm_rope_gate_kernel(
     tl.store(out_base + rot_offs, o1, mask=rot_mask)
     tl.store(out_base + half_rotary + rot_offs, o2, mask=rot_mask)
 
-    # --- Gate copy (q heads only, verbatim) ---
-    if not is_k:
-        gate_in_base = in_base + head_dim
+
+@triton.jit
+def _fused_qk_rmsnorm_rope_gate_kernel(
+    q_gate_ptr,
+    k_ptr,
+    q_out_ptr,
+    k_out_ptr,
+    gate_out_ptr,
+    q_weight_ptr,
+    k_weight_ptr,
+    cos_sin_cache_ptr,
+    positions_ptr,
+    q_gate_stride_t,
+    k_stride_t,
+    q_out_stride_t,
+    k_out_stride_t,
+    gate_out_stride_t,
+    cache_stride_p,
+    positions_stride_m,
+    positions_stride_t,
+    num_q_heads: tl.constexpr,
+    num_kv_heads: tl.constexpr,
+    head_dim: tl.constexpr,
+    rotary_dim: tl.constexpr,
+    half_rotary: tl.constexpr,
+    eps: tl.constexpr,
+    norm_beta: tl.constexpr,
+    INPUT_DTYPE: tl.constexpr,
+    HEAD_BLOCK: tl.constexpr,
+    ROT_HALF_BLOCK: tl.constexpr,
+    HAS_PASS: tl.constexpr,
+    HAS_MROPE: tl.constexpr,
+    MROPE_SECTION_H: tl.constexpr,
+    MROPE_SECTION_W: tl.constexpr,
+):
+    # int64 so that token * stride does not overflow int32 for large batches.
+    token = tl.program_id(0).to(tl.int64)
+    head = tl.program_id(1)
+    # Each branch passes its own bases to the helper: an scf.if that yields
+    # pointers derived from different arguments fails the AMD backend's
+    # pointer canonicalization.
+    if head >= num_q_heads:
+        local_head = head - num_q_heads
+        _qk_head_rmsnorm_rope(
+            k_ptr + token * k_stride_t + local_head * head_dim,
+            k_weight_ptr,
+            k_out_ptr + token * k_out_stride_t + local_head * head_dim,
+            token,
+            cos_sin_cache_ptr,
+            positions_ptr,
+            cache_stride_p,
+            positions_stride_m,
+            positions_stride_t,
+            head_dim,
+            rotary_dim,
+            half_rotary,
+            eps,
+            norm_beta,
+            INPUT_DTYPE,
+            HEAD_BLOCK,
+            ROT_HALF_BLOCK,
+            HAS_PASS,
+            HAS_MROPE,
+            MROPE_SECTION_H,
+            MROPE_SECTION_W,
+        )
+    else:
+        local_head = head
+        in_base = q_gate_ptr + token * q_gate_stride_t + local_head * 2 * head_dim
+        _qk_head_rmsnorm_rope(
+            in_base,
+            q_weight_ptr,
+            q_out_ptr + token * q_out_stride_t + local_head * head_dim,
+            token,
+            cos_sin_cache_ptr,
+            positions_ptr,
+            cache_stride_p,
+            positions_stride_m,
+            positions_stride_t,
+            head_dim,
+            rotary_dim,
+            half_rotary,
+            eps,
+            norm_beta,
+            INPUT_DTYPE,
+            HEAD_BLOCK,
+            ROT_HALF_BLOCK,
+            HAS_PASS,
+            HAS_MROPE,
+            MROPE_SECTION_H,
+            MROPE_SECTION_W,
+        )
+        # --- Gate copy (q heads only, verbatim) ---
+        head_offs = tl.arange(0, HEAD_BLOCK)
+        head_mask = head_offs < head_dim
         gate_out_base = gate_out_ptr + token * gate_out_stride_t + local_head * head_dim
-        g = tl.load(gate_in_base + head_offs, mask=head_mask, other=0.0)
+        g = tl.load(in_base + head_dim + head_offs, mask=head_mask, other=0.0)
         tl.store(gate_out_base + head_offs, g, mask=head_mask)
 
 

@@ -82,7 +82,11 @@ from vllm.v1.worker.ubatching import dbo_current_ubatch_token_offset
 
 from ..common.hyperconnection import is_hc_sequence_parallel_enabled
 from . import mono_decode_rdna2
-from .hyperconnection import GatedResidual, HyperConnectionConfig
+from .hyperconnection import (
+    GatedResidual,
+    HyperConnectionConfig,
+    fill_hc_alignment_padding,
+)
 from .low_latency_gemm import enable_qwen4_exp_low_latency_gemm
 from .ops.sequence_parallel import sp_reduce_scatter, sp_shard
 from .ple_layer import Qwen4ExpPLELayer
@@ -763,6 +767,7 @@ class Qwen4ExpModel(nn.Module):
             weights,
             mapper=mapper,
         )
+        fill_hc_alignment_padding(self)
         return loaded
 
 
