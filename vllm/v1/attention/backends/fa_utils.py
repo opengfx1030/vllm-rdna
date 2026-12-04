@@ -40,10 +40,14 @@ elif current_platform.is_rocm():
     # package is not installed/available. (Same source as aiter_triton_mla.py.)
     # The FA4 compile-from-specs API is CUDA-only, so it is unavailable on ROCm
     # regardless of whether AITER is present.
-    from vllm.platforms.rocm import on_gfx1250
+    from vllm.platforms.rocm import on_gfx10x, on_gfx1250
 
     compile_flash_attn_varlen_func_from_specs = None  # type: ignore[assignment]
     try:
+        if on_gfx10x():
+            raise ImportError(
+                "AITER-backed flash-attn is not supported on gfx10x (RDNA2)"
+            )
         if on_gfx1250():
             from aiter.ops.triton.mha import (  # type: ignore[no-redef]
                 flash_attn_varlen_func,
