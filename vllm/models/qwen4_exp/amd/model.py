@@ -815,11 +815,11 @@ class Qwen4ExpForCausalLM(
         self.model = Qwen4ExpModel(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
-        # EXL3 checkpoints quantize the head (trellis/suh/svh); other formats
-        # ship it dense.
+        # EXL3 / HI2 checkpoints may quantize the head; other formats ship it dense.
         head_quant = (
             self.quant_config
-            if self.quant_config is not None and self.quant_config.get_name() == "exl3"
+            if self.quant_config is not None
+            and self.quant_config.get_name() in ("exl3", "hi2")
             else None
         )
         # Only the last stage computes logits. Keeping the head elsewhere would

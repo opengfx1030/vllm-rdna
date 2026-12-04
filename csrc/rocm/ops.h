@@ -2031,6 +2031,15 @@ void hi2_moe_forward_a8_rdna2(
     int64_t hidden_dim, int64_t k13, int64_t k2, double gate_cap, double up_cap,
     int64_t act_mode, torch::Tensor act_i8, torch::Tensor act_sc,
     torch::Tensor inter_f16, torch::Tensor out);
+void hi2v5_transform_i8_rdna2(torch::Tensor x, torch::Tensor inv_col_scale,
+                              int64_t col_seed, int64_t col_off, int64_t rot_in,
+                              torch::Tensor out_i8, torch::Tensor out_sc);
+void hi2v5_dense_gemm_a8_rdna2(torch::Tensor x_i8, torch::Tensor x_sc,
+                               torch::Tensor codes, torch::Tensor block_off,
+                               torch::Tensor block_nbits,
+                               torch::Tensor row_scale, torch::Tensor cb2_i8,
+                               torch::Tensor cb3_i8, torch::Tensor cb4_i8,
+                               torch::Tensor out);
 
 // FITQ RDNA2 (gfx1030) kernels (csrc/rocm/fitq_rdna2.cu).
 void fitq_decode_tiles_rdna2(torch::Tensor streams, int64_t code_id,

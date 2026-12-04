@@ -2294,12 +2294,55 @@ if hasattr(torch.ops, "_rocm_C") and hasattr(
         "hi2_moe_swiglu_transform_i8_rdna2",
         "hi2_moe_gemm_a8_rdna2",
         "hi2_moe_prefill_a8_rdna2",
+        "hi2_moe_forward_a8_rdna2",
+        "hi2v5_transform_i8_rdna2",
+        "hi2v5_dense_gemm_a8_rdna2",
     ):
         if hasattr(torch.ops._rocm_C, _hi2_a8_op):
 
             @register_fake(f"_rocm_C::{_hi2_a8_op}")
             def _hi2_a8_fake(*args) -> None:
                 return
+
+
+def hi2v5_transform_i8_rdna2(
+    x: torch.Tensor,
+    inv_col_scale: torch.Tensor,
+    col_seed: int,
+    col_off: int,
+    rot_in: int,
+    out_i8: torch.Tensor,
+    out_sc: torch.Tensor,
+) -> None:
+    torch.ops._rocm_C.hi2v5_transform_i8_rdna2(
+        x, inv_col_scale, col_seed, col_off, rot_in, out_i8, out_sc
+    )
+
+
+def hi2v5_dense_gemm_a8_rdna2(
+    x_i8: torch.Tensor,
+    x_sc: torch.Tensor,
+    codes: torch.Tensor,
+    block_off: torch.Tensor,
+    block_nbits: torch.Tensor,
+    row_scale: torch.Tensor,
+    cb2_i8: torch.Tensor,
+    cb3_i8: torch.Tensor,
+    cb4_i8: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    torch.ops._rocm_C.hi2v5_dense_gemm_a8_rdna2(
+        x_i8,
+        x_sc,
+        codes,
+        block_off,
+        block_nbits,
+        row_scale,
+        cb2_i8,
+        cb3_i8,
+        cb4_i8,
+        out,
+    )
 
 
 def fitq_decode_tiles_rdna2(

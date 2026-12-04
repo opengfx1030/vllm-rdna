@@ -1979,6 +1979,17 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "Tensor! inter_f16, Tensor! out) -> ()");
   rocm_ops.impl("hi2_moe_forward_a8_rdna2", torch::kCUDA,
                 &hi2_moe_forward_a8_rdna2);
+  rocm_ops.def(
+      "hi2v5_transform_i8_rdna2(Tensor x, Tensor inv_col_scale, int col_seed, "
+      "int col_off, int rot_in, Tensor! out_i8, Tensor! out_sc) -> ()");
+  rocm_ops.impl("hi2v5_transform_i8_rdna2", torch::kCUDA,
+                &hi2v5_transform_i8_rdna2);
+  rocm_ops.def(
+      "hi2v5_dense_gemm_a8_rdna2(Tensor x_i8, Tensor x_sc, Tensor codes, "
+      "Tensor block_off, Tensor block_nbits, Tensor row_scale, Tensor cb2_i8, "
+      "Tensor cb3_i8, Tensor cb4_i8, Tensor! out) -> ()");
+  rocm_ops.impl("hi2v5_dense_gemm_a8_rdna2", torch::kCUDA,
+                &hi2v5_dense_gemm_a8_rdna2);
 
   // FITQ RDNA2 kernels (csrc/rocm/fitq_rdna2.cu).
   rocm_ops.def(

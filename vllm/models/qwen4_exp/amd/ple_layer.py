@@ -707,11 +707,16 @@ class Qwen4ExpNGramEmbedding(_NGramEmbeddingBase):  # type: ignore[valid-type,mi
                     )
                 loaded.add(name)
                 continue
-            if name.startswith(shard_prefix) and name.endswith(".weight"):
+            if name.startswith(shard_prefix) and (
+                name.endswith(".weight")
+                or name.endswith((".hi2v5_row_i8", ".hi2v5_row_scale"))
+            ):
                 method = getattr(self.ngram_embedding, "embedding_method", None)
                 if getattr(method, "lookup_dequantizes", False):
-                    # The table comes from VLLM_PLE_QUANT_DIR after loading.
+                    # Table loads directly from quantized shards or PLE quant dir.
                     loaded.add("ngram_embedding.weight")
+                    if hasattr(self.ngram_embedding, "weight_scale"):
+                        loaded.add("ngram_embedding.weight_scale")
                     continue
                 shard_text = name[len(shard_prefix) : -len(".weight")]
                 if not shard_text.isdigit():
