@@ -169,13 +169,41 @@ def _reference(x, w13, w2, ids, w, emap, mul_weight=True):
     return out
 
 
-@pytest.mark.parametrize("m", [1, 3, 8, 24])
+# m >= 64 takes the grouped prefill GEMM instead of the pair GEMV.
+@pytest.mark.parametrize("m", [1, 3, 8, 24, 64, 200])
 def test_hip_matches_fp32_reference(m):
     experts = _experts()
     x, w13, w2, ids, w, emap = _inputs(m)
     out, act = _run(experts, x, w13, w2, ids, w, emap)
     ref = _reference(x, w13, w2, ids, w, emap)
     torch.testing.assert_close(out.float(), ref, atol=ATOL, rtol=RTOL)
+
+
+@pytest.mark.parametrize("m", [8, 96])
+def test_hip_matches_fp32_reference_on_later_ep_rank(m):
+    """EP rank > 0: the local experts are a middle slice of the global ids."""
+    experts = _experts()
+    x, w13, w2, ids, w, _ = _inputs(m)
+    emap = torch.full((E_GLOBAL,), -1, dtype=torch.int32, device=x.device)
+    emap[2 * E_LOCAL : 3 * E_LOCAL] = torch.arange(
+        E_LOCAL, dtype=torch.int32, device=x.device
+    )
+    out, _ = _run(experts, x, w13, w2, ids, w, emap)
+    ref = _reference(x, w13, w2, ids, w, emap)
+    torch.testing.assert_close(out.float(), ref, atol=ATOL, rtol=RTOL)
+
+
+def test_prefill_rows_match_decode_rows():
+    """A token's MoE output must not depend on the batch it rides in: the
+    prefill GEMM (m >= 64) and the decode GEMV agree on every row to fp16
+    rounding."""
+    experts = _experts()
+    x, w13, w2, ids, w, emap = _inputs(96)
+    big, _ = _run(experts, x, w13, w2, ids, w, emap)
+    for i in (0, 37, 95):
+        sl = slice(i, i + 1)
+        one, _ = _run(experts, x[sl], w13, w2, ids[sl], w[sl], emap)
+        torch.testing.assert_close(one, big[sl], atol=ATOL, rtol=RTOL)
 
 
 @pytest.mark.parametrize("m", [1, 5, 24])

@@ -201,7 +201,9 @@ __global__ void qsa_compress_groups_kernel(
   const int64_t compressed_slot = compressed_slots[row];
   const int64_t chunk_start_position = end_position - (row - query_row_start);
   const int compressor_state_block =
-      valid_request ? compressor_state_table[safe_request] : -1;
+      valid_request ? compressor_state_table[(int64_t)safe_request *
+                                             stride_compressor_state_table_req]
+                    : -1;
   const bool valid_compressor_state_block =
       (compressor_state_block >= 0) &&
       (compressor_state_block < num_compressor_state_blocks);
