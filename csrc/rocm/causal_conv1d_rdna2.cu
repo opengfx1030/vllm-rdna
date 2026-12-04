@@ -61,7 +61,7 @@ __global__ void causal_conv1d_update_kernel(
     const int64_t stride_o_dim, const int64_t stride_w_dim,
     const int64_t stride_w_width, const int64_t stride_state_seq,
     const int64_t stride_state_dim, const int64_t stride_state_token,
-    const bool has_bias, const bool silu_activation) {
+    const int null_block_id, const bool has_bias, const bool silu_activation) {
   const int batch_idx = blockIdx.x;
   if (batch_idx >= batch) return;
 
@@ -71,13 +71,19 @@ __global__ void causal_conv1d_update_kernel(
 
   // Load conv_state slot for this batch
   const int32_t slot = conv_state_indices[batch_idx];
-  if (slot < 0 || slot >= num_cache_lines) return;
   if (c >= dim) return;
 
   // x/out are [batch, dim, 1]. The host wrapper passes their strides so a
   // non-unit dim stride cannot silently read the wrong channel.
   const __half* x_ptr = x + batch_idx * stride_x_batch + c * stride_x_dim;
   __half* out_ptr = out + batch_idx * stride_o_batch + c * stride_o_dim;
+  // Null block (padding): no state access and a zero output row, as in the
+  // Triton kernel. Without it the paged cache's null block is updated.
+  if (slot == null_block_id) {
+    out_ptr[0] = __float2half(0.0f);
+    return;
+  }
+  if (slot < 0 || slot >= num_cache_lines) return;
 
   // conv_state is indexed through its real strides. With the default SD
   // layout the GDN layer passes kv_cache[0].transpose(-1, -2): storage is
@@ -130,7 +136,7 @@ void causal_conv1d_update_rdna2(
     torch::Tensor bias,                // [dim] fp16 or None
     torch::Tensor out,                 // [batch, dim, 1] fp16
     torch::Tensor conv_state_indices,  // [batch] int32
-    bool silu_activation) {
+    bool silu_activation, int64_t null_block_id) {
   TORCH_CHECK(x.is_cuda(), "x must be CUDA");
   TORCH_CHECK(conv_state.is_cuda(), "conv_state must be CUDA");
   TORCH_CHECK(weight.is_cuda(), "weight must be CUDA");
@@ -184,7 +190,8 @@ void causal_conv1d_update_rdna2(
       conv_state_indices.data_ptr<int32_t>(), batch, dim, state_len, width,
       num_cache_lines, x.stride(0), x.stride(1), out.stride(0), out.stride(1),
       weight.stride(0), weight.stride(1), conv_state.stride(0),
-      conv_state.stride(1), conv_state.stride(2), has_bias, silu_activation);
+      conv_state.stride(1), conv_state.stride(2), (int)null_block_id, has_bias,
+      silu_activation);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 

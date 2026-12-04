@@ -453,7 +453,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
   rocm_ops.def(
       "causal_conv1d_update_rdna2(Tensor x, Tensor conv_state, "
       "Tensor weight, Tensor bias, Tensor out, "
-      "Tensor conv_state_indices, bool silu_activation) -> ()");
+      "Tensor conv_state_indices, bool silu_activation, "
+      "int null_block_id=-1) -> ()");
   rocm_ops.impl("causal_conv1d_update_rdna2", torch::kCUDA,
                 &causal_conv1d_update_rdna2);
   // causal_conv1d_update varlen / speculative-decoding for AMD RDNA2
