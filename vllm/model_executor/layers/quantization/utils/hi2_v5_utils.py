@@ -520,7 +520,16 @@ def pack_codebooks_i8_v5(
             if (src is None or src.numel() == 0)
             else src.to(device=device, dtype=torch.int8).reshape(n_lvl)
         )
-        bytes_u8 = tab.contiguous().view(torch.uint8).reshape(n_lvl // 4, 4)
+        bytes_u8 = (
+            (
+                tab[torch.tensor([4, 5, 6, 7, 3, 2, 1, 0], device=device)]
+                if nb == 3
+                else tab
+            )
+            .contiguous()
+            .view(torch.uint8)
+            .reshape(n_lvl // 4, 4)
+        )
         words = _pack_bytes_le_i32(bytes_u8)
         if nb == 2:
             out["cb2_i8"] = words.reshape(1).contiguous()

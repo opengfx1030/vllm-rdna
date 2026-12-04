@@ -144,7 +144,7 @@ def test_hi2v5_pack_unpack_and_plain8_rejects_minus128():
 
     bad8 = codes8.clone()
     bad8[0, 0] = -128
-    with pytest.raises(ValueError, match="-128"):
+    with pytest.raises(ValueError, match=r"plain8|127"):
         hv5.pack_codes_v5(bad8, 8)
 
 
@@ -189,12 +189,12 @@ def test_hi2v5_config_discovery_and_ple_payload(tmp_path):
     assert cfg.hi2v5_ple_payload["width"] == 128
     assert [s["start"] for s in cfg.hi2v5_ple_payload["shards"]] == [0, 10]
 
-    emb_layer = SimpleNamespace.__new__(VocabParallelEmbedding)
+    emb_layer = object.__new__(VocabParallelEmbedding)
     assert isinstance(
         cfg.get_quant_method(emb_layer, "language_model.model.embed_tokens"),
         HI2V5Int8RowEmbeddingMethod,
     )
-    lm_layer = SimpleNamespace.__new__(ParallelLMHead)
+    lm_layer = object.__new__(ParallelLMHead)
     assert isinstance(
         cfg.get_quant_method(lm_layer, "language_model.lm_head"),
         HI2V5LinearMethod,
@@ -312,7 +312,7 @@ def test_hi2v5_parallel_lm_head_and_row_parallel_mock():
     t_head = _make_synthetic_linear_v5(
         128, 256, [8, 8], seed=21, with_col_scale=False, with_cb_tables=False
     )
-    head = SimpleNamespace.__new__(ParallelLMHead)
+    head = object.__new__(ParallelLMHead)
     torch.nn.Module.__init__(head)
     head.tp_rank = 0
     head.tp_size = 1
@@ -368,7 +368,10 @@ def test_hi2v5_moe_forward_gpu_parity(tokens: int):
     )
     method = HI2V5MoEMethod(dummy_moe_cfg, codebook="gauss_lm_i8", rot_in=128)
     layer: Any = _DummyRouted()
-    layer._hi2v5_staging = {"gate_up": w13, "down": w2}
+    layer._hi2v5_staging = {
+        "gate_up": {k: v.clone() for k, v in w13.items()},
+        "down": {k: v.clone() for k, v in w2.items()},
+    }
     layer._hi2v5_weights = {}
     layer._hi2v5_col_off = {}
     layer._hi2v5_act_offset = {}
@@ -419,7 +422,7 @@ def test_hi2v5_int8row_embedding_and_ple_lookup(tmp_path):
     rows_i8 = torch.randint(-127, 128, (64, 128), generator=g, dtype=torch.int8)
     rows_sc = (0.01 + 0.02 * torch.rand(64, generator=g)).to(torch.float16)
 
-    emb_layer = SimpleNamespace.__new__(VocabParallelEmbedding)
+    emb_layer = object.__new__(VocabParallelEmbedding)
     torch.nn.Module.__init__(emb_layer)
     emb_layer.num_embeddings_per_partition = 32
     emb_layer.embedding_dim = 128
