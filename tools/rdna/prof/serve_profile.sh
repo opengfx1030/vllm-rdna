@@ -114,7 +114,7 @@ bench() { # name in out n conc
         --endpoint /v1/completions --base-url "http://127.0.0.1:$PT" --model "$SN" \
         --tokenizer "${BENCH_TOKENIZER:-$M}" --dataset-name random --random-input-len "$2" \
         --random-output-len "$3" --num-prompts "$4" --max-concurrency "$5" \
-        --ignore-eos --request-rate inf --seed "${SEED:-777}" --save-result \
+        --ignore-eos --request-rate inf --seed "${BSEED:-${SEED:-777}}" --save-result \
         --result-dir "$O" --result-filename "$1.json" > "$O/$1.log" 2>&1
 }
 bench warm 1024 64 8 4
@@ -133,7 +133,8 @@ LD=$!
     k=0
     # INJECT=0 skips the 16k injector (offload: its ~100 s prefill fills the window)
     while [[ ${INJECT:-1} == 1 ]] && (($(date +%s) < END)); do
-        bench "inject$k" 16384 16 1 1
+        # a new prompt per run: a repeated one is a full prefix-cache hit (no prefill)
+        BSEED=$((${SEED:-777} + 1000 + k)) bench "inject$k" 16384 16 1 1
         k=$((k + 1))
         sleep "${INJ_GAP:-10}"
     done
