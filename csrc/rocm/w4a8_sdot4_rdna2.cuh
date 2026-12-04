@@ -471,6 +471,60 @@ __global__ __launch_bounds__(THREADS) void w4a8_act_quant_kernel(
 
   for (int g = t / MT; g < groups; g += THREADS / MT) {
     if constexpr (PER_GROUP) {
+      if (chunks_per_group == 4) {
+        // Fast single-pass path for group_size == 32: cache all 4 uint4 loads
+        // in registers so x is read once from DRAM instead of twice.
+        u32x4_t rbuf[4];
+        float gmax = 0.0f;
+        if (valid) {
+  #pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            rbuf[i] = *reinterpret_cast<const u32x4_t*>(
+                xr + 8 * (g * 4 + i));
+            const f16x2_t* h = reinterpret_cast<const f16x2_t*>(&rbuf[i]);
+  #pragma unroll
+            for (int p = 0; p < 4; ++p) {
+              gmax = __builtin_fmaxf(gmax, __builtin_fabsf(static_cast<float>(h[p][0])));
+              gmax = __builtin_fmaxf(gmax, __builtin_fabsf(static_cast<float>(h[p][1])));
+            }
+          }
+        }
+        inv = gmax == 0.0f ? 0.0f : 127.0f / gmax;
+        a_scale[(static_cast<size_t>(tile) * groups + g) * MT + m] =
+            gmax / 127.0f;
+        int32_t sum = 0;
+  #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const int c = g * 4 + i;
+          u32x2_t packed = {0u, 0u};
+          if (valid) {
+            const f16x2_t* h = reinterpret_cast<const f16x2_t*>(&rbuf[i]);
+            int32_t q[8];
+  #pragma unroll
+            for (int p = 0; p < 4; ++p) {
+  #pragma unroll
+              for (int e = 0; e < 2; ++e) {
+                float v = __builtin_rintf(static_cast<float>(h[p][e]) * inv);
+                v = __builtin_fminf(__builtin_fmaxf(v, -128.0f), 127.0f);
+                q[2 * p + e] = static_cast<int32_t>(v);
+                sum += q[2 * p + e];
+              }
+            }
+            packed.x = (static_cast<uint32_t>(q[kAPerm[0]]) & 0xFFu) |
+                       (static_cast<uint32_t>(q[kAPerm[1]]) & 0xFFu) << 8 |
+                       (static_cast<uint32_t>(q[kAPerm[2]]) & 0xFFu) << 16 |
+                       (static_cast<uint32_t>(q[kAPerm[3]]) & 0xFFu) << 24;
+            packed.y = (static_cast<uint32_t>(q[kAPerm[4]]) & 0xFFu) |
+                       (static_cast<uint32_t>(q[kAPerm[5]]) & 0xFFu) << 8 |
+                       (static_cast<uint32_t>(q[kAPerm[6]]) & 0xFFu) << 16 |
+                       (static_cast<uint32_t>(q[kAPerm[7]]) & 0xFFu) << 24;
+          }
+          *reinterpret_cast<u32x2_t*>(
+              a_tile + (static_cast<size_t>(c) * MT + m) * 8) = packed;
+        }
+        asum_tile[g * MT + m] = sum;
+        continue;
+      }
       float gmax = 0.0f;
       if (valid) {
         for (int i = 0; i < chunks_per_group; ++i) {

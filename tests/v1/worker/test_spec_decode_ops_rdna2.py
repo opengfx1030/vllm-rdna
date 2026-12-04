@@ -1597,3 +1597,52 @@ def test_wrappers_do_not_fall_back_to_triton(monkeypatch):
     OP.spec_flatten_sampled_rdna2(flat, sampled, num_sampled, b.cu_num_logits)
     sync()
     assert ra.shape[0] == num_reqs
+
+
+def test_resample_skip_masked_vocab_blocks_bitexact(monkeypatch):
+    """HIP spec_resample_rdna2 must match Triton bit-for-bit when top-k/top-p
+    masking sets most vocabulary logits to -inf (skip_masked_vocab_blocks=True)."""
+    vocab_size = 4096
+    b = Batch(
+        num_reqs=4,
+        num_spec=4,
+        vocab_size=vocab_size,
+        draft_dtype=torch.float32,
+        temperatures=[0.8, 1.0, 0.7, 0.9],
+    )
+    # Mask >95% of vocabulary to -inf so whole 1024-wide blocks are -inf.
+    mask = torch.ones_like(b.target_logits, dtype=torch.bool)
+    mask[:, :32] = False
+    mask[:, 2048:2064] = False
+    b.target_logits = b.target_logits.masked_fill(mask, float("-inf"))
+
+    stats = b.stats()
+    sampled = torch.zeros((4, 5), dtype=torch.int64, device=DEVICE)
+    num_sampled = torch.zeros(4, dtype=torch.int32, device=DEVICE)
+    hip_rejection(b, stats, sampled, num_sampled)
+
+    tri_arg, tri_max = triton_resample(b, stats, num_sampled, True)
+    hip_arg, hip_max = hip_resample(b, stats, num_sampled, True)
+    sync()
+    assert_bitexact(hip_arg, tri_arg, "skip_masked_vocab_blocks argmax")
+    assert_bitexact(hip_max, tri_max, "skip_masked_vocab_blocks max")
+
+    # Verify the Python dispatcher stays on HIP with skip_masked_vocab_blocks=True.
+    monkeypatch.setattr(rsu, "_resample_kernel", _NoLaunch())
+    out_sampled, out_ns = rsu.rejection_sample(
+        b.target_logits,
+        None,
+        b.draft_sampled,
+        b.cu_num_logits,
+        b.pos,
+        b.idx_mapping,
+        b.expanded_idx_mapping,
+        b.expanded_local_pos,
+        b.temperature,
+        b.seed,
+        b.num_spec,
+        skip_masked_vocab_blocks=True,
+    )
+    sync()
+    assert out_sampled.shape == (4, 5)
+    assert out_ns.shape == (4,)

@@ -199,7 +199,7 @@ def mqa_config(rows: int, columns: int) -> tuple | None:
         return small
     if width == 1:
         return (1, 8, 0, 16, 2)
-    return None
+    return (min(width, 4), 4, 0, 16, 2)
 
 
 def mqa_paged(
@@ -299,19 +299,19 @@ def epilogue(
     if n == 0 or raw_metadata.max_query_len > ring - compress_ratio + 1:
         return None
     mrope_section = getattr(rotary_emb, "mrope_section", None)
-    if mrope_section:
+    if positions.ndim == 2:
         if not (
-            len(mrope_section) == 3
+            mrope_section
+            and len(mrope_section) == 3
             and getattr(rotary_emb, "mrope_interleaved", False)
-            and positions.ndim == 2
             and positions.shape[0] == 3
         ):
             return None
         sec_h, sec_w = int(mrope_section[1]), int(mrope_section[2])
-    else:
-        if positions.ndim != 1:
-            return None
+    elif positions.ndim == 1:
         sec_h = sec_w = 0
+    else:
+        return None
     cache = rotary_emb._match_cos_sin_cache_dtype(qk)  # noqa: SLF001
     if (
         not getattr(rotary_emb, "is_neox_style", False)

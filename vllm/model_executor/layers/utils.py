@@ -557,6 +557,25 @@ def rocm_unquantized_gemm_impl(
         if x_view.data_ptr() % 16 == 0:
             return ops.rdna_gemm_smallm(x_view, weight).reshape(*x.shape[:-1], m)
 
+    # Skinny-N prefill FP16 GEMM (1 <= N <= 32, M > 32, K % 64 == 0, e.g. GDN
+    # in_proj_ba [2048, 2560] @ [24, 2560]^T): avoids rocBLAS MT128x128 padding.
+    if (
+        on_gfx10x()
+        and x.dtype == torch.float16
+        and weight.dtype == torch.float16
+        and n > 32
+        and 1 <= m <= 32
+        and k % 64 == 0
+        and weight.is_contiguous()
+        and (bias is None or bias.is_contiguous())
+        and hasattr(torch.ops._rocm_C, "gemm_skinny_n_f16_rdna2")
+    ):
+        x_view = x.reshape(-1, k).contiguous()
+        if x_view.data_ptr() % 16 == 0 and weight.data_ptr() % 16 == 0:
+            return ops.gemm_skinny_n_f16_rdna2(x_view, weight, bias).reshape(
+                *x.shape[:-1], m
+            )
+
     cu_count = num_compute_units()
 
     _, fits_wvsplitkrc = wvsplitkrc_dispatch(n, k, m, cu_count)

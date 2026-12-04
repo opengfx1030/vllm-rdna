@@ -827,3 +827,229 @@ def test_owners_of_reads_owner_table_or_batch_position():
     assert sharded_owners is sharded.shard_mapping
     assert replicated_owners_np.tolist() == [0, 1, 2, 3, 0]
     assert replicated_owners is None
+
+
+def test_qwen4_exp_exposes_compute_logits_local():
+    """Qwen4ExpForCausalLM and Qwen4ExpForConditionalGeneration both expose
+    compute_logits_local delegating to logits_processor(..., skip_gather=True)."""
+    from vllm.models.qwen4_exp.amd.model import (
+        Qwen4ExpForCausalLM,
+        Qwen4ExpForConditionalGeneration,
+    )
+
+    assert hasattr(Qwen4ExpForCausalLM, "compute_logits_local")
+    assert hasattr(Qwen4ExpForConditionalGeneration, "compute_logits_local")
+
+    seen: list[tuple[object, object, bool]] = []
+    stub_lm_head = object()
+    hidden = torch.zeros((4, 16))
+    expected = torch.ones((4, 32))
+    model = SimpleNamespace(
+        lm_head=stub_lm_head,
+        logits_processor=lambda head, h, skip_gather=False: (
+            seen.append((head, h, skip_gather)) or expected
+        ),
+    )
+    out = Qwen4ExpForCausalLM.compute_logits_local(model, hidden)
+    assert out is expected
+    assert seen == [(stub_lm_head, hidden, True)]
+
+
+def test_batch_sharded_sampling_auto_enables_on_rdna2_and_respects_rollback(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """On RDNA2 with TP > 1, unset enable_batch_sharded_sampling auto-enables
+    unless disabled via --no-enable-batch-sharded-sampling (False) or P2P-less
+    head AR."""
+    from vllm.config.vllm import VllmConfig
+    from vllm.platforms import rdna as rdna_plat
+
+    monkeypatch.setattr(rdna_plat, "on_rdna2_hip", lambda: True)
+    monkeypatch.delenv("VLLM_RDNA_HEAD_ALLREDUCE", raising=False)
+
+    def _make_cfg(requested, tp_size=4, max_num_seqs=8):
+        return SimpleNamespace(
+            parallel_config=SimpleNamespace(
+                enable_batch_sharded_sampling=requested,
+                tensor_parallel_size=tp_size,
+            ),
+            scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
+            model_config=SimpleNamespace(max_logprobs=20, return_sampling_mask=False),
+        )
+
+    cfg = _make_cfg(None)
+    VllmConfig._validate_batch_sharded_sampling(cfg)
+    assert cfg.parallel_config.enable_batch_sharded_sampling is True
+    fake_model = SimpleNamespace(compute_logits_local=lambda x: x)
+    assert batch_shard.batch_sharded_sampling_enabled(cfg, fake_model) is True
+
+    # P2P-less head-allreduce hosts or TP=1 or explicit False stay off.
+    monkeypatch.setenv("VLLM_RDNA_HEAD_ALLREDUCE", "1")
+    cfg_ar = _make_cfg(None)
+    VllmConfig._validate_batch_sharded_sampling(cfg_ar)
+    assert cfg_ar.parallel_config.enable_batch_sharded_sampling is False
+
+    monkeypatch.delenv("VLLM_RDNA_HEAD_ALLREDUCE", raising=False)
+    cfg_tp1 = _make_cfg(None, tp_size=1)
+    VllmConfig._validate_batch_sharded_sampling(cfg_tp1)
+    assert cfg_tp1.parallel_config.enable_batch_sharded_sampling is False
+
+    cfg_explicit_off = _make_cfg(False)
+    VllmConfig._validate_batch_sharded_sampling(cfg_explicit_off)
+    assert cfg_explicit_off.parallel_config.enable_batch_sharded_sampling is False
+    assert (
+        batch_shard.batch_sharded_sampling_enabled(cfg_explicit_off, fake_model)
+        is False
+    )
+
+
+def test_all_to_all_vocab_shards_zero_rows_skips_collective(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Empty send/recv splits return [0, tp_size * shard_width] without
+    invoking NCCL/c10d."""
+    monkeypatch.setattr(
+        batch_shard,
+        "get_tp_pynccl_comm",
+        lambda: (_ for _ in ()).throw(AssertionError("collective must not run")),
+    )
+    empty = torch.empty((0, 64), dtype=torch.float16)
+    out = batch_shard.all_to_all_vocab_shards(empty, [0, 0, 0, 0], 0)
+    assert out.shape == (0, 256)
+    assert out.dtype == torch.float16
+
+
+@requires_gpu
+@pytest.mark.parametrize("num_reqs", [1, 8])
+def test_batch_shard_rdna2_zero_triton_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+    num_reqs: int,
+):
+    """On RDNA2, all 5 batch_shard kernels run via _rocm_C HIP ops with zero
+    Triton launches (tested at c=1 with empty ranks and c=8 full)."""
+    from dataclasses import replace as dc_replace
+
+    from vllm.v1.outputs import LogprobsTensors
+    from vllm.v1.worker.gpu.sample.output import SamplerOutput
+
+    if not (
+        batch_shard._ON_RDNA2
+        and hasattr(torch.ops, "_rocm_C")
+        and hasattr(torch.ops._rocm_C, "build_shard_plan_rdna2")
+    ):
+        pytest.skip("RDNA2 batch_shard HIP ops not built")
+
+    def _poison(*args, **kwargs):
+        raise AssertionError("Triton batch_shard kernel must not launch on RDNA2")
+
+    for name in (
+        "_build_shard_plan_kernel",
+        "_pack_sampler_output_kernel",
+        "_unpack_gathered_output_kernel",
+        "_pack_logprobs_kernel",
+        "_unpack_logprobs_kernel",
+    ):
+        monkeypatch.setattr(batch_shard, name, _poison)
+
+    tp_size = 4
+    rng = np.random.default_rng(100 + num_reqs)
+    batch = _make_batch(rng, num_reqs=num_reqs, max_num_reqs=16, max_spec=4)
+    results = _shard_all_ranks(batch, max_num_reqs=16, tp_size=tp_size)
+    device = torch.device(DEVICE)
+    cu = batch.cu_num_logits_np
+    num_logits = int(cu[-1])
+    width = results[0][2].max_num_logits_per_req
+    num_cols = 3
+
+    local_outputs: list[SamplerOutput | None] = []
+    expected_ids = torch.zeros(num_reqs, width, dtype=torch.int64)
+    expected_lp_ids = torch.zeros(num_logits, num_cols, dtype=torch.int64)
+    expected_lp = torch.full((num_logits, num_cols), float("-inf"), dtype=torch.float32)
+    expected_ranks = torch.zeros(num_logits, dtype=torch.int64)
+    expected_nans = torch.zeros(num_reqs, dtype=torch.int32)
+    for local, _, metadata in results:
+        if metadata.num_local_reqs == 0:
+            local_outputs.append(None)
+            continue
+        owned = _owned_batch_indices(local)
+        rows = torch.from_numpy(_owned_rows(cu, owned))
+        tok_ids = (
+            torch.from_numpy(owned)[:, None] * 100 + torch.arange(width)[None, :]
+        ).to(torch.int64)
+        lp_ids = (rows[:, None] * 10 + torch.arange(num_cols)[None, :]).to(torch.int64)
+        lp_vals = lp_ids.float() * -0.25
+        ranks_t = (rows + 1).to(torch.int64)
+        nans = (rows % 3).to(torch.int32)
+        local_outputs.append(
+            SamplerOutput(
+                sampled_token_ids=tok_ids.to(device),
+                logprobs_tensors=LogprobsTensors(
+                    logprob_token_ids=lp_ids.to(device),
+                    logprobs=lp_vals.to(device),
+                    selected_token_ranks=ranks_t.to(device),
+                    cu_num_generated_tokens=None,
+                ),
+                num_nans=nans.to(device),
+                num_sampled=torch.ones(
+                    metadata.num_local_reqs, dtype=torch.int32, device=device
+                ),
+                num_rejected=torch.zeros(
+                    metadata.num_local_reqs, dtype=torch.int32, device=device
+                ),
+            )
+        )
+        expected_ids[owned] = tok_ids
+        expected_lp_ids[rows] = lp_ids
+        expected_lp[rows] = lp_vals
+        expected_ranks[rows] = ranks_t
+        for j in owned:
+            in_req = (rows >= int(cu[j])) & (rows < int(cu[j + 1]))
+            expected_nans[j] = int(nans[in_req].sum())
+
+    recorded: dict[int, list[torch.Tensor]] = {}
+    gathered_full: list[torch.Tensor] = []
+
+    def run(rank: int) -> SamplerOutput:
+        metadata = dc_replace(
+            results[rank][2],
+            gathered_src_indices=results[rank][2].gathered_src_indices.to(device),
+        )
+        calls = {"i": 0}
+
+        def fake_ag(x: torch.Tensor, dim: int = 0) -> torch.Tensor:
+            i = calls["i"]
+            calls["i"] += 1
+            if gathered_full:
+                return gathered_full[i]
+            recorded.setdefault(rank, []).append(x.clone())
+            return torch.zeros(
+                tp_size * x.shape[0], *x.shape[1:], dtype=x.dtype, device=x.device
+            )
+
+        with mock.patch.object(
+            batch_shard, "tensor_model_parallel_all_gather", fake_ag
+        ):
+            return batch_shard.gather_sampler_output(
+                local_outputs[rank],
+                metadata,
+                device,
+                global_batch=batch,
+                local_batch=results[rank][0],
+                gather_num_nans=True,
+                logprobs_dims=(2, 0),
+            )
+
+    for rank in range(tp_size):
+        run(rank)
+    gathered_full.extend(
+        torch.cat([recorded[r][i] for r in range(tp_size)]) for i in range(3)
+    )
+    for rank in range(tp_size):
+        out = run(rank)
+        assert torch.equal(out.sampled_token_ids.cpu(), expected_ids)
+        assert torch.equal(out.num_nans.cpu(), expected_nans)
+        lp = out.logprobs_tensors
+        assert lp is not None
+        assert torch.equal(lp.logprob_token_ids.cpu(), expected_lp_ids)
+        assert torch.equal(lp.logprobs.cpu(), expected_lp)
+        assert torch.equal(lp.selected_token_ranks.cpu(), expected_ranks)

@@ -341,10 +341,13 @@ __global__ __launch_bounds__(kThreads) void moe_w4a8_gemm_kernel_v2(
   __shared__ int sh_s_off[BLOCK_M];
   __shared__ int sh_src[BLOCK_M];
   if (t < BLOCK_M) {
+    const int tid0 = sorted_token_ids[offset_m_base];
+    const int row0 = tid0 / top_k;
     const int token_id = sorted_token_ids[offset_m_base + t];
-    const int token_row = token_id / top_k;
-    const int tr = token_row < size_m ? (token_row >> 3) : 0;
-    const int mr = token_row < size_m ? (token_row & 7) : 0;
+    int token_row = token_id / top_k;
+    if (token_row >= size_m) token_row = row0 < size_m ? row0 : 0;
+    const int tr = token_row >> 3;
+    const int mr = token_row & 7;
     sh_s_off[t] = tr * groups * kMTile + mr;
     sh_src[t] = tr * (size_k / 8) * kChunkBytes + mr * 8;
   }
@@ -366,6 +369,14 @@ __global__ __launch_bounds__(kThreads) void moe_w4a8_gemm_kernel_v2(
   // keeps all four columns in range.
   if (n >= size_n) return;
 
+  // Keep per-row scale/sum offsets in SGPRs so a_sum and a_scale hit the
+  // scalar cache (s_load_dword) instead of 64-lane vector global loads.
+  int s_off[BLOCK_M];
+  #pragma unroll
+  for (int m = 0; m < BLOCK_M; ++m) {
+    s_off[m] = __builtin_amdgcn_readfirstlane(sh_s_off[m]);
+  }
+
   float cf[BLOCK_M][NPT];
   #pragma unroll
   for (int m = 0; m < BLOCK_M; ++m) {
@@ -386,9 +397,12 @@ __global__ __launch_bounds__(kThreads) void moe_w4a8_gemm_kernel_v2(
     const int g = g_begin + gi;
 
     int32_t acc[BLOCK_M][NPT];
+    float sa[BLOCK_M];
   #pragma unroll
     for (int m = 0; m < BLOCK_M; ++m) {
-      const int32_t as = ex::as_i24(a_sum[sh_s_off[m] + g * kMTile]);
+      const int idx_g = s_off[m] + g * kMTile;
+      const int32_t as = ex::as_i24(a_sum[idx_g]);
+      sa[m] = a_scale[idx_g];
   #pragma unroll
       for (int cc = 0; cc < NPT; ++cc) {
         acc[m][cc] = static_cast<int32_t>(nz[cc]) * as;
@@ -437,10 +451,9 @@ __global__ __launch_bounds__(kThreads) void moe_w4a8_gemm_kernel_v2(
     // Group flush: fp32 convert, per-(token, group) A scale, weight scale.
   #pragma unroll
     for (int m = 0; m < BLOCK_M; ++m) {
-      const float sa = a_scale[sh_s_off[m] + g * kMTile];
   #pragma unroll
       for (int cc = 0; cc < NPT; ++cc) {
-        const float v = static_cast<float>(acc[m][cc]) * sa;
+        const float v = static_cast<float>(acc[m][cc]) * sa[m];
         cf[m][cc] = __builtin_fmaf(v, s[cc], cf[m][cc]);
       }
     }
@@ -486,6 +499,102 @@ __global__ __launch_bounds__(kThreads) void moe_w4a8_gemm_kernel_v2(
   }
 }
 
+// Fused active-only SiLU-and-mul + per-(token, group=32) INT8 activation quant
+// for MoE W2 on EP: reads only active local rows in sorted_token_ids (skipping
+// 75% unmapped EP rows on EP=4) and eliminates the intermediate fp16 act_out
+// tensor. Matches act_and_mul_kernel (fp16) + w4a8_act_quant_kernel bit-for-bit.
+template <int BLOCK_M>
+__global__ __launch_bounds__(256) void moe_w4a8_silu_quant_active_kernel(
+    const ex::f16_t* __restrict__ w1_out, int64_t ld_in,
+    int8_t* __restrict__ a_i8, float* __restrict__ a_scale,
+    int32_t* __restrict__ a_sum, const int32_t* __restrict__ sorted_token_ids,
+    const int32_t* __restrict__ expert_ids,
+    const int32_t* __restrict__ num_tokens_post_padded, int size_m, int size_k,
+    int groups) {
+  const int tb = ex::block_x();
+  if (tb * BLOCK_M >= num_tokens_post_padded[0]) return;
+  if (expert_ids[tb] == -1) return;
+
+  const int t = ex::thread_x();
+  __shared__ int sh_tok[BLOCK_M];
+  if (t < BLOCK_M) {
+    sh_tok[t] = sorted_token_ids[tb * BLOCK_M + t];
+  }
+  __syncthreads();
+
+  const int max_g_per_row = static_cast<int>(blockDim.x) / BLOCK_M;
+  const int g_per_row = groups < max_g_per_row ? groups : max_g_per_row;
+  const int m = t / g_per_row;
+  if (m >= BLOCK_M) return;
+  const int token_id = sh_tok[m];
+  if (token_id >= size_m) return;
+
+  const int tr = token_id >> 3;
+  const int mr = token_id & 7;
+  const ex::f16_t* row_gate = w1_out + static_cast<size_t>(token_id) * ld_in;
+  const ex::f16_t* row_up = row_gate + size_k;
+  int8_t* a_tile = a_i8 + static_cast<size_t>(tr) * (size_k / 8) * kChunkBytes;
+  int32_t* asum_tile = a_sum + static_cast<size_t>(tr) * groups * kMTile;
+  float* ascale_tile = a_scale + static_cast<size_t>(tr) * groups * kMTile;
+
+  for (int g = t % g_per_row; g < groups; g += g_per_row) {
+    ex::f16x2_t act[4][4];
+    float gmax = 0.0f;
+  #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int col = 8 * (g * 4 + i);
+      const ex::u32x4_t vg = *reinterpret_cast<const ex::u32x4_t*>(row_gate + col);
+      const ex::u32x4_t vu = *reinterpret_cast<const ex::u32x4_t*>(row_up + col);
+      const ex::f16x2_t* hg = reinterpret_cast<const ex::f16x2_t*>(&vg);
+      const ex::f16x2_t* hu = reinterpret_cast<const ex::f16x2_t*>(&vu);
+  #pragma unroll
+      for (int p = 0; p < 4; ++p) {
+        const float g0 = static_cast<float>(hg[p][0]);
+        const float g1 = static_cast<float>(hg[p][1]);
+        const float s0 = static_cast<float>(
+            static_cast<ex::f16_t>(g0 / (1.0f + expf(-g0))));
+        const float s1 = static_cast<float>(
+            static_cast<ex::f16_t>(g1 / (1.0f + expf(-g1))));
+        const ex::f16_t y0 = static_cast<ex::f16_t>(s0 * static_cast<float>(hu[p][0]));
+        const ex::f16_t y1 = static_cast<ex::f16_t>(s1 * static_cast<float>(hu[p][1]));
+        act[i][p] = ex::f16x2_t{y0, y1};
+        gmax = __builtin_fmaxf(gmax, __builtin_fabsf(static_cast<float>(y0)));
+        gmax = __builtin_fmaxf(gmax, __builtin_fabsf(static_cast<float>(y1)));
+      }
+    }
+    const float inv = gmax == 0.0f ? 0.0f : 127.0f / gmax;
+    ascale_tile[g * kMTile + mr] = gmax / 127.0f;
+    int32_t sum = 0;
+  #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int c = g * 4 + i;
+      int32_t q[8];
+  #pragma unroll
+      for (int p = 0; p < 4; ++p) {
+  #pragma unroll
+        for (int e = 0; e < 2; ++e) {
+          float v = __builtin_rintf(static_cast<float>(act[i][p][e]) * inv);
+          v = __builtin_fminf(__builtin_fmaxf(v, -128.0f), 127.0f);
+          q[2 * p + e] = static_cast<int32_t>(v);
+          sum += q[2 * p + e];
+        }
+      }
+      ex::u32x2_t packed;
+      packed.x = (static_cast<uint32_t>(q[ex::kAPerm[0]]) & 0xFFu) |
+                 (static_cast<uint32_t>(q[ex::kAPerm[1]]) & 0xFFu) << 8 |
+                 (static_cast<uint32_t>(q[ex::kAPerm[2]]) & 0xFFu) << 16 |
+                 (static_cast<uint32_t>(q[ex::kAPerm[3]]) & 0xFFu) << 24;
+      packed.y = (static_cast<uint32_t>(q[ex::kAPerm[4]]) & 0xFFu) |
+                 (static_cast<uint32_t>(q[ex::kAPerm[5]]) & 0xFFu) << 8 |
+                 (static_cast<uint32_t>(q[ex::kAPerm[6]]) & 0xFFu) << 16 |
+                 (static_cast<uint32_t>(q[ex::kAPerm[7]]) & 0xFFu) << 24;
+      *reinterpret_cast<ex::u32x2_t*>(
+          a_tile + (static_cast<size_t>(c) * kMTile + mr) * 8) = packed;
+    }
+    asum_tile[g * kMTile + mr] = sum;
+  }
+}
+
 #else  // non-RDNA2 device pass: signature parity, empty body.
 
 template <int BLOCK_M, int GROUP, typename C_T>
@@ -500,6 +609,11 @@ __global__ __launch_bounds__(kThreads) void moe_w4a8_gemm_kernel_v2(
     const uint32_t*, const ex::f16_t*, C_T*, const float*, const int32_t*,
     const int32_t*, const int32_t*, int, int, int, int, int, bool, int, int,
     int) {}
+
+template <int BLOCK_M>
+__global__ __launch_bounds__(256) void moe_w4a8_silu_quant_active_kernel(
+    const ex::f16_t*, int64_t, int8_t*, float*, int32_t*, const int32_t*,
+    const int32_t*, const int32_t*, int, int, int) {}
 
 #endif  // __HIP__RDNA2_MOE__ || !__HIP_DEVICE_COMPILE__
 
@@ -757,8 +871,10 @@ void moe_w4a8_gemm_rdna2(torch::Tensor a, torch::Tensor c,
                          torch::Tensor num_tokens_post_padded, int64_t top_k,
                          int64_t block_size_m, bool mul_topk_weight,
                          int64_t output_topk, bool use_v2_format,
-                         bool fp32_accum) {
+                         bool fp32_accum, bool fused_silu_mul) {
   const auto fallback = [&] {
+    TORCH_CHECK(!fused_silu_mul,
+                "moe_w4a8_gemm_rdna2(fused_silu_mul=True) ineligible");
     moe_gptq_gemm_rdna2(a, c, b_q_weight, b_scales, b_qzeros, topk_weights,
                         sorted_token_ids, expert_ids, num_tokens_post_padded,
                         top_k, block_size_m, mul_topk_weight, output_topk,
@@ -776,7 +892,7 @@ void moe_w4a8_gemm_rdna2(torch::Tensor a, torch::Tensor c,
   }
 
   const int64_t size_m = a.size(0);
-  const int64_t size_k = a.size(1);
+  const int64_t size_k = fused_silu_mul ? (a.size(1) / 2) : a.size(1);
   const int64_t size_n = b_q_weight.size(2);
   const int64_t groups = b_scales.size(1);
   const int64_t group_size = groups > 0 ? size_k / groups : 0;
@@ -787,8 +903,12 @@ void moe_w4a8_gemm_rdna2(torch::Tensor a, torch::Tensor c,
   const bool eligible =
       on_gfx1030() && size_k % 32 == 0 && groups > 0 &&
       size_k % group_size == 0 && group_index(group_size) >= 0 &&
-      b_q_weight.size(1) * 8 == size_k && size_n % 8 == 0 &&
-      a.scalar_type() == at::kHalf && b_scales.scalar_type() == at::kHalf &&
+      b_q_weight.size(1) * 8 == size_k &&
+      (!fused_silu_mul ||
+       (a.size(1) == 2 * size_k && group_size == 32 && top_k == 1 &&
+        (block_size_m == 4 || block_size_m == 8 || block_size_m == 16))) &&
+      size_n % 8 == 0 && a.scalar_type() == at::kHalf &&
+      b_scales.scalar_type() == at::kHalf &&
       (c.scalar_type() == at::kHalf ||
        (c.scalar_type() == at::kFloat && c.is_contiguous())) &&
       b_q_weight.scalar_type() == at::kInt &&
@@ -808,17 +928,29 @@ void moe_w4a8_gemm_rdna2(torch::Tensor a, torch::Tensor c,
     return;
   }
 
-  // Original kernel unless the knob (or the 16-row tile, which only v2 has)
-  // asks for v2.
+  // Original kernel unless the knob (or the 16-row tile / fused_silu_mul,
+  // which only v2 supports) asks for v2.
   const int kreq = w4a8_kblock_request();
   const int ntile_req = w4a8_ntile_request();
   const bool v2_tile =
       block_size_m == 4 || block_size_m == 8 || block_size_m == 16;
   const int k_block =
-      ((kreq != 0 || ntile_req != 0 || block_size_m == 16) && v2_tile)
-          ? resolve_k_block(kreq, size_k, group_size, block_size_m)
+      ((kreq != 0 || ntile_req != 0 || block_size_m == 16 || fused_silu_mul) &&
+       v2_tile)
+          ? resolve_k_block(kreq != 0 ? kreq : -1, size_k, group_size,
+                            block_size_m)
           : 0;
-  const int n_tile = ntile_req != 0 ? ntile_req : mw::kNTile;
+  // Auto-split N evenly at 640 for N=1280 (Flash-Next W1: 2x640 vs 1024+256
+  // saves ~49 us/layer by eliminating 75% idle threads in the tail N-tile).
+  int n_tile = ntile_req;
+  if (n_tile == 0) {
+    if (k_block > 0 && size_n > mw::kNTile && size_n <= 1536 &&
+        size_n % 640 == 0) {
+      n_tile = 640;
+    } else {
+      n_tile = mw::kNTile;
+    }
+  }
 
   const at::cuda::OptionalCUDAGuard guard(a.device());
   const hipStream_t stream = at::cuda::getCurrentCUDAStream();
@@ -833,8 +965,39 @@ void moe_w4a8_gemm_rdna2(torch::Tensor a, torch::Tensor c,
        at::empty({tiles, groups, mw::kMTile}, opts.dtype(at::kFloat)),
        at::empty({tiles, groups, mw::kMTile}, opts.dtype(at::kInt))};
 
-  // int8 A: per-(token, group) quant in the a8_lds_k32_ag layout.
-  {
+  const int num_token_blocks =
+      static_cast<int>(sorted_token_ids.size(0) / block_size_m);
+
+  // int8 A: either fused active-only silu_and_mul + G=32 quant (W2) or
+  // per-(token, group) quant over all rows (W1).
+  if (fused_silu_mul) {
+    const int g_per_row = static_cast<int>(groups < 32 ? groups : 32);
+    const int blk_thr = std::min<int>(
+        256, static_cast<int>(((g_per_row * block_size_m + 31) / 32) * 32));
+    const dim3 grid(static_cast<unsigned>(num_token_blocks));
+    auto launch_silu = [&](auto bm_tag) {
+      constexpr int kBM = decltype(bm_tag)::value;
+      mw::moe_w4a8_silu_quant_active_kernel<kBM>
+          <<<grid, dim3(blk_thr), 0, stream>>>(
+              reinterpret_cast<const ex::f16_t*>(a.data_ptr()), a.stride(0),
+              reinterpret_cast<int8_t*>(ws.a_i8.data_ptr()),
+              reinterpret_cast<float*>(ws.a_scale.data_ptr()),
+              reinterpret_cast<int32_t*>(ws.a_sum.data_ptr()),
+              sorted_token_ids.data_ptr<int32_t>(),
+              expert_ids.data_ptr<int32_t>(),
+              num_tokens_post_padded.data_ptr<int32_t>(),
+              static_cast<int>(size_m), static_cast<int>(size_k),
+              static_cast<int>(groups));
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+    };
+    if (block_size_m == 4) {
+      launch_silu(std::integral_constant<int, 4>{});
+    } else if (block_size_m == 8) {
+      launch_silu(std::integral_constant<int, 8>{});
+    } else {
+      launch_silu(std::integral_constant<int, 16>{});
+    }
+  } else {
     const dim3 grid(
         static_cast<unsigned>((size_m + mw::kMTile - 1) / mw::kMTile));
     ex::w4a8_act_quant_kernel<mw::kThreads, mw::kMTile, /*PER_GROUP=*/true>

@@ -155,3 +155,192 @@ def test_build_qsa_metadata_dispatch_is_not_triton(monkeypatch) -> None:
         qsa_indexer.build_qsa_metadata_rdna2
     )
     assert qsa_indexer._qsa_metadata_impl is None
+
+
+def _run_raw_hip(
+    common,
+    *,
+    num_reqs: int,
+    num_mapped_tokens: int,
+    num_tokens: int,
+    storage_block_size: int = 2,
+    compress_ratio: int = 4,
+    circular_buffer_size: int = 0,
+    with_k_work: bool = False,
+):
+    token_to_req, logical_positions, visible_blocks, slot_mapping = _buffers(num_tokens)
+    slot_mapping.fill_(-77)
+    k_work = _k_work(num_tokens, num_reqs, compress_ratio) if with_k_work else None
+    max_num_work = 0 if k_work is None else int(k_work.shape[0])
+    num_search_steps = max((num_reqs - 1).bit_length(), 1)
+    request_scan_size = 1 << max((num_reqs - 1).bit_length(), 0)
+    if request_scan_size < num_reqs:
+        request_scan_size <<= 1
+    work_search_steps = max((request_scan_size - 1).bit_length(), 1)
+    torch.ops._rocm_C.build_qsa_metadata_rdna2(
+        common.query_start_loc,
+        common.seq_lens,
+        common.slot_mapping,
+        common.block_table_tensor,
+        token_to_req,
+        logical_positions,
+        visible_blocks,
+        slot_mapping,
+        k_work,
+        num_reqs,
+        num_mapped_tokens,
+        num_tokens,
+        max_num_work,
+        num_search_steps,
+        work_search_steps,
+        request_scan_size,
+        storage_block_size,
+        compress_ratio,
+        circular_buffer_size,
+    )
+    return (token_to_req, logical_positions, visible_blocks, slot_mapping), k_work
+
+
+@pytest.mark.parametrize(
+    "query_lengths,seq_lens,num_padding",
+    [
+        ([1, 1, 1, 1, 1, 0, 0, 0], [17, 9, 33, 5, 12, 0, 0, 0], 3),
+        ([5, 5, 5, 5, 5, 5, 0, 0], [21, 13, 37, 9, 16, 44, 0, 0], 10),
+        ([4, 0, 6, 0], [10, 0, 12, 0], 5),
+        ([0, 0, 0, 0], [0, 0, 0, 0], 4),
+    ],
+)
+@pytest.mark.parametrize(
+    "compress_ratio,circular_buffer_size",
+    [(4, 0), (1, 8), (1, 0)],
+)
+@pytest.mark.parametrize("with_k_work", [False, True])
+def test_build_qsa_metadata_on_device_num_mapped_tokens_parity(
+    query_lengths: list[int],
+    seq_lens: list[int],
+    num_padding: int,
+    compress_ratio: int,
+    circular_buffer_size: int,
+    with_k_work: bool,
+) -> None:
+    """Passing num_mapped_tokens < 0 reads query_start_loc[num_reqs] on device."""
+    common = _common(query_lengths, seq_lens, num_padding)
+    num_reqs = len(query_lengths)
+    num_tokens = common.num_actual_tokens
+    expected_mapped = int(common.query_start_loc[num_reqs])
+
+    dyn_out, dyn_k_work = _run_raw_hip(
+        common,
+        num_reqs=num_reqs,
+        num_mapped_tokens=-1,
+        num_tokens=num_tokens,
+        compress_ratio=compress_ratio,
+        circular_buffer_size=circular_buffer_size,
+        with_k_work=with_k_work,
+    )
+    exp_out, exp_k_work = _run_raw_hip(
+        common,
+        num_reqs=num_reqs,
+        num_mapped_tokens=expected_mapped,
+        num_tokens=num_tokens,
+        compress_ratio=compress_ratio,
+        circular_buffer_size=circular_buffer_size,
+        with_k_work=with_k_work,
+    )
+
+    for got, want in zip(dyn_out, exp_out):
+        assert torch.equal(got, want)
+    if dyn_k_work is not None:
+        assert torch.equal(dyn_k_work, exp_k_work)
+
+    # Unmapped padded tail must carry unmapped sentinel values.
+    if expected_mapped < num_tokens:
+        assert torch.all(dyn_out[0][expected_mapped:] == 0)
+        assert torch.all(dyn_out[1][expected_mapped:] == -1)
+        assert torch.all(dyn_out[2][expected_mapped:] == 0)
+        if circular_buffer_size > 0 or compress_ratio != 1:
+            assert torch.all(dyn_out[3][expected_mapped:] == -1)
+        else:
+            assert torch.all(dyn_out[3] == -77)
+
+
+def test_build_qsa_metadata_on_device_cudagraph_replay() -> None:
+    """One captured graph adapts to changing active batch sizes via query_start_loc."""
+    num_reqs = 8
+    num_tokens = 8
+    compress_ratio = 4
+    storage_block_size = 2
+
+    qsl = torch.zeros(num_reqs + 1, dtype=torch.int32, device=DEVICE)
+    seq_lens = torch.zeros(num_reqs, dtype=torch.int32, device=DEVICE)
+    common_slots = torch.arange(num_tokens, dtype=torch.int64, device=DEVICE)
+    block_table = (
+        torch.arange(num_reqs * 8, dtype=torch.int32, device=DEVICE)
+        .reshape(num_reqs, 8)
+        .add(1)
+    )
+    token_to_req, logical_positions, visible_blocks, slot_mapping = _buffers(num_tokens)
+    k_work = _k_work(num_tokens, num_reqs, compress_ratio)
+    max_num_work = int(k_work.shape[0])
+    num_search_steps = max((num_reqs - 1).bit_length(), 1)
+    request_scan_size = num_reqs
+    work_search_steps = max((request_scan_size - 1).bit_length(), 1)
+
+    def launch() -> None:
+        torch.ops._rocm_C.build_qsa_metadata_rdna2(
+            qsl,
+            seq_lens,
+            common_slots,
+            block_table,
+            token_to_req,
+            logical_positions,
+            visible_blocks,
+            slot_mapping,
+            k_work,
+            num_reqs,
+            -1,
+            num_tokens,
+            max_num_work,
+            num_search_steps,
+            work_search_steps,
+            request_scan_size,
+            storage_block_size,
+            compress_ratio,
+            0,
+        )
+
+    # Warmup and capture once.
+    qsl.copy_(torch.arange(num_reqs + 1, dtype=torch.int32, device=DEVICE))
+    seq_lens.copy_(torch.full((num_reqs,), 12, dtype=torch.int32, device=DEVICE))
+    launch()
+    torch.accelerator.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        launch()
+
+    for active in (8, 7, 5, 1, 0):
+        q_lens = [1] * active + [0] * (num_reqs - active)
+        s_lens = [4 * (i + 2) for i in range(active)] + [0] * (num_reqs - active)
+        ref_common = _common(q_lens, s_lens, num_tokens - active)
+        qsl.copy_(ref_common.query_start_loc)
+        seq_lens.copy_(ref_common.seq_lens)
+        common_slots.copy_(ref_common.slot_mapping)
+        block_table.copy_(ref_common.block_table_tensor)
+
+        graph.replay()
+        torch.accelerator.synchronize()
+
+        exp_out, exp_k_work = _run_raw_hip(
+            ref_common,
+            num_reqs=num_reqs,
+            num_mapped_tokens=active,
+            num_tokens=num_tokens,
+            compress_ratio=compress_ratio,
+            circular_buffer_size=0,
+            with_k_work=True,
+        )
+        got_out = (token_to_req, logical_positions, visible_blocks, slot_mapping)
+        for got, want in zip(got_out, exp_out):
+            assert torch.equal(got, want), f"mismatch at active={active}"
+        assert torch.equal(k_work, exp_k_work), f"k_work mismatch at active={active}"

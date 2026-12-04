@@ -315,8 +315,13 @@ fi
 # 1..SEQS before measuring: first use of a size JIT-compiles/tunes for up to
 # tens of seconds and otherwise lands in a bench cell. WARMUP=0 skips it.
 if [[ ${WARMUP:-1} == 1 ]]; then
-    wsizes=${CG_SIZES:-}
-    for a in "$@"; do [[ $a == CG_SIZES=* ]] && wsizes=${a#CG_SIZES=}; done
+    wsizes=${CG_PREFILL_SIZES:-${CG_SIZES:-}}
+    for a in "$@"; do
+        case $a in
+            CG_PREFILL_SIZES=*) wsizes=${a#CG_PREFILL_SIZES=} ;;
+            CG_SIZES=*) wsizes=${a#CG_SIZES=} ;;
+        esac
+    done
     wseqs=8
     for a in "$@"; do [[ $a == SEQS=* ]] && wseqs=${a#SEQS=}; done
     t_w=$(date +%s)

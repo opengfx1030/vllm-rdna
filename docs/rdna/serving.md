@@ -156,14 +156,15 @@ Recipes leave the cache in fp16, except `dsv4-flash`, which passes `--kv-cache-d
 
 ### Decode-stall cap
 
-`VLLM_RDNA_DECODE_STALL_MS` bounds how many prefill tokens share a step with running decodes. `0` disables it. It is a launch-environment variable.
+`DECODE_STALL_MS` bounds how many prefill tokens share a step with running decodes (`--decode-stall-budget-ms`); `0` disables it. `DECODE_SHARE` (`--decode-time-share`) reserves a fraction of wall time for pure-decode steps while a prefill is active. Optional advanced flags: `DECODE_STALL_MAX_OVERHEAD` (`--decode-stall-max-overhead`, default `0.0` = no efficiency floor) and `DECODE_STALL_FIT_ALL` (`--decode-stall-fit-all` / `--no-decode-stall-fit-all`, default auto). The launcher accepts the legacy `VLLM_RDNA_DECODE_STALL_MS`, `VLLM_RDNA_DECODE_SHARE`, `VLLM_DECODE_STALL_MAX_OVERHEAD`, and `VLLM_DECODE_STALL_FIT_ALL` env vars for compatibility and forwards them as native CLI flags without invalidating the compile cache.
 
 | Recipe | Value in the file |
 | --- | --- |
 | `27b-awq` | `0` (the comment says the derived mamba budget already chunks prefill, and records the TTFT cost of turning the cap back on) |
 | `27b-exl3` | `250` |
 | `full` | unset; the comment says leave it off at TP=2, with `250` as the opt-in |
-| Flash-Next AWQ and EXL3 recipes | commented out; the comment points at [`docs/rdna2/mixed-batch-stall-probe.md`](../rdna2/mixed-batch-stall-probe.md) for the opt-in of `250` |
+| `flashnext-w8a8-mtp4` | `DECODE_STALL_MS=220`, `DECODE_SHARE=0.20` with concurrency-adaptive `MixedStepController` and PIECEWISE mixed-step `CG_SIZES='[5,10,20,40,192,256,320,448,576]'` (`DECODE_STALL_MS=0` disables; see [`docs/rdna2/mixed-batch-stall-probe.md`](../rdna2/mixed-batch-stall-probe.md)) |
+| Other Flash-Next AWQ and EXL3 recipes | commented out; the comment points at [`docs/rdna2/mixed-batch-stall-probe.md`](../rdna2/mixed-batch-stall-probe.md) for the opt-in (`DECODE_STALL_MS=220`, optionally `DECODE_SHARE=0.20`) |
 
 QSA: `VLLM_RDNA_QSA_HIP` defaults to on (tuning guide). `flashnext-dflash2` sets it to `1` and also passes `--monokernel`. The MonoKernel's fused QSA store stands down while that variable is `1`; the three HIP `qsa_store_cache_rows` run instead ([tuning guide](../rdna2/tuning.md), `--monokernel` row).
 
@@ -183,7 +184,7 @@ Where a recipe sets these, the value is the one below. A later section names the
 | `OMP_NUM_THREADS` | `4`; `8` in the `inkling2-mini-*` recipes | Set by every recipe except `27b-exl3` and `full`. |
 | `TOKENIZERS_PARALLELISM` | `false` | Same recipes as `OMP_NUM_THREADS`. |
 | `PYTHONFAULTHANDLER` | `1` | Same recipes as `OMP_NUM_THREADS`. |
-| `VLLM_CAUSAL_CONV1D_RDNA2_FWD`, `VLLM_CAUSAL_CONV1D_RDNA2_UPDATE` | `0` | HIP causal conv1d off; Triton stays. Set by every `flashnext*` recipe, `27b-awq` and both `27b-hi2-tp2*` recipes. The tuning guide's code default is 1; these recipes override it. |
+| `VLLM_CAUSAL_CONV1D_RDNA2_FWD`, `VLLM_CAUSAL_CONV1D_RDNA2_UPDATE`, `VLLM_CAUSAL_CONV1D_RDNA2_SPEC_STATE` | `1` in `flashnext-mtp2` (and its W8A8 derivatives); `0` in `27b-awq`, `27b-hi2-tp2*`, and older `flashnext*` recipes | Native HIP causal conv1d (zero Triton conv1d kernels on `flashnext-mtp2` / `flashnext-w8a8-mtp2/4`). `27b-hi2-tp2*` keeps `UPDATE=0` for `VLLM_RDNA_GDN_DECODE_INPLACE=1`. |
 | `VLLM_ENABLE_STARTUP_PLAN` | `0` | Same recipes as the causal-conv pair. |
 | `VLLM_RDNA_DENSE_INT8`, `VLLM_RDNA_DENSE_INT8_ONLY` | `0` on the Flash-Next recipes other than the PP=3 ones, and on `27b-awq` | Both PP=3 recipes set these to `1`. gfx1030 FP16 decode uses the RDNA2 GEMV without a separate force switch. |
 | `VLLM_RDNA_FUSED_SE` | `1` | Fused shared expert, where the recipe sets it. `flashnext-exl3` sets `0` (EXL3 experts use `Exl3MoEMethod`). |

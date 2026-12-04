@@ -12,6 +12,7 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     triton_kernel_dispatcher_with_warmup,
 )
 from vllm.platforms import current_platform
+from vllm.platforms.rdna import on_rdna2_hip
 from vllm.triton_utils import tl, triton
 
 
@@ -70,17 +71,11 @@ def _scatter_states_warmup_inputs(
     kernel=_scatter_states_kernel,
     warmup_inputs=_scatter_states_warmup_inputs,
 )
-def scatter_states(
+def _scatter_states_triton(
     state: torch.Tensor,
     src: torch.Tensor,
     indices: torch.Tensor,
 ) -> DispatchSpec:
-    """Scatter ``src`` rows into ``state`` at ``indices`` (in place).
-
-    Equivalent to ``state[indices] = src`` but non-atomic and bandwidth-bound,
-    since mamba cache slots are unique per sequence. ``gather_initial_states``
-    is the read-side counterpart.
-    """
     assert state.ndim >= 2
     assert state.is_cuda or state.is_xpu
     assert src.ndim == state.ndim
@@ -104,3 +99,51 @@ def scatter_states(
         num_warps=8,
         launch_pdl=current_platform.is_arch_support_pdl(),
     )
+
+
+def _use_rdna2_hip_scatter() -> bool:
+    return (
+        on_rdna2_hip()
+        and hasattr(torch.ops, "_rocm_C")
+        and hasattr(torch.ops._rocm_C, "scatter_states_rdna2")
+    )
+
+
+class _ScatterStatesDispatcher:
+    """Scatter ``src`` rows into ``state`` at ``indices`` (in place).
+
+    Equivalent to ``state[indices] = src`` but non-atomic and bandwidth-bound,
+    since mamba cache slots are unique per sequence. ``gather_initial_states``
+    is the read-side counterpart.
+    """
+
+    def __call__(
+        self,
+        state: torch.Tensor,
+        src: torch.Tensor,
+        indices: torch.Tensor,
+    ) -> None:
+        if _use_rdna2_hip_scatter() and state.is_cuda:
+            assert state.ndim >= 2
+            assert src.ndim == state.ndim
+            assert indices.ndim == 1
+            assert indices.device == state.device
+            assert src.shape[1:] == state.shape[1:]
+            assert src.shape[0] == indices.shape[0]
+            assert indices.dtype in (torch.int32, torch.int64)
+            assert state[0].is_contiguous()
+            assert src[0].is_contiguous()
+            torch.ops._rocm_C.scatter_states_rdna2(state, src, indices)
+            return
+        _scatter_states_triton(state, src, indices)
+
+    def register_warmup(self, *args: Any, **kwargs: Any) -> Any:
+        if _use_rdna2_hip_scatter():
+            return None
+        return _scatter_states_triton.register_warmup(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(_scatter_states_triton, name)
+
+
+scatter_states = _ScatterStatesDispatcher()

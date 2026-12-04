@@ -159,3 +159,90 @@ def test_observation_counts():
     assert counts.rest_a == pytest.approx(2.0)
     policy.observe("r", 0, 0)  # a step without drafts teaches nothing
     assert counts.first_n == pytest.approx(1 + d)
+
+
+def test_min_tokens_floor_never_stops_or_drops_below_floor():
+    """With min_tokens=2, low acceptance floors at K=2 (never K=0 or K=1) and
+    clamps cleanly when a batch-size cap is below min_tokens."""
+    policy = AdaptiveSpecTokens(_COST, [0, 4, 1, 0], min_tokens=2)
+    ks, _ = _drive(policy, 0.05, steps=200, rng=random.Random(5))
+    assert min(ks) == 2
+    assert policy.chosen[0] == 0
+    assert policy.chosen[1] == 0
+    # Batch size 2 has cap=1 (< min_tokens=2): clamps to 1; batch size 3 has cap=0.
+    assert policy.choose(["r", "s"]) == 1
+    assert policy.choose(["r", "s", "t"]) == 0
+
+
+def test_mtp_speculator_config_adaptive_k_policy_and_validation():
+    """MTPSpeculatorConfig opts into AdaptiveSpecTokens with min_tokens=2 via
+    speculator_options={'adaptive_k': ...} and validates overrides."""
+    from types import SimpleNamespace
+
+    from vllm.v1.worker.gpu.spec_decode.mtp.config import MTPSpeculatorConfig
+
+    def _spec(options):
+        return SimpleNamespace(
+            speculator_options=options,
+            draft_model_config=SimpleNamespace(hf_config=SimpleNamespace()),
+            index_share_for_mtp_iteration=None,
+        )
+
+    off = MTPSpeculatorConfig(_spec(None))
+    assert not off.uses_adaptive_num_tokens
+    assert off.min_adaptive_num_tokens == 0
+    assert off.make_num_tokens_policy([0, 4, 4]) is None
+
+    on_spec = _spec({"adaptive_k": {}})
+    MTPSpeculatorConfig.validate_options(on_spec)
+    on = MTPSpeculatorConfig(on_spec)
+    assert on.uses_adaptive_num_tokens
+    assert on.min_adaptive_num_tokens == 2
+    assert on.hash_factors() != off.hash_factors()
+
+    policy = on.make_num_tokens_policy([0] + [4] * 8, tensor_parallel_size=4)
+    assert policy is not None
+    assert policy.min_tokens == 2
+    # High acceptance across c=1..8 keeps K=4; low acceptance trims to K=2.
+    reqs = [f"r{i}" for i in range(8)]
+    for r in reqs:
+        for _ in range(40):
+            policy.observe(r, 4, 4)
+    assert policy.choose(reqs[:1]) == 4
+    assert policy.choose(reqs) == 4
+
+    low = on.make_num_tokens_policy([0] + [4] * 8, tensor_parallel_size=4)
+    assert low is not None
+    for r in reqs:
+        for _ in range(40):
+            low.observe(r, 4, 0)
+    assert low.choose(reqs[:1]) == 2
+    assert low.choose(reqs) == 2
+
+    # Refitted V620 TP4 cost model stays monotone and avoids over-picking K=4
+    # at c=1 under moderate (~0.65) acceptance while choosing K=4 on code (~0.90).
+    c1_costs = [policy.cost.step_ms(1, k) for k in range(5)]
+    assert c1_costs == sorted(c1_costs)
+    assert policy._best_k(1, 4, [(0.64, 0.67)], may_stop=True) == 2
+    assert policy._best_k(1, 4, [(0.93, 0.88)], may_stop=True) == 4
+
+    # Explicit min_tokens override updates both property and hash_factors.
+    custom_spec = _spec({"adaptive_k": {"min_tokens": 0, "draft_ms": 1.0}})
+    MTPSpeculatorConfig.validate_options(custom_spec)
+    custom = MTPSpeculatorConfig(custom_spec)
+    assert custom.min_adaptive_num_tokens == 0
+    assert custom.hash_factors() != on.hash_factors()
+    custom_policy = custom.make_num_tokens_policy([0, 4], tensor_parallel_size=4)
+    assert custom_policy is not None
+    assert custom_policy.min_tokens == 0
+    assert custom_policy.cost.draft_ms == 1.0
+
+    for bad in (
+        {"unknown_key": True},
+        {"adaptive_k": "yes"},
+        {"adaptive_k": {"bogus_param": 1}},
+        {"adaptive_k": {"min_tokens": -1}},
+        {"adaptive_k": {"min_tokens": True}},
+    ):
+        with pytest.raises(ValueError):
+            MTPSpeculatorConfig.validate_options(_spec(bad))

@@ -1485,7 +1485,6 @@ def rejection_sample(
         and num_reqs > 0
         and not watermark
         and draft_logits_row_mapping is None
-        and not skip_masked_vocab_blocks
     ):
         _OP.spec_resample_rdna2(
             resampled_local_argmax,

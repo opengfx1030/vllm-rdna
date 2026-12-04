@@ -485,3 +485,47 @@ def test_dequant_scratch_distinct_streams_do_not_alias(monkeypatch):
     del buf_main, buf_aux
     di.clear_scratch()
     assert len(di._SCRATCH) == 0
+
+
+@pytest.mark.parametrize(
+    ("m", "expect_tile"),
+    [(5, False), (7, False), (8, True), (12, True), (16, True), (24, True)],
+)
+def test_rdna_dense_gemm_w8a16_tile_dispatch_cutoff(
+    monkeypatch: pytest.MonkeyPatch,
+    m: int,
+    expect_tile: bool,
+):
+    """_rdna_dense_gemm dispatches M >= 8 to rdna_gemm_w8a16_smallm and
+    M <= 7 to gemv_i8_rdna2."""
+    from vllm import _custom_ops as ops
+    from vllm.model_executor.layers import rdna_ops
+
+    if not hasattr(torch.ops._rocm_C, "rdna_gemm_w8a16_smallm"):
+        pytest.skip("rdna_gemm_w8a16_smallm not built")
+
+    assert rdna_ops._W8A16_DENSE_MIN == 8
+    calls: list[str] = []
+    orig_tile = ops.rdna_gemm_w8a16_smallm
+    orig_gemv = ops.gemv_i8_rdna2
+
+    def _wrap_tile(*args, **kwargs):
+        calls.append("tile")
+        return orig_tile(*args, **kwargs)
+
+    def _wrap_gemv(*args, **kwargs):
+        calls.append("gemv")
+        return orig_gemv(*args, **kwargs)
+
+    monkeypatch.setattr(ops, "rdna_gemm_w8a16_smallm", _wrap_tile)
+    monkeypatch.setattr(ops, "gemv_i8_rdna2", _wrap_gemv)
+
+    x = torch.randn((m, 256), dtype=torch.float16, device="cuda") * 0.25
+    w_i8 = torch.randint(-64, 64, (128, 256), dtype=torch.int8, device="cuda")
+    scale = (torch.rand(128, dtype=torch.float16, device="cuda") + 0.1) * 0.01
+    dummy_w = torch.empty(0, dtype=torch.float16, device="cuda")
+
+    out = rdna_ops._rdna_dense_gemm(x, dummy_w, w_i8, scale, None)
+    assert calls == ["tile" if expect_tile else "gemv"]
+    ref = torch.nn.functional.linear(x.float(), (w_i8.float() * scale.float()[:, None]))
+    torch.testing.assert_close(out.float(), ref, atol=5e-2, rtol=2e-2)

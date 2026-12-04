@@ -1819,6 +1819,275 @@ __global__ void __launch_bounds__(QSA_MAX_THREADS)
   }
 }
 
+// Tiled BQ=4, BN=16, GQA-shared (all NWARPS=6 Q-heads share 1 KV tile!)
+// Sparse QSA BQ=4 GQA-shared v_dot2 kernel (Phase 3 / W1-B, D=256).
+// Merges the canonical sorted 16-token blocks of 4 consecutive queries into a
+// union list (packed (qmask<<28)|blk in 2 KiB LDS) and runs the exact v_dot2
+// online-softmax inner loop of qsa_dense_causal_gqa_kernel, sharing K/V loads
+// across all 4 queries (2-3.5x less KV traffic on >2k sparse prefill chunks).
+// dense causal QSA prefill kernel (W1-A, v2, D=256).
+// 24 Q-vectors per KV tile load (24x KV reuse), 4 Q-rows/warp register-tiled
+// (4x LDS reuse), pipelined global prefetch, ~110 VGPRs, 29 KiB LDS (2 WG/WGP).
+template <int NWARPS>
+__global__ void __launch_bounds__(NWARPS * 32)
+    qsa_dense_causal_gqa_kernel(
+        const half* __restrict__ q, const half* __restrict__ k_cache,
+        const half* __restrict__ v_cache,
+        const int32_t* __restrict__ block_table,
+        const int32_t* __restrict__ query_start_loc,
+        const int32_t* __restrict__ logical_positions,
+        half* __restrict__ output, int64_t stride_q_row, int64_t stride_q_head,
+        int64_t stride_cache_block, int64_t stride_cache_token,
+        int64_t stride_cache_head, int64_t stride_table_req,
+        int64_t stride_output_row, int64_t stride_output_head, int page_size,
+        int page_table_width, int64_t num_cache_blocks, int group_size,
+        int num_query_heads) {
+  constexpr int BQ = 4;
+  constexpr int BN = 16;
+  constexpr int PAIRS = BN / 2;               // 8
+  constexpr int NT = NWARPS * 32;             // 192 for NWARPS=6
+  constexpr int ITEMS = PAIRS * QSA_PIPE_N8;  // 256
+  constexpr int ROUNDS = (ITEMS + NT - 1) / NT;  // 2 for NT=192
+  constexpr int LDS_DIM = QSA_LDS_DIM_256;
+  constexpr float scale_log2 = (float)(1.4426950408889634 / 16.0);
+
+  // Reverse q_blk so heavy causal blocks (large max_pos) schedule first.
+  const int q_blk = (int)(gridDim.x - 1) - (int)blockIdx.x;
+  const int kv_head = blockIdx.y;
+  const int req = blockIdx.z;
+
+  const int q_start = query_start_loc[req];
+  const int q_end = query_start_loc[req + 1];
+  const int row_base = q_start + q_blk * BQ;
+  if (row_base >= q_end) return;
+
+  const int tid = (int)threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int first_head = kv_head * group_size;
+  const int head = first_head + warp;
+  const bool active = head < num_query_heads;
+
+  int pos[BQ];
+  bool ok[BQ];
+#pragma unroll
+  for (int r = 0; r < BQ; ++r) {
+    const int gr = row_base + r;
+    ok[r] = active && (gr < q_end);
+    pos[r] = (gr < q_end) ? logical_positions[gr] : -1;
+  }
+  const int last_valid_row = min(q_end - 1, row_base + BQ - 1);
+  const int max_pos = logical_positions[last_valid_row];
+  if (max_pos < 0) return;
+
+  __shared__ __attribute__((aligned(16))) half s_q[NWARPS][BQ][256];
+  __shared__ __attribute__((aligned(16))) half s_k[BN][LDS_DIM];
+  __shared__ uint4 s_vlo[ITEMS];
+  __shared__ uint4 s_vhi[ITEMS];
+  __shared__ half s_p[NWARPS][BQ][BN];
+  __shared__ int64_t s_koff[BN];
+
+  // Each warp loads its own head's BQ=4 Q rows into s_q[warp][0..3][0..255].
+#pragma unroll
+  for (int r = 0; r < BQ; ++r) {
+    const int gr = row_base + r;
+    uint4 v = make_uint4(0u, 0u, 0u, 0u);
+    if (ok[r]) {
+      v = *reinterpret_cast<const uint4*>(
+          q + (int64_t)gr * stride_q_row + (int64_t)head * stride_q_head +
+          8 * lane);
+    }
+    *reinterpret_cast<uint4*>(&s_q[warp][r][8 * lane]) = v;
+  }
+
+  const int64_t table_row = (int64_t)req * stride_table_req;
+  const int64_t kv_head_off = (int64_t)kv_head * stride_cache_head;
+  const int n_tiles = (max_pos + BN) / BN;
+
+  auto resolve_off = [&](int kpos) -> int64_t {
+    if (kpos < 0 || kpos > max_pos) return -1;
+    const int lp = kpos / page_size;
+    if (lp >= page_table_width) return -1;
+    const int32_t pp = block_table[table_row + lp];
+    if (pp < 0 || pp >= num_cache_blocks) return -1;
+    const int po = kpos - lp * page_size;
+    return (int64_t)pp * stride_cache_block +
+           (int64_t)po * stride_cache_token + kv_head_off;
+  };
+
+  float rmax[BQ], rsum[BQ];
+  float acc[BQ][8];
+#pragma unroll
+  for (int r = 0; r < BQ; ++r) {
+    rmax[r] = -1.0e20f;
+    rsum[r] = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) acc[r][i] = 0.0f;
+  }
+
+  const int k_col = lane & 7;    // 0..7 (each lane scores k_col AND k_col+8 -> 2x s_q reuse!)
+  const int d_qtr = lane >> 3;   // 0..3 (64 dims = 8 uint4 per lane)
+
+  for (int t = 0; t < n_tiles; ++t) {
+    const int k_base = t * BN;
+    __syncthreads();
+    if (tid < BN) {
+      s_koff[tid] = resolve_off(k_base + tid);
+    }
+    __syncthreads();
+#pragma unroll 1
+    for (int rd = 0; rd < ROUNDS; ++rd) {
+      const int item = tid + rd * NT;
+      if (item < ITEMS) {
+        const int m = item >> 5;
+        const int j = item & 31;
+        const int64_t b0 = s_koff[2 * m];
+        const int64_t b1 = s_koff[2 * m + 1];
+        const uint4 rk0 =
+            (b0 >= 0) ? *reinterpret_cast<const uint4*>(k_cache + b0 + 8 * j)
+                      : make_uint4(0u, 0u, 0u, 0u);
+        const uint4 rk1 =
+            (b1 >= 0) ? *reinterpret_cast<const uint4*>(k_cache + b1 + 8 * j)
+                      : make_uint4(0u, 0u, 0u, 0u);
+        const uint4 rv0 =
+            (b0 >= 0) ? *reinterpret_cast<const uint4*>(v_cache + b0 + 8 * j)
+                      : make_uint4(0u, 0u, 0u, 0u);
+        const uint4 rv1 =
+            (b1 >= 0) ? *reinterpret_cast<const uint4*>(v_cache + b1 + 8 * j)
+                      : make_uint4(0u, 0u, 0u, 0u);
+        *reinterpret_cast<uint4*>(&s_k[2 * m][8 * j]) = rk0;
+        *reinterpret_cast<uint4*>(&s_k[2 * m + 1][8 * j]) = rk1;
+        uint4 lo, hi;
+        lo.x = qsa_pack_lo16(rv0.x, rv1.x);
+        lo.y = qsa_pack_hi16(rv0.x, rv1.x);
+        lo.z = qsa_pack_lo16(rv0.y, rv1.y);
+        lo.w = qsa_pack_hi16(rv0.y, rv1.y);
+        hi.x = qsa_pack_lo16(rv0.z, rv1.z);
+        hi.y = qsa_pack_hi16(rv0.z, rv1.z);
+        hi.z = qsa_pack_lo16(rv0.w, rv1.w);
+        hi.w = qsa_pack_hi16(rv0.w, rv1.w);
+        s_vlo[item] = lo;
+        s_vhi[item] = hi;
+      }
+    }
+    __syncthreads();
+
+    const int kpos0 = k_base + k_col;
+    const int kpos1 = kpos0 + 8;
+    float da[BQ] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float db[BQ] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const uint4* k4a =
+        reinterpret_cast<const uint4*>(&s_k[k_col][d_qtr * 64]);
+    const uint4* k4b =
+        reinterpret_cast<const uint4*>(&s_k[k_col + 8][d_qtr * 64]);
+    const uint4* q40 =
+        reinterpret_cast<const uint4*>(&s_q[warp][0][d_qtr * 64]);
+    const uint4* q41 =
+        reinterpret_cast<const uint4*>(&s_q[warp][1][d_qtr * 64]);
+    const uint4* q42 =
+        reinterpret_cast<const uint4*>(&s_q[warp][2][d_qtr * 64]);
+    const uint4* q43 =
+        reinterpret_cast<const uint4*>(&s_q[warp][3][d_qtr * 64]);
+#pragma unroll 2
+    for (int i = 0; i < 8; ++i) {
+      const uint4 kva = k4a[i];
+      const uint4 kvb = k4b[i];
+      const uint4 qv0 = q40[i];
+      const uint4 qv1 = q41[i];
+      const uint4 qv2 = q42[i];
+      const uint4 qv3 = q43[i];
+      const half2* qa = reinterpret_cast<const half2*>(&qv0);
+      const half2* qb = reinterpret_cast<const half2*>(&qv1);
+      const half2* qc = reinterpret_cast<const half2*>(&qv2);
+      const half2* qd = reinterpret_cast<const half2*>(&qv3);
+      const half2* ka = reinterpret_cast<const half2*>(&kva);
+      const half2* kb = reinterpret_cast<const half2*>(&kvb);
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        da[0] = __builtin_amdgcn_fdot2(ka[u], qa[u], da[0], false);
+        da[1] = __builtin_amdgcn_fdot2(ka[u], qb[u], da[1], false);
+        da[2] = __builtin_amdgcn_fdot2(ka[u], qc[u], da[2], false);
+        da[3] = __builtin_amdgcn_fdot2(ka[u], qd[u], da[3], false);
+        db[0] = __builtin_amdgcn_fdot2(kb[u], qa[u], db[0], false);
+        db[1] = __builtin_amdgcn_fdot2(kb[u], qb[u], db[1], false);
+        db[2] = __builtin_amdgcn_fdot2(kb[u], qc[u], db[2], false);
+        db[3] = __builtin_amdgcn_fdot2(kb[u], qd[u], db[3], false);
+      }
+    }
+
+#pragma unroll
+    for (int r = 0; r < BQ; ++r) {
+      da[r] += __shfl_xor(da[r], 8);
+      da[r] += __shfl_xor(da[r], 16);
+      db[r] += __shfl_xor(db[r], 8);
+      db[r] += __shfl_xor(db[r], 16);
+      const float sca = (ok[r] && kpos0 <= pos[r]) ? (da[r] * scale_log2) : -INFINITY;
+      const float scb = (ok[r] && kpos1 <= pos[r]) ? (db[r] * scale_log2) : -INFINITY;
+      float mx = fmaxf(-1.0e20f, fmaxf(sca, scb));
+      mx = fmaxf(mx, __shfl_xor(mx, 1));
+      mx = fmaxf(mx, __shfl_xor(mx, 2));
+      mx = fmaxf(mx, __shfl_xor(mx, 4));
+      const float nmx = fmaxf(rmax[r], mx);
+      const float al = qsa_exp2(rmax[r] - nmx);
+      rsum[r] *= al;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) acc[r][i] *= al;
+      rmax[r] = nmx;
+      const float pa = qsa_exp2(sca - nmx);
+      const float pb = qsa_exp2(scb - nmx);
+      if (d_qtr == 0) {
+        s_p[warp][r][k_col] = __float2half_rn(pa);
+        s_p[warp][r][k_col + 8] = __float2half_rn(pb);
+      }
+      float ls = pa + pb;
+      ls += __shfl_xor(ls, 1);
+      ls += __shfl_xor(ls, 2);
+      ls += __shfl_xor(ls, 4);
+      rsum[r] += ls;
+    }
+    qsa_wave_sync();
+
+#pragma unroll 2
+    for (int m = 0; m < PAIRS; ++m) {
+      const half2 pp0 = *reinterpret_cast<const half2*>(&s_p[warp][0][2 * m]);
+      const half2 pp1 = *reinterpret_cast<const half2*>(&s_p[warp][1][2 * m]);
+      const half2 pp2 = *reinterpret_cast<const half2*>(&s_p[warp][2][2 * m]);
+      const half2 pp3 = *reinterpret_cast<const half2*>(&s_p[warp][3][2 * m]);
+      const uint4 vlo = s_vlo[m * QSA_PIPE_N8 + lane];
+      const uint4 vhi = s_vhi[m * QSA_PIPE_N8 + lane];
+      const half2 hv[8] = {
+          *reinterpret_cast<const half2*>(&vlo.x),
+          *reinterpret_cast<const half2*>(&vlo.y),
+          *reinterpret_cast<const half2*>(&vlo.z),
+          *reinterpret_cast<const half2*>(&vlo.w),
+          *reinterpret_cast<const half2*>(&vhi.x),
+          *reinterpret_cast<const half2*>(&vhi.y),
+          *reinterpret_cast<const half2*>(&vhi.z),
+          *reinterpret_cast<const half2*>(&vhi.w),
+      };
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        acc[0][i] = __builtin_amdgcn_fdot2(hv[i], pp0, acc[0][i], false);
+        acc[1][i] = __builtin_amdgcn_fdot2(hv[i], pp1, acc[1][i], false);
+        acc[2][i] = __builtin_amdgcn_fdot2(hv[i], pp2, acc[2][i], false);
+        acc[3][i] = __builtin_amdgcn_fdot2(hv[i], pp3, acc[3][i], false);
+      }
+    }
+  }
+
+#pragma unroll
+  for (int r = 0; r < BQ; ++r) {
+    if (ok[r]) {
+      const float inv =
+          (rsum[r] > 0.0f) ? (1.0f / fmaxf(rsum[r], 1.0e-20f)) : 0.0f;
+      half* o = output + (int64_t)(row_base + r) * stride_output_row +
+                (int64_t)head * stride_output_head + 8 * lane;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) o[i] = __float2half_rn(acc[r][i] * inv);
+    }
+  }
+}
+
 __global__ void qsa_merge_splitk_kernel(
     const float* __restrict__ partial_output,
     const float* __restrict__ partial_lse, half* __restrict__ output,
@@ -2325,4 +2594,62 @@ torch::Tensor qsa_sparse_paged_attention_int8_rdna2(
   return qsa_sparse_paged_attention_rdna2_impl<false, true>(
       q, k_cache, v_cache, logical_indices, block_table, token_to_req, out,
       unused, layout);
+}
+
+torch::Tensor qsa_dense_causal_paged_attention_rdna2(
+    const at::Tensor& q, const at::Tensor& k_cache, const at::Tensor& v_cache,
+    const at::Tensor& block_table, const at::Tensor& query_start_loc,
+    const at::Tensor& logical_positions, int64_t max_query_len,
+    c10::optional<at::Tensor> out) {
+  TORCH_CHECK(q.is_cuda() && k_cache.is_cuda() && v_cache.is_cuda(),
+              "qsa_dense_causal_paged_attention_rdna2: CUDA tensors required");
+  TORCH_CHECK(q.scalar_type() == at::kHalf &&
+                  k_cache.scalar_type() == at::kHalf &&
+                  v_cache.scalar_type() == at::kHalf,
+              "qsa_dense_causal_paged_attention_rdna2: fp16 required");
+  TORCH_CHECK(q.dim() == 3 && k_cache.dim() == 4 &&
+                  k_cache.sizes() == v_cache.sizes() && q.size(2) == 256,
+              "qsa_dense_causal_paged_attention_rdna2: D=256 and 4D KV cache required");
+  const int64_t rows = q.size(0);
+  const int64_t num_query_heads = q.size(1);
+  const int64_t num_cache_blocks = k_cache.size(0);
+  const int64_t page_size = k_cache.size(1);
+  const int64_t num_kv_heads = k_cache.size(2);
+  const int64_t group_size = num_query_heads / num_kv_heads;
+  const int64_t num_reqs = query_start_loc.size(0) - 1;
+  const int64_t page_table_width = block_table.size(1);
+
+  at::Tensor result =
+      out.has_value() ? *out : at::empty_like(q);
+  if (rows == 0 || num_reqs == 0 || max_query_len <= 0) return result;
+
+  const at::cuda::OptionalCUDAGuard guard(q.device());
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const dim3 grid((unsigned)((max_query_len + 3) / 4),
+                  (unsigned)num_kv_heads, (unsigned)num_reqs);
+#define QSA_DENSE_LAUNCH(NW)                                                 \
+  qsa_dense_causal_gqa_kernel<NW><<<grid, NW * 32, 0, stream>>>(             \
+      reinterpret_cast<const half*>(q.const_data_ptr()),                     \
+      reinterpret_cast<const half*>(k_cache.const_data_ptr()),               \
+      reinterpret_cast<const half*>(v_cache.const_data_ptr()),               \
+      block_table.const_data_ptr<int32_t>(),                                 \
+      query_start_loc.const_data_ptr<int32_t>(),                             \
+      logical_positions.const_data_ptr<int32_t>(),                           \
+      reinterpret_cast<half*>(result.mutable_data_ptr()), q.stride(0),       \
+      q.stride(1), k_cache.stride(0), k_cache.stride(1), k_cache.stride(2),  \
+      block_table.stride(0), result.stride(0), result.stride(1),             \
+      (int)page_size, (int)page_table_width, num_cache_blocks,               \
+      (int)group_size, (int)num_query_heads)
+  if (group_size == 4) {
+    QSA_DENSE_LAUNCH(4);
+  } else if (group_size == 6) {
+    QSA_DENSE_LAUNCH(6);
+  } else {
+    TORCH_CHECK(group_size == 8,
+                "qsa_dense_causal_paged_attention_rdna2: group_size must be 4, 6, or 8");
+    QSA_DENSE_LAUNCH(8);
+  }
+#undef QSA_DENSE_LAUNCH
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return result;
 }

@@ -459,3 +459,224 @@ def test_dynamic_sd_only_captures_scheduled_query_lengths(monkeypatch):
                 assert desc.num_tokens == num_tokens
                 assert desc.num_reqs is None
             assert desc.num_active_loras == 0
+
+
+def test_dynamic_sd_split_dense_decode_covers_target_and_draft_decode(monkeypatch):
+    """Split prefill/decode sizes with dense c=1..8 and schedule
+    [(1,2,4),(3,4,3),(5,8,2)] cover every target verify, concurrency-drop
+    transition, and draft decode batch (including c=7) with exact FULL graphs.
+    """
+    from vllm.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils import (
+        SpeculatorCudaGraphManager,
+    )
+
+    monkeypatch.setattr(
+        gpu_cudagraph_utils,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+
+    max_num_seqs = 8
+    max_spec_tokens = 4
+    schedule = [(1, 2, 4), (3, 4, 3), (5, 8, 2)]
+    prefill_sizes = [4, 8, 12, 16, 24, 32, 192, 256, 320, 448, 576]
+    decode_req_sizes = list(range(1, max_num_seqs + 1))
+
+    compilation_config = CompilationConfig(
+        cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+        prefill_cudagraph_capture_token_sizes=prefill_sizes,
+        decode_cudagraph_capture_request_sizes=decode_req_sizes,
+    )
+    vllm_config = MagicMock(spec=VllmConfig)
+    vllm_config.compilation_config = compilation_config
+    vllm_config.scheduler_config = SchedulerConfig.default_factory(
+        max_num_seqs=max_num_seqs,
+        max_num_batched_tokens=2048,
+    )
+    vllm_config.parallel_config = ParallelConfig()
+    vllm_config.cache_config = SimpleNamespace(use_kda_recoverssm=False)
+    vllm_config.num_speculative_tokens = max_spec_tokens
+    vllm_config.uniform_decode_query_len = max_spec_tokens + 1
+
+    speculative_config = MagicMock()
+    speculative_config.method = "mtp"
+    speculative_config.uses_dynamic_speculative_decoding.return_value = True
+    speculative_config.use_multi_module_mtp.return_value = False
+    speculative_config.use_gemma4_mtp.return_value = False
+    speculative_config.enable_adaptive_verification = False
+    speculative_config.speculator_config.uses_adaptive_num_tokens = False
+    speculative_config.num_speculative_tokens_per_batch_size = schedule
+    vllm_config.speculative_config = speculative_config
+    vllm_config.get_draft_decode_cudagraph_request_sizes = lambda: (
+        VllmConfig.get_draft_decode_cudagraph_request_sizes(vllm_config)
+    )
+
+    query_lens = VllmConfig.get_decode_cudagraph_query_lens(
+        vllm_config, max_spec_tokens + 1
+    )
+    assert query_lens == {5: 2, 4: 4, 3: 8}
+
+    VllmConfig._split_cudagraph_capture_sizes(
+        vllm_config, legacy_sizes=False, target_query_lens=query_lens
+    )
+    compilation_config.post_init_cudagraph_sizes()
+
+    draft_req_sizes = vllm_config.get_draft_decode_cudagraph_request_sizes()
+    assert draft_req_sizes == decode_req_sizes
+
+    target_mgr = gpu_cudagraph_utils.CudaGraphManager(
+        vllm_config=vllm_config,
+        device=torch.device("cpu"),
+        cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+        decode_query_lens=query_lens,
+    )
+    target_mgr._graphs_captured = True
+
+    # Every steady-state and concurrency-drop uniform decode batch hits an
+    # exact unpadded FULL graph (zero padding, zero eager fallback).
+    for qlen, max_reqs in query_lens.items():
+        for num_reqs in range(1, max_reqs + 1):
+            num_tokens = num_reqs * qlen
+            desc = target_mgr.dispatch(
+                num_reqs=num_reqs,
+                num_tokens=num_tokens,
+                uniform_token_count=qlen,
+                num_active_loras=0,
+            )
+            assert desc.cg_mode == CUDAGraphMode.FULL
+            assert desc.num_reqs == num_reqs
+            assert desc.num_tokens == num_tokens
+            assert desc.uniform_token_count == qlen
+
+    # Draft decode (steps k=1..K-1, q=1) hits an exact unpadded FULL graph for
+    # every c=1..8, including c=7.
+    draft_decode_mgr = SpeculatorCudaGraphManager(
+        vllm_config=vllm_config,
+        device=torch.device("cpu"),
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        decode_query_lens={1: max_num_seqs},
+        decode_request_sizes=draft_req_sizes,
+    )
+    draft_decode_mgr._graphs_captured = True
+    for num_reqs in range(1, max_num_seqs + 1):
+        desc = draft_decode_mgr.dispatch(
+            num_reqs=num_reqs,
+            num_tokens=num_reqs,
+            uniform_token_count=1,
+            num_active_loras=0,
+        )
+        assert desc.cg_mode == CUDAGraphMode.FULL
+        assert desc.num_reqs == num_reqs
+        assert desc.num_tokens == num_reqs
+        assert desc.uniform_token_count == 1
+
+    # Non-uniform mixed batches hit PIECEWISE buckets.
+    for num_tokens, expected_bucket in [(3, 4), (17, 24), (200, 256)]:
+        desc = target_mgr.dispatch(
+            num_reqs=4,
+            num_tokens=num_tokens,
+            uniform_token_count=None,
+            num_active_loras=0,
+        )
+        assert desc.cg_mode == CUDAGraphMode.PIECEWISE
+        assert desc.num_tokens == expected_bucket
+
+
+@pytest.mark.parametrize(
+    ("schedule", "min_adaptive_k", "expected_query_lens"),
+    [
+        ([(1, 8, 4)], 2, {3: 8, 4: 8, 5: 8}),
+        (None, 2, {3: 8, 4: 8, 5: 8}),
+        ([(1, 8, 4)], 0, {1: 8, 2: 8, 3: 8, 4: 8, 5: 8}),
+        ([(1, 2, 4), (3, 4, 3), (5, 8, 2)], 2, {5: 2, 4: 4, 3: 8}),
+        ([(1, 4, 4), (5, 8, 0)], 2, {3: 4, 4: 4, 5: 4, 1: 8}),
+    ],
+)
+def test_adaptive_min_tokens_skips_unused_query_lens_and_specializes_draft_decode(
+    monkeypatch,
+    schedule: list[tuple[int, int, int]] | None,
+    min_adaptive_k: int,
+    expected_query_lens: dict[int, int],
+) -> None:
+    """Adaptive spec decoding with min_adaptive_num_tokens=2 skips q=1..2
+    target/draft-prefill graphs and still specializes fused draft-decode graphs
+    for every reachable K >= 2."""
+    from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
+    from vllm.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils import (
+        SpeculatorCudaGraphManager,
+    )
+
+    monkeypatch.setattr(
+        gpu_cudagraph_utils,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+
+    vllm_config = MagicMock(spec=VllmConfig)
+    vllm_config.compilation_config = CompilationConfig(
+        cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+        decode_cudagraph_capture_request_sizes=[1, 2, 3, 4, 5, 6, 7, 8],
+        prefill_cudagraph_capture_token_sizes=[4, 8, 16, 32],
+    )
+    vllm_config.scheduler_config = SchedulerConfig.default_factory(
+        max_num_seqs=8,
+        max_num_batched_tokens=2048,
+    )
+    vllm_config.parallel_config = ParallelConfig()
+    vllm_config.cache_config = SimpleNamespace(use_kda_recoverssm=False)
+    vllm_config.num_speculative_tokens = 4
+    vllm_config.uniform_decode_query_len = 5
+
+    speculative_config = MagicMock()
+    speculative_config.method = "mtp"
+    speculative_config.uses_dynamic_speculative_decoding.return_value = (
+        schedule is not None
+    )
+    speculative_config.num_speculative_tokens_per_batch_size = schedule
+    speculative_config.enable_adaptive_verification = False
+    speculative_config.speculator_config = SimpleNamespace(
+        uses_adaptive_num_tokens=True,
+        min_adaptive_num_tokens=min_adaptive_k,
+    )
+    vllm_config.speculative_config = speculative_config
+
+    query_lens = VllmConfig.get_decode_cudagraph_query_lens(vllm_config, 5)
+    assert query_lens == expected_query_lens
+
+    VllmConfig._split_cudagraph_capture_sizes(
+        vllm_config, legacy_sizes=False, target_query_lens=query_lens
+    )
+    vllm_config.compilation_config.post_init_cudagraph_sizes()
+
+    draft_mgr = SpeculatorCudaGraphManager(
+        vllm_config=vllm_config,
+        device=torch.device("cpu"),
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        decode_query_lens={1: 8},
+        decode_request_sizes=[1, 2, 3, 4, 5, 6, 7, 8],
+    )
+    monkeypatch.setattr(CudaGraphManager, "capture", lambda self, *a, **kw: None)
+    draft_mgr.capture(
+        forward_fn=lambda *a, **kw: None,
+        model_state=MagicMock(),
+        input_buffers=MagicMock(),
+        block_tables=MagicMock(),
+        attn_groups=[],
+        kv_cache_config=MagicMock(),
+        specialize_spec_tokens=True,
+    )
+    full_descs = draft_mgr._capture_descs[CUDAGraphMode.FULL]
+    captured_ks = {desc.num_speculative_tokens for desc in full_descs}
+    assert captured_ks == {2, 3, 4}
+    assert len(full_descs) == 8 * 3
+    # Register dummy graphs so specialize_spec_tokens resolves every (c, K) to FULL.
+    draft_mgr.graphs = {desc: object() for desc in full_descs}
+    draft_mgr._graphs_captured = True
+    for c in range(1, 9):
+        base = draft_mgr.dispatch(
+            num_reqs=c, num_tokens=c, uniform_token_count=1, num_active_loras=0
+        )
+        for k in (2, 3, 4):
+            spec_desc = draft_mgr.specialize_spec_tokens(base, k)
+            assert spec_desc.cg_mode == CUDAGraphMode.FULL
+            assert spec_desc.num_speculative_tokens == k

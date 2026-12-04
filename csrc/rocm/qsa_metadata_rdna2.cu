@@ -93,9 +93,13 @@ __global__ void build_qsa_metadata_kernel(const MetadataArgs args) {
   const int tid = threadIdx.x;
   const int32_t token_idx = (int32_t)((int64_t)blockIdx.x * kTokenBlock) + tid;
   const bool store_mask = token_idx < args.num_tokens;
-  const bool mapped = token_idx < args.num_mapped_tokens;
-  const int32_t search_token_idx =
-      mini32(token_idx, args.num_mapped_tokens - 1);
+  const int32_t num_mapped_tokens =
+      args.num_mapped_tokens < 0
+          ? maxi32(0,
+                   mini32(args.query_start_loc[args.num_reqs], args.num_tokens))
+          : args.num_mapped_tokens;
+  const bool mapped = token_idx < num_mapped_tokens;
+  const int32_t search_token_idx = mini32(token_idx, num_mapped_tokens - 1);
 
   // Last query start at or before this token: descending binary lifting.
   int32_t request_idx = 0;
@@ -168,7 +172,7 @@ __global__ void build_qsa_metadata_kernel(const MetadataArgs args) {
     // common_slot_mapping (next check), and the padded rows of a real batch
     // own no mapped token.
     valid = valid && (physical_block >= 0);
-    if (mapped && args.common_slot_mapping[token_idx] < 0) {
+    if (store_mask && mapped && args.common_slot_mapping[token_idx] < 0) {
       valid = false;
     }
     const int32_t slot = physical_block * args.storage_block_size +
@@ -262,6 +266,11 @@ void build_qsa_metadata_rdna2(
   TORCH_CHECK(block_table.dim() == 2, "block_table must be 2-D");
   TORCH_CHECK(num_reqs > 0,
               "build_qsa_metadata_rdna2 needs at least one request");
+  if (num_mapped_tokens < 0) {
+    TORCH_CHECK(query_start_loc.numel() > num_reqs,
+                "build_qsa_metadata_rdna2: query_start_loc must have at least "
+                "num_reqs + 1 elements when num_mapped_tokens < 0");
+  }
   TORCH_CHECK(compress_ratio > 0 && storage_block_size > 0,
               "compress_ratio and storage_block_size must be positive");
 

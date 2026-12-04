@@ -527,6 +527,7 @@ class QSAIndexer(nn.Module):
         qkv: torch.Tensor | None = None,
         slot_mapping: torch.Tensor | None = None,
         gate_out: torch.Tensor | None = None,
+        keep_indices: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
         """Return fixed-width request-relative token indices padded with ``-1``.
 
@@ -601,6 +602,35 @@ class QSAIndexer(nn.Module):
             if out is None:
                 raise RuntimeError("QSA top-k reuse requires an output buffer")
             return out, main_outputs
+        if keep_indices is not None:
+            if keep_indices.numel() == 0:
+                empty_sel = hidden_states.new_empty(
+                    (0, self.output_width), dtype=torch.int32
+                )
+                return empty_sel, main_outputs
+            from .ops.qsa import qsa_select_paged_tokens
+
+            idx_l = keep_indices.to(torch.long)
+            q_sub = q.index_select(0, idx_l)
+            t2r_sub = compressed_metadata.token_to_req.index_select(0, idx_l)
+            pos_sub = compressed_metadata.logical_positions.index_select(0, idx_l)
+            sel_sub = qsa_select_paged_tokens(
+                q_sub,
+                self.compressed_key_cache.kv_cache,
+                compressed_metadata.block_table,
+                t2r_sub,
+                pos_sub,
+                compressed_metadata.seq_lens,
+                self.token_topk,
+                self.compress_ratio,
+                None,
+                max_seq_len=compressed_metadata.max_seq_len
+                if compressed_metadata.num_prefills or self._mono_qsa is not None
+                else None,
+            )
+            if out is not None:
+                out.index_copy_(0, idx_l, sel_sub)
+            return sel_sub, main_outputs
         return self._select(q, compressed_metadata, out), main_outputs
 
 

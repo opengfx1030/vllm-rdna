@@ -760,13 +760,18 @@ class VllmConfig:
             )
         else:
             dense_schedule = [0] + [self.num_speculative_tokens] * max_num_seqs
+        min_adaptive_k = (
+            getattr(speculative_config.speculator_config, "min_adaptive_num_tokens", 0)
+            if adaptive
+            else 0
+        )
         # By ascending batch size, so each query length keeps its widest batch.
-        # An adaptive step verifies any count up to its batch size's schedule.
+        # An adaptive step verifies any count in [min(min_adaptive_k, k), k].
         return {
             (k_step + num_new_sampled_tokens): batch_size
             for batch_size, k in enumerate(dense_schedule)
             if batch_size > 0
-            for k_step in (range(k + 1) if adaptive else (k,))
+            for k_step in (range(min(min_adaptive_k, k), k + 1) if adaptive else (k,))
         }
 
     def get_draft_decode_cudagraph_request_sizes(self) -> list[int]:
@@ -791,7 +796,10 @@ class VllmConfig:
             )
         ):
             return []
-        return decode_cudagraph_capture_grid(self.scheduler_config.max_num_seqs)
+        max_num_seqs = self.scheduler_config.max_num_seqs
+        if max(sizes) >= max_num_seqs:
+            return sorted({s for s in sizes if 0 < s <= max_num_seqs})
+        return decode_cudagraph_capture_grid(max_num_seqs)
 
     def get_varlen_decode_cudagraph_token_sizes(
         self, decode_query_len: int
@@ -3425,9 +3433,27 @@ class VllmConfig:
 
     def _validate_batch_sharded_sampling(self) -> None:
         """Validate `enable_batch_sharded_sampling` against the rest of the config."""
-        if not self.parallel_config.enable_batch_sharded_sampling:
-            # Default to False if not set.
-            self.parallel_config.enable_batch_sharded_sampling = False
+        requested = self.parallel_config.enable_batch_sharded_sampling
+        if requested is False:
+            return
+        if requested is None:
+            from vllm.platforms.rdna import on_rdna2_hip
+
+            tp_size = self.parallel_config.tensor_parallel_size
+            auto_rdna2 = (
+                on_rdna2_hip()
+                and os.environ.get("VLLM_RDNA_HEAD_ALLREDUCE") != "1"
+                and tp_size > 1
+                and self.scheduler_config.max_num_seqs >= tp_size
+                and (
+                    self.model_config is None
+                    or (
+                        self.model_config.max_logprobs >= 0
+                        and not self.model_config.return_sampling_mask
+                    )
+                )
+            )
+            self.parallel_config.enable_batch_sharded_sampling = auto_rdna2
             return
 
         blockers: list[str] = []

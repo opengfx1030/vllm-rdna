@@ -41,7 +41,6 @@ from vllm.v1.core.encoder_cache_manager import (
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
-from vllm.v1.core.sched.dynamic_prefill import maybe_create
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.mixed_step import MixedStepController
 from vllm.v1.core.sched.output import (
@@ -460,40 +459,56 @@ class Scheduler(SchedulerInterface):
                 "LeapQuant scheduling: bounded output admission=%s, decoder-first FCFS",
                 self.scheduler_reserve_full_isl,
             )
-        # Adaptive prefill scheduling. Off unless VLLM_RDNA_DYNAMIC_PREFILL=1; when it
-        # is off every hook below is skipped and the static config is used unchanged.
-        self._dyn_prefill = maybe_create(
-            self.scheduler_config.long_prefill_token_threshold,
-            self.scheduler_config.prefill_schedule_interval,
-            logger,
-        )
-        self._dyn_last_ts = time.monotonic()
         # Bound prefill work in steps that carry decodes (off by default; the
         # ROCm platform enables it on RDNA). See mixed_step.py.
         self._mixed_step: MixedStepController | None = None
         budget_ms = self.scheduler_config.decode_stall_budget_ms
         if budget_ms:
+            fit_all = self.scheduler_config.decode_stall_fit_all
+            if fit_all is None:
+                fit_all = MixedStepController.fit_all_steps_default(
+                    vllm_config.model_config is not None
+                    and vllm_config.model_config.is_moe
+                )
             self._mixed_step = MixedStepController(
                 budget_s=budget_ms / 1e3,
                 decode_share=self.scheduler_config.decode_time_share,
                 max_prefill_tokens=self.max_num_scheduled_tokens,
-                fit_all_steps=MixedStepController.fit_all_steps_default(
-                    vllm_config.model_config is not None
-                    and vllm_config.model_config.is_moe
-                ),
+                max_overhead=self.scheduler_config.decode_stall_max_overhead,
+                fit_all_steps=fit_all,
             )
             logger.info(
-                "Decode stall budget %.0f ms, decode time share %.2f, fit on %s",
+                "Decode stall budget %.0f ms, decode time share %.2f, "
+                "max overhead %.2f, fit on %s",
                 budget_ms,
                 self.scheduler_config.decode_time_share,
+                self._mixed_step.max_overhead,
                 "all prefill steps"
                 if self._mixed_step._fit_all_steps
                 else "mixed steps only",
             )
+            if (
+                self.scheduler_config.decode_time_share > 0.0
+                and self.scheduler_config.prefill_schedule_interval > 1
+            ):
+                logger.warning(
+                    "Both --decode-time-share (%.2f) and "
+                    "--prefill-schedule-interval (%d) are active; prefills "
+                    "will be double-throttled. Prefer "
+                    "--prefill-schedule-interval 1 with --decode-time-share.",
+                    self.scheduler_config.decode_time_share,
+                    self.scheduler_config.prefill_schedule_interval,
+                )
+        elif self.scheduler_config.decode_time_share > 0.0:
+            logger.warning(
+                "--decode-time-share (%.2f) has no effect without a positive "
+                "--decode-stall-budget-ms.",
+                self.scheduler_config.decode_time_share,
+            )
         # Per-step prefill-token cap set by the controller (0 = none); the Mamba
         # aligned split reads it as its chunk limit.
         self._step_prefill_cap = 0
-        self._mixed_step_counts: dict[int, tuple[int, int]] = {}
+        self._mixed_step_counts: dict[int, tuple[int, int, float]] = {}
         self._mixed_step_logged_cap = -1
         self._mixed_step_logged_ts = 0.0
         # Cache-aware admission needs a prefix cache to consult, and reorders by
@@ -763,7 +778,7 @@ class Scheduler(SchedulerInterface):
         # and re-aligns at the next boundary.
         if end < prefill_end:
             max_prefill_tokens = self.max_num_scheduled_tokens
-            long_prefill_threshold = self._effective_lpt()
+            long_prefill_threshold = self.scheduler_config.long_prefill_token_threshold
             if long_prefill_threshold > 0:
                 max_prefill_tokens = min(max_prefill_tokens, long_prefill_threshold)
             # getattr: tests drive this method on a bare namespace.
@@ -862,7 +877,9 @@ class Scheduler(SchedulerInterface):
 
     def _waiting_reserve(self, token_budget: int) -> int:
         """Tokens to leave for waiting requests next to a running prefill."""
-        free_slots = self.max_num_running_reqs - len(self.running)
+        free_slots = self.max_num_active_reqs - (
+            len(self.running) + self.num_waiting_for_streaming_input
+        )
         reserve = 0
         for queue in (self.kv_holding_waiting, self.waiting):
             for request in queue:
@@ -872,6 +889,43 @@ class Scheduler(SchedulerInterface):
                 free_slots -= 1
         return min(reserve, token_budget // 2)
 
+    def _waiting_short_arrivals(self, short_limit: int) -> tuple[int, int]:
+        """Count (reqs, tokens) of short prompts waiting behind a long prefill."""
+        free_slots = self.max_num_active_reqs - (
+            len(self.running) + self.num_waiting_for_streaming_input
+        )
+        short_reqs = 0
+        short_tokens = 0
+        for queue in (self.kv_holding_waiting, self.waiting):
+            for request in queue:
+                if free_slots <= 0:
+                    return short_reqs, short_tokens
+                rem = max(request.num_tokens - request.num_computed_tokens, 1)
+                if rem <= short_limit:
+                    short_reqs += 1
+                    short_tokens += rem
+                free_slots -= 1
+        return short_reqs, short_tokens
+
+    def should_drain_before_next_schedule(
+        self, scheduler_output: SchedulerOutput
+    ) -> bool:
+        """Avoid pipelining a second large prefill-only step ahead of completion.
+
+        A lone 2048-token prefill step takes ~0.4-0.5 s vs <1 ms of CPU
+        scheduling, so queuing a second one before the first finishes saves
+        <0.1% on solo prefill while doubling the head-of-line wait for newly
+        arriving interactive requests. Pure-decode and mixed steps keep full
+        async pipelining.
+        """
+        if self._mixed_step is None:
+            return False
+        counts = self._mixed_step_counts.get(id(scheduler_output))
+        if counts is None:
+            return False
+        num_prefill, num_decode, _ = counts
+        return num_decode == 0 and num_prefill > self._mixed_step.initial_cap
+
     def record_step_time(
         self, scheduler_output: SchedulerOutput, elapsed_s: float
     ) -> None:
@@ -880,13 +934,9 @@ class Scheduler(SchedulerInterface):
             return
         counts = self._mixed_step_counts.pop(id(scheduler_output), None)
         if counts is not None:
-            self._mixed_step.observe(counts[0], counts[1], elapsed_s)
-
-    def _effective_lpt(self) -> int:
-        """Chunk cap for this step: the tuner's value when enabled, else the config."""
-        if self._dyn_prefill is not None:
-            return self._dyn_prefill.effective_lpt()
-        return self.scheduler_config.long_prefill_token_threshold
+            self._mixed_step.observe(counts[0], counts[1], elapsed_s, counts[2])
+            if not self._mixed_step_counts:
+                self._mixed_step.reset_inflight()
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
@@ -937,31 +987,27 @@ class Scheduler(SchedulerInterface):
         self.kv_cache_manager.new_step_starts()
 
         # DP prefill balancing: on a throttled (non-cadence-aligned) step, defer
-        # all prefill compute unless saturated.
-        # Adaptive cadence (opt-in): the controller owns the throttle decision and,
-        # through _effective_lpt, the chunk cap. It observes the batch itself.
-        # Requests already decoding before this step. Pre-step flags matter: a
-        # freshly admitted prefill still carries is_prefill_chunk=False until
-        # _update_after_schedule recomputes it, and counting it as a decoder
-        # reports a zero-token "decoder" and a false floor breach to the tuner.
-        prev_decoders = {r.request_id for r in self.running if not r.is_prefill_chunk}
-        has_decoder = bool(prev_decoders)
-        if self._dyn_prefill is not None:
-            self._dyn_prefill.begin_step(scheduled_timestamp - self._dyn_last_ts)
-            self._dyn_last_ts = scheduled_timestamp
-            throttle_prefills = self._dyn_prefill.decide_defer(
-                has_decoder, self.prefill_capacity_bound
-            )
+        # all prefill compute unless saturated. Check pre-step flags: a freshly
+        # admitted prefill carries is_prefill_chunk=False until
+        # _update_after_schedule recomputes it.
+        has_decoder = any(not r.is_prefill_chunk for r in self.running)
         defer_prefills = (
             throttle_prefills and not self.prefill_capacity_bound
         ) and has_decoder
 
         # Decode-stall bound: while requests decode, cap the prefill tokens of
         # this step (total over requests) and pay the decoders' time share.
+        # Unlike prefill_schedule_interval, decode_time_share is already
+        # strictly work-conserving (< 1.0), so it must not be disabled by
+        # prefill_capacity_bound (which fires whenever prefill_token_budget
+        # leaves a second prompt waiting).
         prefill_token_budget: int | None = None
         self._step_prefill_cap = 0
-        if self._mixed_step is not None and has_decoder:
-            if self._mixed_step.defer_prefill() and not self.prefill_capacity_bound:
+        has_finishing_prompt = any(
+            r.num_computed_tokens >= r.num_tokens - 1 for r in self.running
+        )
+        if self._mixed_step is not None and (has_decoder or has_finishing_prompt):
+            if has_decoder and self._mixed_step.defer_prefill():
                 defer_prefills = True
             mamba_block = (
                 (self.mamba_state_block_size or self.cache_config.block_size)
@@ -988,8 +1034,7 @@ class Scheduler(SchedulerInterface):
         num_running, num_waiting = self.get_request_counts()
         num_eligible_reqs = num_running + num_waiting
         long_prefill_token_threshold = (
-            # The adaptive prefill tuner's cap when enabled, else the config.
-            self._effective_lpt()
+            self.scheduler_config.long_prefill_token_threshold
             if self.scheduler_config.enable_chunked_prefill and num_eligible_reqs > 1
             else 0
         )
@@ -1000,24 +1045,23 @@ class Scheduler(SchedulerInterface):
                 long_prefill_token_threshold, input_budget // num_eligible_reqs
             )
 
-        if (
-            self._lq_decode_growth_admission
-            and self.policy == SchedulingPolicy.FCFS
-            and len(self.running) > 1
-        ):
-            # Reserve the ready decoders' target and draft rows before prefills
-            # consume the shared input budget. Do not override explicit priority.
-            self.running.sort(key=lambda r: r.is_prefill_chunk)
-        elif self._mixed_step is not None and len(self.running) > 1:
-            # Decodes and nearly finished prompts first (stable): FCFS order
-            # lets a long running prefill take the whole token budget, and the
-            # requests behind it (just-admitted short prompts, decoders) then
-            # get nothing until it ends.
-            self.running.sort(
-                key=lambda r: (
-                    r.num_tokens - r.num_computed_tokens > _SHORT_REMAINING_TOKENS
+        if self.policy == SchedulingPolicy.FCFS and len(self.running) > 1:
+            if self._mixed_step is not None:
+                # Decodes first, then nearly finished prompts, then long
+                # prefills (stable sort preserves FCFS within each tier).
+                # Covers both LeapQuant decoder-first reservation and
+                # MixedStepController anti-starvation without overriding
+                # explicit priority scheduling.
+                self.running.sort(
+                    key=lambda r: (
+                        r.is_prefill_chunk,
+                        r.num_tokens - r.num_computed_tokens > _SHORT_REMAINING_TOKENS,
+                    )
                 )
-            )
+            elif self._lq_decode_growth_admission:
+                # Reserve the ready decoders' target and draft rows before
+                # prefills consume the shared input budget.
+                self.running.sort(key=lambda r: r.is_prefill_chunk)
 
         # Local prefill cadence: hold prefill until the interval since the last
         # prefill-carrying step has elapsed, so decode runs in longer
@@ -1029,8 +1073,7 @@ class Scheduler(SchedulerInterface):
         # prefill at roughly one budget per interval and growing the waiting
         # queue without bound.
         if (
-            self._dyn_prefill is None
-            and not defer_prefills
+            not defer_prefills
             and self.local_prefill_interval > 1
             and not self.prefill_capacity_bound
             # This call becomes executed step num_executed_steps + 1 if it
@@ -1038,7 +1081,7 @@ class Scheduler(SchedulerInterface):
             # convention below.
             and (self.num_executed_steps + 1) - self.last_prefill_step
             < self.local_prefill_interval
-            and any(not r.is_prefill_chunk for r in self.running)
+            and has_decoder
         ):
             defer_prefills = True
 
@@ -1095,24 +1138,52 @@ class Scheduler(SchedulerInterface):
             )
             if 0 < long_prefill_token_threshold < num_new_tokens:
                 num_new_tokens = long_prefill_token_threshold
-            is_prefill_tokens = request.num_computed_tokens < max(
-                request.num_prompt_tokens, request.num_tokens - 1
-            )
+            is_prefill_tokens = request.num_computed_tokens < request.num_tokens - 1
             if prefill_token_budget is not None and is_prefill_tokens:
                 num_new_tokens = min(num_new_tokens, prefill_token_budget)
             elif (
                 self._mixed_step is not None
                 and is_prefill_tokens
                 and (self.waiting or self.kv_holding_waiting)
-                and len(self.running) < self.max_num_running_reqs
+                and len(self.running) + self.num_waiting_for_streaming_input
+                < self.max_num_active_reqs
             ):
-                # A long running prefill would take the whole budget and keep
-                # newly arrived requests waiting until it finishes. Leave
-                # room for them (at most half the budget).
-                num_new_tokens = min(
-                    num_new_tokens,
-                    max(token_budget - self._waiting_reserve(token_budget), 1),
+                # When short interactive prompts arrive behind a running long
+                # prefill, keep the admission step within the stall-budget cap
+                # (yielding the long prefill for one step if the short arrivals
+                # already fill the cap) so newcomers finish prefill in one
+                # compact step instead of a 2048-token eager step. Bulk long
+                # arrivals keep the half-budget reserve for full throughput.
+                mamba_block = (
+                    (self.mamba_state_block_size or self.cache_config.block_size)
+                    if self.need_mamba_block_aligned_split
+                    else None
                 )
+                admit_cap = self._mixed_step.prefill_cap(mamba_block)
+                short_limit = max(_SHORT_REMAINING_TOKENS, min(admit_cap, 512))
+                short_reqs, short_tokens = (
+                    self._waiting_short_arrivals(short_limit)
+                    if self.policy == SchedulingPolicy.FCFS
+                    and (request.num_tokens - request.num_computed_tokens) > short_limit
+                    else (0, 0)
+                )
+                if (
+                    short_reqs > 0
+                    and self.kv_cache_manager.block_pool.get_num_free_blocks()
+                    >= short_reqs
+                ):
+                    num_new_tokens = min(
+                        num_new_tokens,
+                        max(admit_cap - short_tokens, 0),
+                    )
+                else:
+                    # A long running prefill would take the whole budget and keep
+                    # newly arrived requests waiting until it finishes. Leave
+                    # room for them (at most half the budget).
+                    num_new_tokens = min(
+                        num_new_tokens,
+                        max(token_budget - self._waiting_reserve(token_budget), 1),
+                    )
             num_new_tokens = min(
                 num_new_tokens, token_budget, input_budget - draft_slots
             )
@@ -2080,27 +2151,6 @@ class Scheduler(SchedulerInterface):
                 scheduled_encoder_inputs
             )
 
-        if self._dyn_prefill is not None:
-            decoders = prev_decoders.intersection(num_scheduled_tokens)
-            prefill_tokens = sum(
-                n for rid, n in num_scheduled_tokens.items() if rid not in decoders
-            )
-            backlog = sum(
-                max(0, r.num_prompt_tokens - r.num_computed_tokens)
-                for r in self.running
-            ) + sum(
-                max(0, r.num_prompt_tokens - r.num_computed_tokens)
-                for q in (self.waiting, self.kv_holding_waiting)
-                for r in q
-            )
-            self._dyn_prefill.note_scheduled(
-                decoders,
-                prefill_tokens,
-                backlog,
-                len(self.running),
-                len(self.waiting) + len(self.kv_holding_waiting),
-            )
-
         scheduler_output = SchedulerOutput(
             scheduled_new_reqs=new_reqs_data,
             scheduled_cached_reqs=cached_reqs_data,
@@ -2158,21 +2208,28 @@ class Scheduler(SchedulerInterface):
             self.sched_step_seq += 1
 
         if self._mixed_step is not None and total_num_scheduled_tokens > 0:
-            # (prefill tokens, decoding requests) of this step, matched to its
-            # measured duration in record_step_time.
+            # (prefill tokens, decoding requests, provisional debt delta) of
+            # this step, matched to its measured duration in record_step_time.
+            # Use the same predicate as waiting-loop deferral so 1-token full
+            # prefix-cache hits count as decode, not prefill.
             num_prefill = 0
             num_decode = 0
             for rid, n in num_scheduled_tokens.items():
                 req = self.requests[rid]
-                if req.num_computed_tokens < max(
-                    req.num_prompt_tokens, req.num_tokens - 1
-                ):
+                if req.num_computed_tokens < req.num_tokens - 1:
                     num_prefill += n
                 else:
                     num_decode += 1
-            if len(self._mixed_step_counts) > 64:
-                self._mixed_step_counts.clear()
-            self._mixed_step_counts[id(scheduler_output)] = (num_prefill, num_decode)
+            provisional_delta = self._mixed_step.on_schedule(num_prefill, num_decode)
+            if len(self._mixed_step_counts) >= 64:
+                oldest_key = next(iter(self._mixed_step_counts))
+                oldest = self._mixed_step_counts.pop(oldest_key)
+                self._mixed_step.cancel_inflight(oldest[2])
+            self._mixed_step_counts[id(scheduler_output)] = (
+                num_prefill,
+                num_decode,
+                provisional_delta,
+            )
 
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
@@ -2729,8 +2786,6 @@ class Scheduler(SchedulerInterface):
             generated_token_ids = (
                 sampled_token_ids[req_index] if sampled_token_ids else []
             )
-            if self._dyn_prefill is not None and not request.is_prefill_chunk:
-                self._dyn_prefill.note_tokens(req_id, len(generated_token_ids))
 
             scheduled_spec_token_ids = (
                 scheduler_output.scheduled_spec_decode_tokens.get(req_id)

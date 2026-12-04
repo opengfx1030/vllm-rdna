@@ -612,22 +612,6 @@ def causal_conv1d_fn(
     original_x_dtype = x.dtype
     x = x.to(conv_states.dtype)
     out = torch.empty_like(x)
-    if metadata is not None:
-        nums_dict = metadata.nums_dict
-        args = nums_dict
-        batch_ptr = metadata.batch_ptr
-        token_chunk_offset_ptr = metadata.token_chunk_offset_ptr
-    else:
-        seqlens = query_start_loc.diff().to("cpu")
-        args = seqlens
-        MAX_NUM_PROGRAMS = 1024
-
-        batch_ptr = torch.full(
-            (MAX_NUM_PROGRAMS,), PAD_SLOT_ID, dtype=torch.int32, device=x.device
-        )  # tracking which seq-idx the Triton program is handling
-        token_chunk_offset_ptr = torch.full(
-            (MAX_NUM_PROGRAMS,), PAD_SLOT_ID, dtype=torch.int32, device=x.device
-        )  # tracking BLOCK_M-based index in the sequence the Triton program is handling
 
     is_channel_last = (x.stride(0) == 1) & (x.stride(1) > 1)
     dim, cu_seqlen = x.shape
@@ -689,6 +673,62 @@ def causal_conv1d_fn(
         assert weight.stride(1) == 1
         assert (dim, width) == weight.shape
         assert is_channel_last, "Need to run in channel-last layout"
+
+    # RDNA2 HIP dispatch: varlen prefill path on gfx1030. Runs BEFORE building
+    # Triton's batch_ptr / token_chunk_offset_ptr (which otherwise syncs
+    # query_start_loc to CPU when metadata is None).
+    if (
+        os.environ.get("VLLM_CAUSAL_CONV1D_RDNA2_FWD", "1") == "1"
+        and on_rdna2_hip()
+        and x.dtype == torch.float16
+        and conv_states is not None
+        and conv_states.dtype == torch.float16
+        and weight.dtype == torch.float16
+        and is_channel_last
+        and dim % 32 == 0
+        and 2 <= width <= 5
+        # Exact state_len unless VLLM_CAUSAL_CONV1D_RDNA2_SPEC_STATE opts in
+        # to the MTP-sized (over-capacity) conv state.
+        and _hip_conv_state_ok(conv_states, width)
+        and cache_indices is not None
+        and hasattr(torch.ops, "_rocm_C")
+        and hasattr(torch.ops._rocm_C, "causal_conv1d_fwd_rdna2")
+    ):
+        torch.ops._rocm_C.causal_conv1d_fwd_rdna2(
+            x,
+            weight,
+            bias
+            if bias is not None
+            else torch.empty(0, device=x.device, dtype=x.dtype),
+            conv_states,
+            query_start_loc,
+            cache_indices,
+            has_initial_state
+            if has_initial_state is not None
+            else torch.empty(0, device=x.device, dtype=torch.bool),
+            out,
+            activation in ("silu", "swish"),
+            null_block_id if null_block_id is not None else -1,
+            pad_slot_id,
+        )
+        return out.to(original_x_dtype)
+
+    if metadata is not None:
+        nums_dict = metadata.nums_dict
+        args = nums_dict
+        batch_ptr = metadata.batch_ptr
+        token_chunk_offset_ptr = metadata.token_chunk_offset_ptr
+    else:
+        seqlens = query_start_loc.diff().to("cpu")
+        args = seqlens
+        MAX_NUM_PROGRAMS = 1024
+
+        batch_ptr = torch.full(
+            (MAX_NUM_PROGRAMS,), PAD_SLOT_ID, dtype=torch.int32, device=x.device
+        )  # tracking which seq-idx the Triton program is handling
+        token_chunk_offset_ptr = torch.full(
+            (MAX_NUM_PROGRAMS,), PAD_SLOT_ID, dtype=torch.int32, device=x.device
+        )  # tracking BLOCK_M-based index in the sequence the Triton program is handling
 
     if metadata is None:
 
@@ -760,54 +800,6 @@ def causal_conv1d_fn(
     if batch_ptr.device != x.device:
         batch_ptr = batch_ptr.to(x.device)
         token_chunk_offset_ptr = token_chunk_offset_ptr.to(x.device)
-
-    # RDNA2 HIP dispatch: varlen prefill path on gfx1030. The Triton
-    # _causal_conv1d_fwd_kernel above captures scratch buffer pointers
-    # that go stale on cudagraph replay (page-not-present faults).
-    # Our HIP causal_conv1d_fwd_rdna2 keeps per-warp scratch in shared
-    # memory and is cudagraph-safe.
-    #
-    # ENABLED default on gfx1030 (2026-09-13): verified HIP vs Triton
-    # identical (out/state maxdiff 0.0) across varlen/mixed-has-init/
-    # transposed-x/seqlen<state_len cases. A null-block (NULL_BLOCK_ID=0)
-    # sequence gets zero output rows and no state access in both kernels.
-    # Set VLLM_CAUSAL_CONV1D_RDNA2_FWD=0 to fall back to the Triton kernel.
-    if (
-        os.environ.get("VLLM_CAUSAL_CONV1D_RDNA2_FWD", "1") == "1"
-        and on_rdna2()
-        and x.dtype == torch.float16
-        and conv_states.dtype == torch.float16
-        and weight.dtype == torch.float16
-        and is_channel_last
-        and dim % 32 == 0
-        and 2 <= width <= 5
-        # Exact state_len unless VLLM_CAUSAL_CONV1D_RDNA2_SPEC_STATE opts in
-        # to the MTP-sized (over-capacity) conv state.
-        and _hip_conv_state_ok(conv_states, width)
-        and cache_indices is not None
-        # The metadata (block-aligned scheduling) path stays on Triton: the
-        # HIP kernel walks query_start_loc only.
-        and metadata is None
-        and hasattr(torch.ops, "_rocm_C")
-        and hasattr(torch.ops._rocm_C, "causal_conv1d_fwd_rdna2")
-    ):
-        torch.ops._rocm_C.causal_conv1d_fwd_rdna2(
-            x,
-            weight,
-            bias
-            if bias is not None
-            else torch.empty(0, device=x.device, dtype=x.dtype),
-            conv_states,
-            query_start_loc,
-            cache_indices,
-            has_initial_state
-            if has_initial_state is not None
-            else torch.empty(0, device=x.device, dtype=torch.bool),
-            out,
-            activation in ("silu", "swish"),
-            null_block_id,
-        )
-        return out.to(original_x_dtype)
 
     _causal_conv1d_fwd_kernel[grid](
         # Pointers to matrices
@@ -1394,7 +1386,6 @@ def causal_conv1d_update(
         os.environ.get("VLLM_CAUSAL_CONV1D_RDNA2_UPDATE", "1") == "1"
         and on_rdna2_hip()
         and (num_accepted_tokens is not None or query_start_loc is not None)
-        and null_block_id is not None
         and conv_state_indices is not None
         and conv_state_indices.dim() == 1
         and x.dtype == torch.float16
@@ -1429,7 +1420,7 @@ def causal_conv1d_update(
             else torch.empty(0, device=x.device, dtype=torch.int32),
             int(state_len),
             int(seqlen),
-            int(null_block_id),
+            int(null_block_id) if null_block_id is not None else -1,
             activation in ("silu", "swish"),
         )
         if unsqueeze:

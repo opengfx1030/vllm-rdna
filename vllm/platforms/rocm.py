@@ -35,14 +35,6 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-# RDNA defaults for SchedulerConfig.decode_stall_budget_ms / decode_time_share
-# (see check_and_update_config and vllm/v1/core/sched/mixed_step.py).
-# Off by default (0 = disabled): it helps dense hybrids (27B: max decode gap
-# 2.7 s -> 0.33 s) and is neutral-to-negative for the MoE models, so the dense
-# recipes enable it with VLLM_RDNA_DECODE_STALL_MS=250.
-RDNA_DECODE_STALL_BUDGET_MS = float(os.environ.get("VLLM_RDNA_DECODE_STALL_MS", "0"))
-RDNA_DECODE_TIME_SHARE = float(os.environ.get("VLLM_RDNA_DECODE_SHARE", "0"))
-
 _KV_CACHE_DTYPE_REASON = "kv_cache_dtype not supported"
 _TURBOQUANT_LAYOUT_REASON = "no KV cache layout in common with TURBOQUANT"
 _ULTRAQUANT_LAYOUT_REASON = "no KV cache layout in common with ULTRAQUANT"
@@ -1419,14 +1411,27 @@ class RocmPlatform(Platform):
         # request for its whole duration (0.5 s per 1024-token Flash-Next
         # chunk, 2 s per 2048-token 27B chunk, vs ~34 ms decode steps). Bound
         # those steps and keep a share of wall time for pure-decode steps
-        # (docs/rdna2/mixed-batch-stall-probe.md). An explicit
-        # --decode-stall-budget-ms (0 disables) wins.
+        # (docs/rdna2/mixed-batch-stall-probe.md). Explicit CLI flags win over
+        # legacy RDNA environment fallbacks.
         from vllm.platforms.rdna import on_rdna_family
 
-        if scheduler_config.decode_stall_budget_ms is None and on_rdna_family():
-            scheduler_config.decode_stall_budget_ms = RDNA_DECODE_STALL_BUDGET_MS
+        if on_rdna_family():
+            if scheduler_config.decode_stall_budget_ms is None:
+                scheduler_config.decode_stall_budget_ms = envs.VLLM_RDNA_DECODE_STALL_MS
             if scheduler_config.decode_time_share == 0.0:
-                scheduler_config.decode_time_share = RDNA_DECODE_TIME_SHARE
+                scheduler_config.decode_time_share = envs.VLLM_RDNA_DECODE_SHARE
+            if (
+                scheduler_config.decode_stall_max_overhead is None
+                and envs.VLLM_DECODE_STALL_MAX_OVERHEAD is not None
+            ):
+                scheduler_config.decode_stall_max_overhead = (
+                    envs.VLLM_DECODE_STALL_MAX_OVERHEAD
+                )
+            if (
+                scheduler_config.decode_stall_fit_all is None
+                and envs.VLLM_DECODE_STALL_FIT_ALL is not None
+            ):
+                scheduler_config.decode_stall_fit_all = envs.VLLM_DECODE_STALL_FIT_ALL
         _maybe_default_dsv4_mxfp4_indexer(vllm_config)
 
         if parallel_config.all2all_backend == "mori":

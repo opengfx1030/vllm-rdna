@@ -38,8 +38,7 @@ def _hip_binding_available():
 
 def _kept(masked, mask_value=NEG):
     return [
-        frozenset(torch.nonzero(row > mask_value).flatten().tolist())
-        for row in masked
+        frozenset(torch.nonzero(row > mask_value).flatten().tolist()) for row in masked
     ]
 
 
@@ -91,7 +90,9 @@ def test_sampling_workflow_shape():
     """k=50 / p=0.9 is what SamplingParams.for_sampler_warmup() exercises."""
     torch.manual_seed(1)
     logits = torch.randn(24, SERVED_VOCAB, dtype=torch.float32, device=DEV)
-    _check(logits, _idx([50] * 24), torch.full((24,), 0.9, dtype=torch.float32, device=DEV))
+    _check(
+        logits, _idx([50] * 24), torch.full((24,), 0.9, dtype=torch.float32, device=DEV)
+    )
 
 
 @pytest.mark.parametrize(
@@ -117,7 +118,11 @@ def test_edge_cases_match_references(rows, vocab, k, p):
 def test_no_filters_returns_input():
     torch.manual_seed(3)
     logits = torch.randn(4, 1032, dtype=torch.float32, device=DEV)
-    for k, p in ((None, None), (_idx([1032] * 4), None), (None, torch.ones(4, device=DEV))):
+    for k, p in (
+        (None, None),
+        (_idx([1032] * 4), None),
+        (None, torch.ones(4, device=DEV)),
+    ):
         out = tt.apply_top_k_top_p(logits.clone(), k, p)
         assert torch.equal(out, logits) or _kept(out) == _kept(logits)
 
@@ -139,7 +144,9 @@ def test_grammar_masked_rows_match_references():
     logits[0, 1000:] = NEG
     logits[1, :150000] = NEG
     logits[3, ::2] = NEG
-    _check(logits, _idx([20] * 4), torch.full((4,), 0.9, dtype=torch.float32, device=DEV))
+    _check(
+        logits, _idx([20] * 4), torch.full((4,), 0.9, dtype=torch.float32, device=DEV)
+    )
 
 
 def test_mask_value_is_applied():
@@ -187,7 +194,9 @@ def test_hip_path_taken_when_triton_is_poisoned(monkeypatch):
     torch.manual_seed(7)
     logits = torch.randn(4, 1032, dtype=torch.float32, device=DEV)
     k, p = _idx([20] * 4), _idx([0.9] * 4, torch.float32)
-    assert _kept(tt.apply_top_k_top_p(logits.clone(), k, p)) == _kept(_ref(logits, k, p))
+    assert _kept(tt.apply_top_k_top_p(logits.clone(), k, p)) == _kept(
+        _ref(logits, k, p)
+    )
 
 
 def test_missing_hip_binding_raises(monkeypatch):
@@ -216,3 +225,64 @@ def test_randomized_vocab_and_params(seed):
     k = _idx([1, 2, 20, 50, 100, vocab, vocab, 20, 5])
     p = _idx([0.0, 1e-6, 0.05, 0.5, 0.95, 0.999, 1.0, 0.95, 0.9], torch.float32)
     _check(logits, k, p)
+
+
+@pytest.mark.parametrize("rows", [5, 20, 40])
+def test_flashnext_served_vocab_fast_gather_topk_topp(rows):
+    """Qwen3.8 vocab=248320, k=20, p=0.95 exercises do_k && do_p fast_gather."""
+    torch.manual_seed(20 + rows)
+    vocab = 248320
+    logits = torch.randn(rows, vocab, dtype=torch.float32, device=DEV) * 3.0
+    # Add realistic peaked top tokens so top-p cuts strictly inside top-k on some rows.
+    logits[:, :5] += torch.tensor([8.0, 6.5, 5.0, 4.0, 3.0], device=DEV)
+    k = _idx([20] * rows)
+    p = torch.full((rows,), 0.95, dtype=torch.float32, device=DEV)
+    hip = _check(logits, k, p)
+    assert max(len(s) for s in hip) <= 20
+    assert min(len(s) for s in hip) >= 1
+
+
+def test_fast_gather_topk_topp_edge_cases():
+    """Verify fast_gather do_k && do_p handles same-prefix ties, +/-0, underflow,
+    +inf/NaN, scalar vocab%4!=0, and >kCandCap fallback."""
+    # 1. Same 12-bit prefix ties: 5.0001 x10, 5.0000 x10, 4.9999 x10
+    logits = torch.full((3, 1032), -10.0, dtype=torch.float32, device=DEV)
+    logits[:, 0:10] = 5.0001
+    logits[:, 10:20] = 5.0000
+    logits[:, 20:30] = 4.9999
+    k = _idx([15, 15, 15])
+    p = _idx([0.1, 0.6, 0.99], torch.float32)
+    hip = _kept(_hip(logits, k, p))
+    assert hip[0] == frozenset(range(10))  # cuts cleanly inside top group
+    assert hip[1] == frozenset(range(20))  # keeps full tied group at 5.0000
+    assert hip[2] == frozenset(range(20))  # drops 4.9999 below vk=5.0000
+
+    # 2. Signed zero ties (+/-0.0) at boundary + exp underflow (maxv - x > 100)
+    z_logits = torch.full((2, 1032), -200.0, dtype=torch.float32, device=DEV)
+    z_logits[0, :5] = 0.0
+    z_logits[0, 5:10] = -0.0
+    z_logits[1, 0] = 120.0
+    z_logits[1, 1:10] = 0.0  # underflows exp(0 - 120) == 0
+    z_hip = _kept(_hip(z_logits, _idx([7, 5]), _idx([0.95, 0.999999], torch.float32)))
+    assert z_hip[0] == frozenset(range(10))  # -0.0 treated equal to +0.0
+    assert z_hip[1] == frozenset({0})  # row 1 mass=1.0 at index 0
+
+    # 3. +inf survives, -inf and NaN are masked (matches 7-pass reference)
+    s_logits = torch.randn(2, 1032, dtype=torch.float32, device=DEV) * 2.0
+    s_logits[0, 3] = float("inf")
+    s_logits[0, 7] = float("nan")
+    s_logits[0, 11] = NEG
+    s_logits[1, 5] = float("nan")
+    out_s = _hip(s_logits, _idx([20, 20]), _idx([0.95, 0.95], torch.float32))
+    assert torch.isposinf(out_s[0, 3])
+    assert out_s[0, 7] == NEG and out_s[0, 11] == NEG and out_s[1, 5] == NEG
+
+    # 4. Scalar path (vocab % 4 != 0) with do_k && do_p fast_gather
+    torch.manual_seed(99)
+    odd_logits = torch.randn(4, 2051, dtype=torch.float32, device=DEV) * 3.0
+    _check(odd_logits, _idx([20] * 4), _idx([0.95] * 4, torch.float32))
+
+    # 5. Candidate count > kCandCap (2048) falls back cleanly to 7-pass cascade
+    big = torch.full((2, 8192), -10.0, dtype=torch.float32, device=DEV)
+    big[:, :3000] = torch.linspace(1.0001, 1.001, 3000, device=DEV)
+    _check(big, _idx([20, 50]), _idx([0.95, 0.5], torch.float32))

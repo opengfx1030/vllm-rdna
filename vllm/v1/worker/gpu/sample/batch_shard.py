@@ -12,11 +12,14 @@ import torch.nn as nn
 from vllm.config import VllmConfig
 from vllm.distributed.communication_op import tensor_model_parallel_all_gather
 from vllm.distributed.parallel_state import get_tp_group
+from vllm.platforms.rdna import on_rdna2_hip
 from vllm.triton_utils import tl, triton
 from vllm.v1.core.sched.output import GrammarOutput
 from vllm.v1.outputs import LogprobsTensors
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
+
+_ON_RDNA2 = on_rdna2_hip()
 
 if TYPE_CHECKING:
     from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
@@ -309,29 +312,51 @@ class BatchSharder:
         )
         local_seq_lens = input_batch.seq_lens.new_empty(num_local_reqs)
         if num_reqs > 0:
-            _build_shard_plan_kernel[(num_reqs,)](
-                input_batch.idx_mapping,
-                input_batch.cu_num_logits,
-                input_batch.query_start_loc,
-                input_batch.seq_lens,
-                sorted_logits_indices,
-                gathered_src_indices,
-                local_idx_mapping,
-                local_cu_num_logits,
-                local_logits_indices,
-                local_expanded_idx_mapping,
-                local_expanded_local_pos,
-                local_seq_lens,
-                req_owner,
-                num_reqs,
-                local_logits_start,
-                max_num_reqs_per_rank,
-                TP_SIZE=tp_size,
-                TP_RANK=tp_rank,
-                PADDED_NUM_REQS=self._padded_num_reqs,
-                PADDED_NUM_LOGITS_PER_REQ=self._padded_num_logits_per_req,
-                num_warps=self._num_warps,
-            )
+            if _ON_RDNA2:
+                torch.ops._rocm_C.build_shard_plan_rdna2(
+                    input_batch.idx_mapping,
+                    input_batch.cu_num_logits,
+                    input_batch.query_start_loc,
+                    input_batch.seq_lens,
+                    sorted_logits_indices,
+                    gathered_src_indices,
+                    local_idx_mapping,
+                    local_cu_num_logits,
+                    local_logits_indices,
+                    local_expanded_idx_mapping,
+                    local_expanded_local_pos,
+                    local_seq_lens,
+                    req_owner,
+                    num_reqs,
+                    local_logits_start,
+                    max_num_reqs_per_rank,
+                    tp_size,
+                    tp_rank,
+                )
+            else:
+                _build_shard_plan_kernel[(num_reqs,)](
+                    input_batch.idx_mapping,
+                    input_batch.cu_num_logits,
+                    input_batch.query_start_loc,
+                    input_batch.seq_lens,
+                    sorted_logits_indices,
+                    gathered_src_indices,
+                    local_idx_mapping,
+                    local_cu_num_logits,
+                    local_logits_indices,
+                    local_expanded_idx_mapping,
+                    local_expanded_local_pos,
+                    local_seq_lens,
+                    req_owner,
+                    num_reqs,
+                    local_logits_start,
+                    max_num_reqs_per_rank,
+                    TP_SIZE=tp_size,
+                    TP_RANK=tp_rank,
+                    PADDED_NUM_REQS=self._padded_num_reqs,
+                    PADDED_NUM_LOGITS_PER_REQ=self._padded_num_logits_per_req,
+                    num_warps=self._num_warps,
+                )
 
         # Compute the local number of draft tokens.
         num_draft_tokens_per_req = None
@@ -394,6 +419,8 @@ def all_to_all_vocab_shards(
 
     """
     tp_size = len(send_splits)
+    if num_local_rows == 0 and sum(send_splits) == 0:
+        return logits_shard.new_empty(0, tp_size * logits_shard.shape[-1])
     recv = logits_shard.new_empty(tp_size * num_local_rows, logits_shard.shape[-1])
     recv_splits = [num_local_rows] * tp_size
     pynccl_comm = get_tp_pynccl_comm()
@@ -636,22 +663,36 @@ def _gather_logprobs_tensors(
     )
     if local_output is not None and local_output.logprobs_tensors is not None:
         lp = local_output.logprobs_tensors
-        _pack_logprobs_kernel[(metadata.num_local_reqs, max_num_logits_per_req)](
-            send_ids_ranks,
-            send_ids_ranks.stride(0),
-            send_logprobs,
-            send_logprobs.stride(0),
-            lp.logprob_token_ids,
-            lp.logprob_token_ids.stride(0),
-            lp.logprobs,
-            lp.logprobs.stride(0),
-            lp.selected_token_ranks,
-            local_batch.cu_num_logits,
-            max_num_logits_per_req,
-            num_logprob_cols,
-            lp.logprob_token_ids.shape[1],
-            BLOCK_SIZE=block_size,
-        )
+        if _ON_RDNA2:
+            if metadata.num_local_reqs > 0 and max_num_logits_per_req > 0:
+                torch.ops._rocm_C.pack_logprobs_rdna2(
+                    send_ids_ranks,
+                    send_logprobs,
+                    lp.logprob_token_ids,
+                    lp.logprobs,
+                    lp.selected_token_ranks,
+                    local_batch.cu_num_logits,
+                    metadata.num_local_reqs,
+                    max_num_logits_per_req,
+                    num_logprob_cols,
+                )
+        else:
+            _pack_logprobs_kernel[(metadata.num_local_reqs, max_num_logits_per_req)](
+                send_ids_ranks,
+                send_ids_ranks.stride(0),
+                send_logprobs,
+                send_logprobs.stride(0),
+                lp.logprob_token_ids,
+                lp.logprob_token_ids.stride(0),
+                lp.logprobs,
+                lp.logprobs.stride(0),
+                lp.selected_token_ranks,
+                local_batch.cu_num_logits,
+                max_num_logits_per_req,
+                num_logprob_cols,
+                lp.logprob_token_ids.shape[1],
+                BLOCK_SIZE=block_size,
+            )
 
     gathered_ids_ranks = tensor_model_parallel_all_gather(send_ids_ranks, dim=0)
     gathered_logprobs = tensor_model_parallel_all_gather(send_logprobs, dim=0)
@@ -665,20 +706,34 @@ def _gather_logprobs_tensors(
         num_logits, num_logprob_cols, dtype=torch.float32, device=device
     )
     selected_token_ranks = torch.empty(num_logits, dtype=torch.int64, device=device)
-    _unpack_logprobs_kernel[(num_reqs, max_num_logits_per_req)](
-        gathered_ids_ranks,
-        gathered_ids_ranks.stride(0),
-        gathered_logprobs,
-        gathered_logprobs.stride(0),
-        metadata.gathered_src_indices,
-        global_batch.cu_num_logits,
-        logprob_token_ids,
-        logprobs,
-        selected_token_ranks,
-        max_num_logits_per_req,
-        num_logprob_cols,
-        BLOCK_SIZE=block_size,
-    )
+    if _ON_RDNA2:
+        if num_reqs > 0 and max_num_logits_per_req > 0:
+            torch.ops._rocm_C.unpack_logprobs_rdna2(
+                gathered_ids_ranks,
+                gathered_logprobs,
+                metadata.gathered_src_indices,
+                global_batch.cu_num_logits,
+                logprob_token_ids,
+                logprobs,
+                selected_token_ranks,
+                max_num_logits_per_req,
+                num_logprob_cols,
+            )
+    else:
+        _unpack_logprobs_kernel[(num_reqs, max_num_logits_per_req)](
+            gathered_ids_ranks,
+            gathered_ids_ranks.stride(0),
+            gathered_logprobs,
+            gathered_logprobs.stride(0),
+            metadata.gathered_src_indices,
+            global_batch.cu_num_logits,
+            logprob_token_ids,
+            logprobs,
+            selected_token_ranks,
+            max_num_logits_per_req,
+            num_logprob_cols,
+            BLOCK_SIZE=block_size,
+        )
     return LogprobsTensors(
         logprob_token_ids=logprob_token_ids,
         logprobs=logprobs,
@@ -722,19 +777,33 @@ def gather_sampler_output(
         num_src_cols = min(
             local_output.sampled_token_ids.shape[1], max_num_logits_per_req
         )
-        _pack_sampler_output_kernel[(metadata.num_local_reqs,)](
-            packed,
-            packed.stride(0),
-            local_output.sampled_token_ids,
-            local_output.sampled_token_ids.stride(0),
-            local_output.num_sampled,
-            local_output.num_rejected,
-            local_output.num_nans if gather_num_nans else None,
-            local_batch.cu_num_logits if gather_num_nans else None,
-            max_num_logits_per_req,
-            num_src_cols,
-            BLOCK_SIZE=block_size,
-        )
+        if _ON_RDNA2:
+            if metadata.num_local_reqs > 0:
+                torch.ops._rocm_C.pack_sampler_output_rdna2(
+                    packed,
+                    local_output.sampled_token_ids,
+                    local_output.num_sampled,
+                    local_output.num_rejected,
+                    local_output.num_nans if gather_num_nans else None,
+                    local_batch.cu_num_logits if gather_num_nans else None,
+                    metadata.num_local_reqs,
+                    max_num_logits_per_req,
+                    num_src_cols,
+                )
+        else:
+            _pack_sampler_output_kernel[(metadata.num_local_reqs,)](
+                packed,
+                packed.stride(0),
+                local_output.sampled_token_ids,
+                local_output.sampled_token_ids.stride(0),
+                local_output.num_sampled,
+                local_output.num_rejected,
+                local_output.num_nans if gather_num_nans else None,
+                local_batch.cu_num_logits if gather_num_nans else None,
+                max_num_logits_per_req,
+                num_src_cols,
+                BLOCK_SIZE=block_size,
+            )
 
     # All-gather the sampler output tensors (excluding logprobs).
     gathered = tensor_model_parallel_all_gather(packed, dim=0)
@@ -757,17 +826,29 @@ def gather_sampler_output(
         if gather_num_nans
         else None
     )
-    _unpack_gathered_output_kernel[(num_reqs,)](
-        gathered,
-        gathered.stride(0),
-        metadata.gathered_src_indices,
-        sampled_token_ids,
-        num_sampled,
-        num_rejected,
-        num_nans,
-        max_num_logits_per_req,
-        BLOCK_SIZE=block_size,
-    )
+    if _ON_RDNA2:
+        if num_reqs > 0:
+            torch.ops._rocm_C.unpack_gathered_output_rdna2(
+                gathered,
+                metadata.gathered_src_indices,
+                sampled_token_ids,
+                num_sampled,
+                num_rejected,
+                num_nans,
+                max_num_logits_per_req,
+            )
+    else:
+        _unpack_gathered_output_kernel[(num_reqs,)](
+            gathered,
+            gathered.stride(0),
+            metadata.gathered_src_indices,
+            sampled_token_ids,
+            num_sampled,
+            num_rejected,
+            num_nans,
+            max_num_logits_per_req,
+            BLOCK_SIZE=block_size,
+        )
     return SamplerOutput(
         sampled_token_ids=sampled_token_ids,
         logprobs_tensors=logprobs_tensors,

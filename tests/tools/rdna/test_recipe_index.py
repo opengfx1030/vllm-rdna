@@ -52,7 +52,7 @@ def inventory():
     return rows
 
 
-def plan(tmp_path, recipe):
+def plan(tmp_path, recipe, *extra_args, extra_env=None):
     python = tmp_path / "venv" / "bin" / "python"
     python.parent.mkdir(parents=True, exist_ok=True)
     python.write_text("#!/bin/sh\nexit 1\n")
@@ -64,8 +64,10 @@ def plan(tmp_path, recipe):
         GGUF_DIR="/nonexistent/gguf",
         PRINT="1",
     )
+    if extra_env:
+        env.update(extra_env)
     return subprocess.run(
-        ["bash", str(LAUNCHER), f"RECIPE={recipe}"],
+        ["bash", str(LAUNCHER), f"RECIPE={recipe}", *extra_args],
         capture_output=True,
         text=True,
         env=env,
@@ -124,3 +126,81 @@ def test_unknown_recipe_lists_the_folder(tmp_path):
     assert 'unknown recipe "no-such-recipe"' in result.stderr
     for name in NAMES:
         assert f"  - {name}\n" in result.stderr
+
+
+def test_flashnext_w8a8_mtp4_emits_dynamic_schedule_and_split_cg_sizes(tmp_path):
+    import json
+    import shlex
+
+    result = plan(tmp_path, "flashnext-w8a8-mtp4")
+    assert result.returncode == 0, result.stderr
+    cmd_line = [
+        line for line in result.stdout.splitlines() if "'--speculative-config'" in line
+    ][-1]
+    tokens = shlex.split(cmd_line)
+    spec = json.loads(tokens[tokens.index("--speculative-config") + 1])
+    comp = json.loads(tokens[tokens.index("--compilation-config") + 1])
+
+    assert spec["method"] == "mtp"
+    assert spec["num_speculative_tokens"] == 4
+    assert spec["num_speculative_tokens_per_batch_size"] == [[1, 8, 4]]
+    assert spec["speculator_options"] == {"adaptive_k": {}}
+    assert comp["decode_cudagraph_capture_request_sizes"] == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert comp["prefill_cudagraph_capture_token_sizes"] == [
+        4,
+        8,
+        12,
+        16,
+        24,
+        32,
+        192,
+        256,
+        320,
+        448,
+        576,
+        1056,
+    ]
+    assert tokens[tokens.index("--decode-stall-budget-ms") + 1] == "285"
+    assert tokens[tokens.index("--decode-time-share") + 1] == "0.20"
+    assert "cudagraph_capture_sizes" not in comp
+    assert "index_share_for_mtp_iteration" not in spec
+    assert "VLLM_RDNA2_W4A8_MOE_MIN_TOKENS" not in result.stdout
+
+
+def test_flashnext_w8a8_mtp4_dynamic_mode_toggles(tmp_path):
+    import json
+    import shlex
+
+    def _parse_spec(result):
+        assert result.returncode == 0, result.stderr
+        cmd_line = [
+            line
+            for line in result.stdout.splitlines()
+            if "'--speculative-config'" in line
+        ][-1]
+        tokens = shlex.split(cmd_line)
+        return json.loads(tokens[tokens.index("--speculative-config") + 1])
+
+    # Static rollback restores the tiered batch-size schedule without adaptive_k.
+    static_res = plan(tmp_path, "flashnext-w8a8-mtp4", "MTP_DYNAMIC_MODE=static")
+    static_spec = _parse_spec(static_res)
+    assert static_spec["num_speculative_tokens_per_batch_size"] == [
+        [1, 2, 4],
+        [3, 4, 3],
+        [5, 8, 2],
+    ]
+    assert "speculator_options" not in static_spec
+    assert "index_share_for_mtp_iteration" not in static_spec
+
+    # MTP_ADAPTIVE_OPTIONS forwards overrides into adaptive_k.
+    opts_res = plan(
+        tmp_path,
+        "flashnext-w8a8-mtp4",
+        'MTP_ADAPTIVE_OPTIONS={"min_tokens":2}',
+    )
+    opts_spec = _parse_spec(opts_res)
+    assert opts_spec["speculator_options"] == {"adaptive_k": {"min_tokens": 2}}
+
+    bad = plan(tmp_path, "flashnext-w8a8-mtp4", "MTP_DYNAMIC_MODE=bogus")
+    assert bad.returncode != 0
+    assert "MTP_DYNAMIC_MODE" in bad.stderr

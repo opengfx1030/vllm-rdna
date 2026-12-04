@@ -74,27 +74,27 @@ static_assert(GDN_BT / GDN_AROW * GDN_BV / GDN_OCOL == GDN_THREADS,
 // every read of s_k, s_h and s_v. +2 halves makes the row stride an odd
 // number of dwords, which spreads the lanes over 8 (s_k, 2 rows apart x 4)
 // or 16 (s_h, s_v, 2 rows apart) banks.
-constexpr int GDN_QS = GDN_K + 2;   // 130: s_q / s_k / s_h row stride (halves)
-constexpr int GDN_VS = GDN_BT + 2;  //  66: s_v row stride (halves)
+constexpr int GDN_KH = GDN_K / 2;   // 64: K-half tile for <32 KiB LDS (2 WG/CU)
+constexpr int GDN_QS = GDN_KH + 2;  // 66: s_q / s_k / s_h row stride (halves)
+constexpr int GDN_VS = GDN_BT + 2;  // 66: s_v row stride (halves)
 
 // LDS byte sizes (fp16 = 2 bytes, fp32 = 4 bytes).
-constexpr int GDN_LDS_Q_BYTES = GDN_BT * GDN_QS * 2;  // 16640 (s_q [BT,K] fp16)
-constexpr int GDN_LDS_K_BYTES = GDN_BT * GDN_QS * 2;  // 16640 (s_k [BT,K] fp16)
-constexpr int GDN_LDS_H_BYTES = GDN_BV * GDN_QS * 2;  // 16640 (s_h [BV,K] fp16)
-constexpr int GDN_LDS_V_BYTES =
-    GDN_BV * GDN_VS * 2;                  //  8448 (s_v_T [BV,BT] fp16)
-constexpr int GDN_LDS_G_FLOATS = GDN_BT;  // 64 * 4 = 256 bytes
-constexpr int GDN_LDS_BA_BYTES = GDN_BT * GDN_BT * 2;  //  8192 (s_bA fp16)
-// s_bA reuses s_k's slot. k is dead once dot 1 has consumed it, and a
-// __syncthreads() separates that read from the s_bA store, so the reuse is
-// safe. It MUST NOT alias s_q: the compiler cannot see that the __half* s_q
-// and __half* s_bA views of the extern LDS buffer overlap, and the resulting
-// alias-analysis failure would let the q @ h^T reads race the s_bA store.
-constexpr int GDN_LDS_TOTAL_BYTES = GDN_LDS_Q_BYTES + GDN_LDS_K_BYTES +
-                                    GDN_LDS_H_BYTES + GDN_LDS_V_BYTES +
-                                    GDN_LDS_G_FLOATS * sizeof(float);
-static_assert(GDN_LDS_BA_BYTES <= GDN_LDS_K_BYTES,
-              "s_bA must fit in s_k's slot");
+// Phase A (Dots 1+2, tiled in 2 K-halves): s_q + s_k + s_h = 3 * 8448 = 25344 B.
+// Phase B (Dot 3): s_bA (8192 B) + s_v (8448 B) = 16640 B, reusing Phase A's slot.
+// s_bg (256 B) sits at the end and stays live across both phases.
+// Total = 25600 B < 32 KiB -> 2 WGs/CU (4 WGs/WGP) on gfx1030!
+constexpr int GDN_LDS_Q_BYTES = GDN_BT * GDN_QS * 2;  //  8448 (s_q [BT,KH] fp16)
+constexpr int GDN_LDS_K_BYTES = GDN_BT * GDN_QS * 2;  //  8448 (s_k [BT,KH] fp16)
+constexpr int GDN_LDS_H_BYTES = GDN_BV * GDN_QS * 2;  //  8448 (s_h [BV,KH] fp16)
+constexpr int GDN_LDS_V_BYTES = GDN_BV * GDN_VS * 2;  //  8448 (s_v_T [BV,BT] fp16)
+constexpr int GDN_LDS_G_FLOATS = GDN_BT;              //    64 * 4 = 256 bytes
+constexpr int GDN_LDS_BA_BYTES = GDN_BT * GDN_BT * 2;  // 8192 (s_bA fp16)
+constexpr int GDN_LDS_PHASE_A_BYTES =
+    GDN_LDS_Q_BYTES + GDN_LDS_K_BYTES + GDN_LDS_H_BYTES;
+constexpr int GDN_LDS_TOTAL_BYTES =
+    GDN_LDS_PHASE_A_BYTES + GDN_LDS_G_FLOATS * sizeof(float);
+static_assert(GDN_LDS_BA_BYTES + GDN_LDS_V_BYTES <= GDN_LDS_PHASE_A_BYTES,
+              "s_bA + s_v must fit in Phase A LDS slot");
 
 // V_DOT2_F32_F16 helper: a.x*b.x + a.y*b.y + acc (native RDNA2).
 __device__ __forceinline__ float gdn_fdot2(half2 a, half2 b, float acc) {
@@ -113,7 +113,8 @@ __device__ __forceinline__ float gdn_fdot2(half2 a, half2 b, float acc) {
 // is always in-bounds.
 template <typename HT, int ROWS, int COLS, int LDS_COLS = COLS>
 __device__ __forceinline__ void gdn_lds_load(__half* dst, const HT* src,
-                                             long src_stride, int valid_rows) {
+                                             long src_stride, int valid_rows,
+                                             bool vec_ok = false) {
   constexpr int TOTAL = ROWS * COLS;
   constexpr int HALF2_TOTAL = TOTAL / 2;
   constexpr int HALF2_PER_THREAD = HALF2_TOTAL / GDN_THREADS;
@@ -121,6 +122,30 @@ __device__ __forceinline__ void gdn_lds_load(__half* dst, const HT* src,
                 "TOTAL/2 must be divisible by GDN_THREADS");
   static_assert(HALF2_TOTAL * 2 == TOTAL,
                 "TOTAL must be even for half2 vectorized loads");
+  if constexpr (std::is_same<HT, __half>::value && (COLS % 8 == 0) &&
+                ((TOTAL / 8) % GDN_THREADS == 0)) {
+    if (vec_ok) {
+      constexpr int U4_PER_ROW = COLS / 8;
+      constexpr int U4_PER_THREAD = (TOTAL / 8) / GDN_THREADS;
+#pragma unroll
+      for (int s = 0; s < U4_PER_THREAD; ++s) {
+        const int idx = s * GDN_THREADS + threadIdx.x;
+        const int row = idx / U4_PER_ROW;
+        const int col_v = (idx % U4_PER_ROW) * 8;
+        const uint4 raw = (row < valid_rows)
+                              ? *reinterpret_cast<const uint4*>(
+                                    &src[(long)row * src_stride + col_v])
+                              : make_uint4(0u, 0u, 0u, 0u);
+        uint32_t* d32 =
+            reinterpret_cast<uint32_t*>(&dst[(long)row * LDS_COLS + col_v]);
+        d32[0] = raw.x;
+        d32[1] = raw.y;
+        d32[2] = raw.z;
+        d32[3] = raw.w;
+      }
+      return;
+    }
+  }
   // Zero-fill only the rows the loop below skips, so the common case (a full
   // chunk) pays nothing. Zeroing the whole tile first cost one extra LDS
   // store per element on every chunk, full or not.
@@ -171,11 +196,34 @@ __device__ __forceinline__ void gdn_lds_load_v_transposed(
     __half* dst,        // s_v_T[BV, BT] row-major (oc outer)
     const __half* src,  // v[BT, BV] row-major in global
     long src_stride,    // global row stride for v
-    int valid_rows) {   // rows in [0, BT) that are in-bounds
+    int valid_rows,     // rows in [0, BT) that are in-bounds
+    bool vec_ok = false) {
   constexpr int TOTAL = BT * BV;
   constexpr int PER_THREAD = TOTAL / GDN_THREADS;
   static_assert(TOTAL % GDN_THREADS == 0,
                 "BT*BV must be divisible by GDN_THREADS");
+  if constexpr ((BV % 8 == 0) && ((TOTAL / 8) % GDN_THREADS == 0)) {
+    if (vec_ok) {
+      constexpr int U4_PER_ROW = BV / 8;
+      constexpr int U4_PER_THREAD = (TOTAL / 8) / GDN_THREADS;
+#pragma unroll
+      for (int s = 0; s < U4_PER_THREAD; ++s) {
+        const int idx = s * GDN_THREADS + threadIdx.x;
+        const int c = idx / U4_PER_ROW;
+        const int oc0 = (idx % U4_PER_ROW) * 8;
+        const uint4 raw = (c < valid_rows)
+                              ? *reinterpret_cast<const uint4*>(
+                                    &src[(long)c * src_stride + oc0])
+                              : make_uint4(0u, 0u, 0u, 0u);
+        const __half* h8 = reinterpret_cast<const __half*>(&raw);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          dst[(long)(oc0 + j) * GDN_VS + c] = h8[j];
+        }
+      }
+      return;
+    }
+  }
 #pragma unroll
   for (int s = 0; s < PER_THREAD; ++s) {
     const int idx = s * GDN_THREADS + threadIdx.x;
@@ -192,26 +240,32 @@ __device__ __forceinline__ void gdn_lds_load_v_transposed(
 }
 
 // Store the thread's 4x4 fp32 b_A sub-block to LDS at s_bA[r, c] row-
-// major. Each thread writes 16 fp32 = 64 bytes; the full grid writes
-// the entire [BT, BT] tile (4096 fp32 = 16 KB).
+// major as fp16 (4 x 8-byte uint2 writes, bit-identical rtne conversion).
 __device__ __forceinline__ void gdn_store_bA_to_lds(
     __half* dst,  // s_bA[BT * BT] fp16 row-major
     const float bA[GDN_AROW][GDN_ACOL], int rb, int cb) {
   constexpr int COLS_TOTAL = GDN_BT;
 #pragma unroll
   for (int dr = 0; dr < GDN_AROW; ++dr) {
+    const int r = rb * GDN_AROW + dr;
+    const int c0 = cb * GDN_ACOL;
+    if constexpr (GDN_ACOL == 4) {
+      const half2 p0 = __floats2half2_rn(bA[dr][0], bA[dr][1]);
+      const half2 p1 = __floats2half2_rn(bA[dr][2], bA[dr][3]);
+      *reinterpret_cast<uint2*>(&dst[(long)r * COLS_TOTAL + c0]) = make_uint2(
+          __builtin_bit_cast(uint32_t, p0), __builtin_bit_cast(uint32_t, p1));
+    } else {
 #pragma unroll
-    for (int dc = 0; dc < GDN_ACOL; ++dc) {
-      const int r = rb * GDN_AROW + dr;
-      const int c = cb * GDN_ACOL + dc;
-      dst[(long)r * COLS_TOTAL + c] = __float2half_rn(bA[dr][dc]);
+      for (int dc = 0; dc < GDN_ACOL; ++dc) {
+        dst[(long)r * COLS_TOTAL + c0 + dc] = __float2half_rn(bA[dr][dc]);
+      }
     }
   }
 }
 
 template <typename HT>
 __global__ void __launch_bounds__(
-    GDN_THREADS) __attribute__((amdgpu_waves_per_eu(2, 4)))
+    GDN_THREADS) __attribute__((amdgpu_waves_per_eu(4, 8)))
 gdn_prefill_o_rdna2_kernel(
     const __half* __restrict__ q,        // [B, T, Hg, K] fp16
     const __half* __restrict__ k,        // [B, T, Hg, K] fp16
@@ -225,7 +279,8 @@ gdn_prefill_o_rdna2_kernel(
     int N_seqs,                             // number of sequences in varlen
     float scale, long stride_q_tok, long stride_k_tok, long stride_v_tok,
     long stride_o_tok, long stride_g_tok, long stride_h_chunk, int H, int Hg,
-    int V, int T, int NT, bool is_varlen) {
+    int V, int T, int NT, bool is_varlen, bool vec_q, bool vec_k, bool vec_v,
+    bool vec_h) {
   const int i_v = blockIdx.x;
   const int i_t = blockIdx.y;
   const int i_bh = blockIdx.z;
@@ -272,22 +327,16 @@ gdn_prefill_o_rdna2_kernel(
   const float* p_g = g_cumsum + (long)bos * stride_g_tok + (long)i_h;
   const HT* p_h = h + (long)i_tg * stride_h_chunk + (long)i_h * V * GDN_K;
 
-  // LDS staging buffers. s_v is the transposed [BV, BT] view of v; s_bA
-  // reuses s_k.
+  // LDS staging buffers. Phase A uses s_q + s_k + s_h (25344 B) in two
+  // K=64 halves; Phase B reuses the same region for s_bA + s_v (16640 B).
   extern __shared__ __half smem[];
-  __half* s_q = smem;                                            // [BT, K]
-  __half* s_k = smem + (GDN_LDS_Q_BYTES / 2);                    // [BT, K]
-  __half* s_h = smem + (GDN_LDS_Q_BYTES + GDN_LDS_K_BYTES) / 2;  // [BV, K]
-  __half* s_v = smem + (GDN_LDS_Q_BYTES + GDN_LDS_K_BYTES + GDN_LDS_H_BYTES) /
-                           2;  // [BV, BT] transposed
+  __half* s_q = smem;                                            // [BT, KH]
+  __half* s_k = smem + (GDN_LDS_Q_BYTES / 2);                    // [BT, KH]
+  __half* s_h = smem + (GDN_LDS_Q_BYTES + GDN_LDS_K_BYTES) / 2;  // [BV, KH]
+  __half* s_bA = smem;                                           // [BT, BT]
+  __half* s_v = smem + (GDN_LDS_BA_BYTES / 2);                   // [BV, BT]
   float* s_bg =
-      reinterpret_cast<float*>(smem + (GDN_LDS_Q_BYTES + GDN_LDS_K_BYTES +
-                                       GDN_LDS_H_BYTES + GDN_LDS_V_BYTES) /
-                                          2);    // [BT] fp32 (per-row)
-  // s_bA holds the gated/masked b_A already rounded to fp16: that is exactly
-  // what the final dot consumes, so storing it fp32 only bought 256
-  // __float2half_rn per thread in dot 3.
-  __half* s_bA = s_k;  // [BT, BT] fp16, reuses s_k (dead after dot 1)
+      reinterpret_cast<float*>(smem + GDN_LDS_PHASE_A_BYTES / 2);  // [BT] fp32
   // Per-thread sub-block accumulators.
   float bA[GDN_AROW][GDN_ACOL];
 #pragma unroll
@@ -307,48 +356,11 @@ gdn_prefill_o_rdna2_kernel(
   const bool chunk_fully_oob = (i_t_local * GDN_BT) >= T_local;
 
   if (!chunk_fully_oob) {
-    // Reset bo (b_o) at the START of each chunk — matching reference
-    // chunk_o.py:90 "b_o = tl.zeros([BT, BV], dtype=tl.float32)".
-    // Reset bA similarly; the reference clears b_A at the start of each
-    // i_t iteration (line 91 "b_A = tl.zeros([BT, BT])").
-#pragma unroll
-    for (int dr = 0; dr < GDN_AROW; ++dr)
-#pragma unroll
-      for (int dc = 0; dc < GDN_ACOL; ++dc) bA[dr][dc] = 0.0f;
-#pragma unroll
-    for (int dr = 0; dr < GDN_AROW; ++dr)
-#pragma unroll
-      for (int do_ = 0; do_ < GDN_OCOL; ++do_) bo[dr][do_] = 0.0f;
-
-    // ---- Stage 1: load q[BT, K] and k[BT, K] into LDS ----------------
-    // Offset pointers by chunk start (i_t*BT) to match reference.
-    // q/k/v are [B*T, Hg/H, K/V]; the T-dimension offset is i_t*BT.
+    // ---- Phase A: Dots 1 & 2 tiled in two K=64 halves ----------------
     const long chunk_off_qk = (long)i_t_local * GDN_BT * stride_q_tok;
     const long chunk_off_v = (long)i_t_local * GDN_BT * stride_v_tok;
     const int valid_rows = T_local - i_t_local * GDN_BT;
-    gdn_lds_load<__half, GDN_BT, GDN_K, GDN_QS>(
-        s_q, p_q + chunk_off_qk, stride_q_tok, valid_rows);
-    gdn_lds_load<__half, GDN_BT, GDN_K, GDN_QS>(
-        s_k, p_k + chunk_off_qk, stride_k_tok, valid_rows);
-    // ---- Stage 2: load h[BV, K] into LDS (templated on h dtype) -----
-    gdn_lds_load<HT, GDN_BV, GDN_K, GDN_QS>(
-        s_h, p_h + (long)i_v * GDN_BV * GDN_K, GDN_K, GDN_BV);
-    // ---- Stage 3: load v[BT, BV] transposed into s_v_T[BV, BT] -------
-    // valid_rows counts rows in [0, BT) that are in-bounds for this
-    // chunk; OOB rows are zero-filled so the dot's contributions vanish.
-    // p_v must include the chunk offset (i_t*BT*H*V) so v[c,oc] maps
-    // to v[bos+i_t*BT+c, i_h, i_v*BV+oc].
-    int valid_rows_v = T_local - i_t_local * GDN_BT;
-    if (valid_rows_v > GDN_BT) valid_rows_v = GDN_BT;
-    if (valid_rows_v < 0) valid_rows_v = 0;
-    gdn_lds_load_v_transposed<GDN_BT, GDN_BV>(
-        s_v, p_v + chunk_off_v + (long)i_v * GDN_BV, stride_v_tok,
-        valid_rows_v);  // stride_v_tok = H*V (row stride in global), NOT V
-    // ---- Stage 4: load g_cumsum[BT] per row to s_bg ------------------
-    // The single barrier below covers every staged tile: q/k, h, v and s_bg
-    // live in disjoint LDS slots, so one sync is enough. Issuing all global
-    // loads before it keeps one exposed memory round per chunk instead of
-    // four, which is what the long-context shapes are sensitive to.
+    // Load g_cumsum[BT] once into s_bg and per-thread registers.
 #pragma unroll
     for (int dr = 0; dr < GDN_AROW; ++dr) {
       const int row_local = i_t_local * GDN_BT + rb * GDN_AROW + dr;
@@ -356,79 +368,74 @@ gdn_prefill_o_rdna2_kernel(
           (row_local < T_local) ? p_g[(long)row_local * stride_g_tok] : 0.0f;
       s_bg[rb * GDN_AROW + dr] = bg[dr];
     }
-    __syncthreads();
 
-    // ---- Dot 1: b_A += q @ k^T (V_DOT2_F32_F16, fp32 accum) ---------
-    constexpr int K_PAIRS = GDN_K / 2;
-#pragma unroll 4
-    for (int kp = 0; kp < K_PAIRS; ++kp) {
-      half2 q_pair[GDN_AROW];
+    constexpr int KH_PAIRS = GDN_KH / 2;  // 32 half2 pairs per K-half
+    for (int kh = 0; kh < 2; ++kh) {
+      const int k_off = kh * GDN_KH;
+      gdn_lds_load<__half, GDN_BT, GDN_KH, GDN_QS>(
+          s_q, p_q + chunk_off_qk + k_off, stride_q_tok, valid_rows, vec_q);
+      gdn_lds_load<__half, GDN_BT, GDN_KH, GDN_QS>(
+          s_k, p_k + chunk_off_qk + k_off, stride_k_tok, valid_rows, vec_k);
+      gdn_lds_load<HT, GDN_BV, GDN_KH, GDN_QS>(
+          s_h, p_h + (long)i_v * GDN_BV * GDN_K + k_off, GDN_K, GDN_BV, vec_h);
+      __syncthreads();
+
+      // Merged Dots 1 & 2: read q_pair once from LDS for both q@k^T and q@h^T.
+#pragma unroll 2
+      for (int kp = 0; kp < KH_PAIRS; ++kp) {
+        half2 q_pair[GDN_AROW];
 #pragma unroll
-      for (int dr = 0; dr < GDN_AROW; ++dr) {
-        const int row = rb * GDN_AROW + dr;
-        q_pair[dr] = *reinterpret_cast<half2*>(&s_q[row * GDN_QS + kp * 2]);
-      }
-      half2 k_pair[GDN_ACOL];
-#pragma unroll
-      for (int dc = 0; dc < GDN_ACOL; ++dc) {
-        const int col = cb * GDN_ACOL + dc;
-        k_pair[dc] = *reinterpret_cast<half2*>(&s_k[col * GDN_QS + kp * 2]);
-      }
-#pragma unroll
-      for (int dr = 0; dr < GDN_AROW; ++dr)
+        for (int dr = 0; dr < GDN_AROW; ++dr) {
+          const int row = rb * GDN_AROW + dr;
+          q_pair[dr] = *reinterpret_cast<half2*>(&s_q[row * GDN_QS + kp * 2]);
+        }
+        half2 k_pair[GDN_ACOL];
 #pragma unroll
         for (int dc = 0; dc < GDN_ACOL; ++dc) {
-          bA[dr][dc] = gdn_fdot2(q_pair[dr], k_pair[dc], bA[dr][dc]);
+          const int col = cb * GDN_ACOL + dc;
+          k_pair[dc] = *reinterpret_cast<half2*>(&s_k[col * GDN_QS + kp * 2]);
         }
-    }
-    // s_bA reuses s_k, so every thread must be done reading k before any
-    // thread can store b_A there.
-    __syncthreads();
-
-    // ---- Dot 2: b_o += q @ h^T (V_DOT2_F32_F16) ----------------------
-    // q is still resident in s_q; safe to read.
-#pragma unroll 4
-    for (int kp = 0; kp < K_PAIRS; ++kp) {
-      half2 q_pair[GDN_AROW];
 #pragma unroll
-      for (int dr = 0; dr < GDN_AROW; ++dr) {
-        const int row = rb * GDN_AROW + dr;
-        q_pair[dr] = *reinterpret_cast<half2*>(&s_q[row * GDN_QS + kp * 2]);
-      }
-      half2 h_pair[GDN_OCOL];
+        for (int dr = 0; dr < GDN_AROW; ++dr)
 #pragma unroll
-      for (int do_ = 0; do_ < GDN_OCOL; ++do_) {
-        const int oc = cb * GDN_OCOL + do_;
-        h_pair[do_] = *reinterpret_cast<half2*>(&s_h[oc * GDN_QS + kp * 2]);
-      }
-#pragma unroll
-      for (int dr = 0; dr < GDN_AROW; ++dr)
+          for (int dc = 0; dc < GDN_ACOL; ++dc) {
+            bA[dr][dc] = gdn_fdot2(q_pair[dr], k_pair[dc], bA[dr][dc]);
+          }
+        half2 h_pair[GDN_OCOL];
 #pragma unroll
         for (int do_ = 0; do_ < GDN_OCOL; ++do_) {
-          bo[dr][do_] = gdn_fdot2(q_pair[dr], h_pair[do_], bo[dr][do_]);
+          const int oc = cb * GDN_OCOL + do_;
+          h_pair[do_] = *reinterpret_cast<half2*>(&s_h[oc * GDN_QS + kp * 2]);
         }
+#pragma unroll
+        for (int dr = 0; dr < GDN_AROW; ++dr)
+#pragma unroll
+          for (int do_ = 0; do_ < GDN_OCOL; ++do_) {
+            bo[dr][do_] = gdn_fdot2(q_pair[dr], h_pair[do_], bo[dr][do_]);
+          }
+      }
+      __syncthreads();
     }
 
     // ---- Scale b_o (chunk_o.py:137) and apply exp(g) to b_o ---------
-    // Mathematically (b_o*scale)*exp(g) == (b_o*exp(g))*scale (fp32 mul
-    // is commutative), but the order here mirrors Triton's: scale
-    // first, then exp, so the per-element intermediate magnitudes match.
 #pragma unroll
-    for (int dr = 0; dr < GDN_AROW; ++dr)
-#pragma unroll
-      for (int do_ = 0; do_ < GDN_OCOL; ++do_) bo[dr][do_] *= scale;
-#pragma unroll
-    for (int dr = 0; dr < GDN_AROW; ++dr)
+    for (int dr = 0; dr < GDN_AROW; ++dr) {
+      const float eg = expf(bg[dr]) * scale;
 #pragma unroll
       for (int do_ = 0; do_ < GDN_OCOL; ++do_) {
-        bo[dr][do_] *= expf(bg[dr]);
+        bo[dr][do_] *= eg;
       }
+    }
 
-    // ---- Gating + INCLUSIVE >= causal mask on b_A --------------------
-    // Mirrors chunk_o.py:120 then :124. Gating is applied BEFORE the
-    // mask so out-of-bound rows/cols hold a finite (zeroed) value after
-    // the where.
+    // ---- Phase B: stage v_T + store gated/masked s_bA into reused LDS ----
     {
+      int valid_rows_v = valid_rows;
+      if (valid_rows_v > GDN_BT) valid_rows_v = GDN_BT;
+      if (valid_rows_v < 0) valid_rows_v = 0;
+      gdn_lds_load_v_transposed<GDN_BT, GDN_BV>(
+          s_v, p_v + chunk_off_v + (long)i_v * GDN_BV, stride_v_tok,
+          valid_rows_v, vec_v);
+
       int o_rt[GDN_AROW], o_ct[GDN_ACOL];
       bool m_rt[GDN_AROW], m_ct[GDN_ACOL];
 #pragma unroll
@@ -441,58 +448,62 @@ gdn_prefill_o_rdna2_kernel(
         o_ct[dc] = i_t_local * GDN_BT + cb * GDN_ACOL + dc;
         m_ct[dc] = o_ct[dc] < T_local;
       }
-      // Apply gating first (fp32 multiply) — exp(bg[dr] - bg[col]).
-#pragma unroll
-      for (int dr = 0; dr < GDN_AROW; ++dr)
-#pragma unroll
-        for (int dc = 0; dc < GDN_ACOL; ++dc) {
-          const int col_local = cb * GDN_ACOL + dc;
-          bA[dr][dc] *= expf(bg[dr] - s_bg[col_local]);
-        }
-      // Then apply INCLUSIVE >= mask (chunk_o.py:124). Store to s_bA
-      // immediately so the final dot can read all 64 columns of bA.
+      // Apply inclusive >= mask before expf so upper triangle skips expf.
 #pragma unroll
       for (int dr = 0; dr < GDN_AROW; ++dr)
 #pragma unroll
         for (int dc = 0; dc < GDN_ACOL; ++dc) {
           const bool ok = (o_rt[dr] >= o_ct[dc]) & m_rt[dr] & m_ct[dc];
-          if (!ok) bA[dr][dc] = 0.0f;
+          if (ok) {
+            const int col_local = cb * GDN_ACOL + dc;
+            bA[dr][dc] *= expf(bg[dr] - s_bg[col_local]);
+          } else {
+            bA[dr][dc] = 0.0f;
+          }
         }
       gdn_store_bA_to_lds(s_bA, bA, rb, cb);
     }
     __syncthreads();
 
-
     // ---- Dot 3: bo += (b_A.to(fp16) @ v) * scale (V_DOT2_F32_F16) ---
-    // For each (r, oc) owned by this thread:
-    //   bo[r, oc] += sum_{c=0..BT-1} b_A[r, c] * v[c, oc] * scale
-    // Because s_v_T[oc, c] is a half2 of (v[c, oc], v[c+1, oc]) along
-    // the c-axis, we can do V_DOT2 over c pairs (cp = 0..31).
+    // s_bA is strictly lower-triangular (zero for c > r). Within a warp32,
+    // rb takes two consecutive values (2*w, 2*w+1), so cp_end is warp-uniform.
     {
-      constexpr int C_PAIRS = GDN_BT / 2;
-#pragma unroll 4
-      for (int cp = 0; cp < C_PAIRS; ++cp) {
-        // 4 half2's: bA[r, cp*2..cp*2+1] for each row r in the sub-block.
+      const int max_r = ((rb | 1) * GDN_AROW) + (GDN_AROW - 1);
+      const int cp_end = (max_r >> 1) + 1;
+      float bo3[GDN_AROW][GDN_OCOL];
+#pragma unroll
+      for (int dr = 0; dr < GDN_AROW; ++dr)
+#pragma unroll
+        for (int do_ = 0; do_ < GDN_OCOL; ++do_) bo3[dr][do_] = 0.0f;
+#pragma unroll 2
+      for (int cp = 0; cp < cp_end; ++cp) {
         half2 bA_pair[GDN_AROW];
 #pragma unroll
         for (int dr = 0; dr < GDN_AROW; ++dr) {
           const long bA_off = (long)(rb * GDN_AROW + dr) * GDN_BT + cp * 2;
           bA_pair[dr] = *reinterpret_cast<const half2*>(&s_bA[bA_off]);
         }
+        half2 v_pair[GDN_OCOL];
 #pragma unroll
-        for (int dr = 0; dr < GDN_AROW; ++dr) {
+        for (int do_ = 0; do_ < GDN_OCOL; ++do_) {
+          const int oc = cb * GDN_OCOL + do_;
+          const long v_off = (long)oc * GDN_VS + cp * 2;
+          v_pair[do_] = *reinterpret_cast<const half2*>(&s_v[v_off]);
+        }
+#pragma unroll
+        for (int dr = 0; dr < GDN_AROW; ++dr)
 #pragma unroll
           for (int do_ = 0; do_ < GDN_OCOL; ++do_) {
-            const int oc = cb * GDN_OCOL + do_;
-            const long v_off = (long)oc * GDN_VS + cp * 2;
-            // s_v_T[oc, cp*2..cp*2+1] = (v[cp*2, oc], v[cp*2+1, oc])
-            half2 v_pair = *reinterpret_cast<half2*>(&s_v[v_off]);
-            // dot = bA[r, cp*2]*v[cp*2, oc] + bA[r, cp*2+1]*v[cp*2+1, oc]
-            float acc = gdn_fdot2(bA_pair[dr], v_pair, 0.0f);
-            bo[dr][do_] += acc * scale;
+            bo3[dr][do_] = gdn_fdot2(bA_pair[dr], v_pair[do_], bo3[dr][do_]);
           }
-        }
       }
+#pragma unroll
+      for (int dr = 0; dr < GDN_AROW; ++dr)
+#pragma unroll
+        for (int do_ = 0; do_ < GDN_OCOL; ++do_) {
+          bo[dr][do_] += bo3[dr][do_] * scale;
+        }
     }
   }  // !chunk_fully_oob
 
@@ -626,23 +637,35 @@ void gdn_prefill_o_rdna2(
   auto stream = at::cuda::getCurrentCUDAStream();
   dim3 grid((V + GDN_BV - 1) / GDN_BV, NT, B * H);
   const size_t smem_bytes = GDN_LDS_TOTAL_BYTES;
+  const bool vec_q =
+      ((((uintptr_t)q.data_ptr()) & 15) == 0) && ((q.stride(1) & 7) == 0);
+  const bool vec_k =
+      ((((uintptr_t)k.data_ptr()) & 15) == 0) && ((k.stride(1) & 7) == 0);
+  const bool vec_v =
+      ((((uintptr_t)v.data_ptr()) & 15) == 0) && ((v.stride(1) & 7) == 0);
+  const bool vec_h = (h_ty == at::kHalf) &&
+                     ((((uintptr_t)h.data_ptr()) & 15) == 0) &&
+                     ((stride_h_chunk & 7) == 0);
 
-// GDN_LDS_TOTAL_BYTES (61696) exceeds the default dynamic-LDS budget, so opt
-// in explicitly. Mirrors the pattern in fa_rdna2.cu.
-#define GDN_O_LAUNCH(HT)                                                     \
-  hipFuncSetAttribute(                                                       \
-      reinterpret_cast<const void*>(gdn_prefill_o_rdna2_kernel<HT>),          \
-      hipFuncAttributeMaxDynamicSharedMemorySize, (int)smem_bytes);           \
-  gdn_prefill_o_rdna2_kernel<HT><<<grid, GDN_THREADS, smem_bytes, stream>>>( \
-      reinterpret_cast<const __half*>(q.data_ptr()),                         \
-      reinterpret_cast<const __half*>(k.data_ptr()),                         \
-      reinterpret_cast<const __half*>(v.data_ptr()),                         \
-      reinterpret_cast<const HT*>(h.data_ptr()), g.data_ptr<float>(),        \
-      reinterpret_cast<__half*>(o.data_ptr()),                               \
-      is_varlen ? cu_seqlens.data_ptr<int>() : nullptr,                      \
-      is_varlen ? chunk_offsets.data_ptr<int>() : nullptr, N_seqs,           \
-      (float)scale, q.stride(1), k.stride(1), v.stride(1), o.stride(1),      \
-      g.stride(1), stride_h_chunk, H, Hg, V, T, NT, is_varlen)
+// GDN_LDS_TOTAL_BYTES (25600) fits cleanly in dynamic LDS; opt in explicitly.
+#define GDN_O_LAUNCH(HT)                                                       \
+  do {                                                                         \
+    hipFuncSetAttribute(                                                       \
+        reinterpret_cast<const void*>(gdn_prefill_o_rdna2_kernel<HT>),         \
+        hipFuncAttributeMaxDynamicSharedMemorySize, (int)smem_bytes);          \
+    gdn_prefill_o_rdna2_kernel<HT><<<grid, GDN_THREADS, smem_bytes, stream>>>( \
+        reinterpret_cast<const __half*>(q.data_ptr()),                         \
+        reinterpret_cast<const __half*>(k.data_ptr()),                         \
+        reinterpret_cast<const __half*>(v.data_ptr()),                         \
+        reinterpret_cast<const HT*>(h.data_ptr()), g.data_ptr<float>(),        \
+        reinterpret_cast<__half*>(o.data_ptr()),                               \
+        is_varlen ? cu_seqlens.data_ptr<int>() : nullptr,                      \
+        is_varlen ? chunk_offsets.data_ptr<int>() : nullptr, N_seqs,           \
+        (float)scale, q.stride(1), k.stride(1), v.stride(1), o.stride(1),      \
+        g.stride(1), stride_h_chunk, H, Hg, V, T, NT, is_varlen, vec_q, vec_k, \
+        vec_v, vec_h);                                                         \
+    C10_CUDA_KERNEL_LAUNCH_CHECK();                                            \
+  } while (0)
 
   if (h_ty == at::kFloat) {
     GDN_O_LAUNCH(float);

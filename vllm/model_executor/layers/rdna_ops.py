@@ -32,6 +32,12 @@ _DECODE_MAX = 8
 # sizes M=12, 24 without dequantizing weight_i8 to fp16 + rocBLAS).
 _DECODE_I8_MAX = int(os.environ.get("VLLM_RDNA_DECODE_I8_MAX", "32") or 8)
 _HC_I8_MAX = int(os.environ.get("VLLM_RDNA_HC_I8_MAX", "16") or 8)
+# Native W8A16 (exact fp16 A x int8 W) tiled kernels for multi-request decode
+# batches (M = 8..64, e.g. Dynamic-K verify M=10, 12, 15, 16, 18, 21, 24, 30, 40):
+# beats gemv_i8_rdna2 on 9/10 shapes at M=8 and 10/10 for M>=9 with zero
+# activation quant loss.
+_W8A16_DENSE_MIN = 8
+_W8A16_TILE_MAX = 64
 # Native W8A8 sdot4 dense prefill GEMM (csrc/rocm/gemm_w8a8_i8_rdna2.cu).
 # Opt-in via VLLM_RDNA_DENSE_W8A8_PREFILL=1 for M >= _W8A8_PREFILL_MIN.
 _W8A8_PREFILL_MIN = int(os.environ.get("VLLM_RDNA_DENSE_W8A8_MIN_ROWS", "64") or 64)
@@ -112,6 +118,43 @@ def _ntok(x: torch.Tensor) -> int:
 
 
 # ---------------------------------------------------------------- dense int8 shadow
+# Per-(capturing, stream) 1-entry cache of pre-quantized W8A8 activations for
+# shared block_input consumers (MLP shared_expert -> router gate; QSA qkv_proj
+# -> index_qk_proj). Cleared at every HC boundary to prevent stale data_ptr
+# reuse across layers; gated on shift is None and x._version match.
+_PREQUANT_CACHE: dict[
+    tuple[bool, int],
+    tuple[
+        torch.Tensor,
+        int,
+        int,
+        int,
+        int,
+        bool,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        bool,
+    ],
+] = {}
+
+
+def _prequant_key(device: torch.device) -> tuple[bool, int]:
+    return (
+        torch.cuda.is_current_stream_capturing(),
+        torch.cuda.current_stream(device).cuda_stream,
+    )
+
+
+def _tensor_version(t: torch.Tensor) -> int:
+    return -1 if t.is_inference() else t._version
+
+
+def _invalidate_prequant_cache(device: torch.device) -> None:
+    if _PREQUANT_CACHE:
+        _PREQUANT_CACHE.pop(_prequant_key(device), None)
+
+
 def _rdna_dense_gemm(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -123,6 +166,26 @@ def _rdna_dense_gemm(
 ) -> torch.Tensor:
     n = _ntok(x)
     key = rdna_rot.key_for(weight_i8, key)
+    if (
+        _W8A16_DENSE_MIN <= n <= _W8A16_TILE_MAX
+        and (n < _W8A8_PREFILL_MIN or not _W8A8_PREFILL_EN or _w8a8_excluded(key))
+        and x.dtype == torch.float16
+        and weight_i8.dtype == torch.int8
+        and weight_i8.is_contiguous()
+        and scale.dtype == torch.float16
+        and scale.is_contiguous()
+        and weight_i8.shape[1] % 32 == 0
+        and weight_i8.shape[0] % 4 == 0
+        and weight_i8.data_ptr() % 16 == 0
+        and (bias is None or (bias.dtype == torch.float16 and bias.is_contiguous()))
+        and hasattr(torch.ops._rocm_C, "rdna_gemm_w8a16_smallm")
+    ):
+        from vllm import _custom_ops as ops
+
+        x2 = x.reshape(-1, x.size(-1)).contiguous()
+        if x2.data_ptr() % 16 == 0:
+            out = ops.rdna_gemm_w8a16_smallm(x2, weight_i8, scale, bias)
+            return out.reshape(*x.shape[:-1], weight_i8.shape[0])
     if 0 < n <= _DECODE_I8_MAX and x.dtype == torch.float16:
         from vllm import _custom_ops as ops
 
@@ -142,13 +205,69 @@ def _rdna_dense_gemm(
         calib.observe(key, x2)
         z = calib.shift_for(key, weight_i8.device)
         b = calib.bias_for(key, weight_i8, scale, bias, torch.float16)
+        asym = _W8A8_ASYM and colsum is not None
+        if z is None and not calib.capture() and x.is_contiguous():
+            ck = _prequant_key(x2.device)
+            hit = _PREQUANT_CACHE.get(ck)
+            m, k = x2.shape
+            ver = _tensor_version(x2)
+            if (
+                hit is not None
+                and hit[1] == x2.data_ptr()
+                and hit[2] == ver
+                and hit[3] == m
+                and hit[4] == k
+                and hit[5] == asym
+            ):
+                if hit[9]:
+                    _PREQUANT_CACHE.pop(ck, None)
+                out = ops.gemm_w8a8_i8_prequant_rdna2(
+                    hit[6],
+                    hit[7],
+                    hit[8],
+                    weight_i8,
+                    scale,
+                    b,
+                    w_colsum=colsum,
+                    asym=asym,
+                )
+                return out.reshape(*x.shape[:-1], weight_i8.shape[0])
+            if (
+                not ck[0]
+                and k == 2560
+                and hasattr(torch.ops._rocm_C, "w8a8_quant_act_rdna2")
+            ):
+                a_i8, a_sc, a_base = ops.w8a8_quant_act_rdna2(x2, asym=asym)
+                _PREQUANT_CACHE[ck] = (
+                    x2,
+                    x2.data_ptr(),
+                    ver,
+                    m,
+                    k,
+                    asym,
+                    a_i8,
+                    a_sc,
+                    a_base,
+                    False,
+                )
+                out = ops.gemm_w8a8_i8_prequant_rdna2(
+                    a_i8,
+                    a_sc,
+                    a_base,
+                    weight_i8,
+                    scale,
+                    b,
+                    w_colsum=colsum,
+                    asym=asym,
+                )
+                return out.reshape(*x.shape[:-1], weight_i8.shape[0])
         out = ops.gemm_w8a8_i8_rdna2(
             x2,
             weight_i8,
             scale,
             b,
             w_colsum=colsum,
-            asym=_W8A8_ASYM and colsum is not None,
+            asym=asym,
             shift=z,
         )
         return out.reshape(*x.shape[:-1], weight_i8.shape[0])
@@ -161,6 +280,172 @@ def _rdna_dense_gemm(
 
 def _rdna_dense_gemm_fake(x, weight, weight_i8, scale, bias, colsum=None, key=""):
     return x.new_empty((*x.shape[:-1], weight_i8.shape[0]))
+
+
+def _rdna_gdn_norm_out_proj(
+    x: torch.Tensor,
+    z: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+    act_is_sigmoid: int,
+    weight: torch.Tensor,
+    weight_i8: torch.Tensor,
+    scale: torch.Tensor,
+    bias: torch.Tensor | None,
+    colsum: torch.Tensor | None = None,
+    key: str = "",
+) -> torch.Tensor:
+    """Fused GDN gated RMSNorm + out_proj (W8A8 prefill norm+quant, decode GEMV)."""
+    m, hv, v = x.shape
+    k = hv * v
+    key = rdna_rot.key_for(weight_i8, key)
+    if (
+        m >= _W8A8_PREFILL_MIN
+        and _W8A8_PREFILL_EN
+        and _w8a8_op_available()
+        and not _w8a8_excluded(key)
+        and not calib.capture()
+        and x.dtype == torch.float16
+        and z.dtype == torch.float16
+        and norm_weight.dtype == torch.float16
+        and v == 128
+        and k % 64 == 0
+        and weight_i8.dtype == torch.int8
+        and z.stride(2) == 1
+        and z.stride(1) == v
+        and hasattr(torch.ops._rocm_C, "gdn_gated_rms_norm_quant_rdna2")
+    ):
+        from vllm import _custom_ops as ops
+
+        x_c = x.contiguous()
+        asym = _W8A8_ASYM and colsum is not None
+        z_shift = calib.shift_for(key, weight_i8.device)
+        b = calib.bias_for(key, weight_i8, scale, bias, torch.float16)
+        y_i8, y_sc, y_base = ops.gdn_gated_rms_norm_quant_rdna2(
+            x_c, z, norm_weight, eps, act_is_sigmoid, asym, z_shift
+        )
+        return ops.gemm_w8a8_i8_prequant_rdna2(
+            y_i8,
+            y_sc,
+            y_base,
+            weight_i8,
+            scale,
+            b,
+            w_colsum=colsum,
+            asym=asym,
+        )
+
+    x_c = x.contiguous()
+    norm_out = torch.empty_like(x_c)
+    z_arg = (
+        z
+        if (z.dim() == 3 and z.stride(2) == 1 and z.stride(1) == v)
+        else z.reshape(-1, v).contiguous()
+    )
+    torch.ops._rocm_C.gated_rms_norm(
+        norm_out.view(-1, v),
+        x_c.view(-1, v),
+        z_arg,
+        norm_weight,
+        eps,
+        act_is_sigmoid,
+    )
+    return _rdna_dense_gemm(
+        norm_out.view(m, k), weight, weight_i8, scale, bias, colsum, key
+    )
+
+
+def _rdna_gdn_norm_out_proj_fake(
+    x,
+    z,
+    norm_weight,
+    eps,
+    act_is_sigmoid,
+    weight,
+    weight_i8,
+    scale,
+    bias,
+    colsum=None,
+    key="",
+):
+    return x.new_empty((x.shape[0], weight_i8.shape[0]))
+
+
+def _rdna_qsa_gate_o_proj(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    weight: torch.Tensor,
+    weight_i8: torch.Tensor,
+    scale: torch.Tensor,
+    bias: torch.Tensor | None,
+    colsum: torch.Tensor | None = None,
+    key: str = "",
+) -> torch.Tensor:
+    """Fused QSA output gate (x * sigmoid(gate)) + o_proj.
+
+    Prefill (M >= _W8A8_PREFILL_MIN) quantizes x * sigmoid(gate) directly into
+    int8 for gemm_w8a8_i8_prequant_rdna2; decode / W8A8-excluded / calibration
+    capture runs native HIP fp16 mul_sigmoid + _rdna_dense_gemm (zero Triton).
+    """
+    m, k = x.shape
+    key = rdna_rot.key_for(weight_i8, key)
+    if (
+        m >= _W8A8_PREFILL_MIN
+        and _W8A8_PREFILL_EN
+        and _w8a8_op_available()
+        and not _w8a8_excluded(key)
+        and not calib.capture()
+        and x.dtype == torch.float16
+        and gate.dtype == torch.float16
+        and k % 64 == 0
+        and weight_i8.dtype == torch.int8
+        and hasattr(torch.ops._rocm_C, "qsa_gate_mul_quant_rdna2")
+    ):
+        from vllm import _custom_ops as ops
+
+        x_c = x.contiguous()
+        g_c = gate.contiguous()
+        asym = _W8A8_ASYM and colsum is not None
+        z_shift = calib.shift_for(key, weight_i8.device)
+        b = calib.bias_for(key, weight_i8, scale, bias, torch.float16)
+        y_i8, y_sc, y_base = ops.qsa_gate_mul_quant_rdna2(x_c, g_c, asym, z_shift)
+        return ops.gemm_w8a8_i8_prequant_rdna2(
+            y_i8,
+            y_sc,
+            y_base,
+            weight_i8,
+            scale,
+            b,
+            w_colsum=colsum,
+            asym=asym,
+        )
+
+    if (
+        x.dtype == torch.float16
+        and gate.dtype == torch.float16
+        and k % 8 == 0
+        and hasattr(torch.ops, "_rocm_C")
+        and hasattr(torch.ops._rocm_C, "qsa_gate_mul_f16_rdna2")
+    ):
+        from vllm import _custom_ops as ops
+
+        gated = ops.qsa_gate_mul_f16_rdna2(x.contiguous(), gate.contiguous())
+    else:
+        gated = x * torch.sigmoid(gate)
+    return _rdna_dense_gemm(gated, weight, weight_i8, scale, bias, colsum, key)
+
+
+def _rdna_qsa_gate_o_proj_fake(
+    x,
+    gate,
+    weight,
+    weight_i8,
+    scale,
+    bias,
+    colsum=None,
+    key="",
+):
+    return x.new_empty((x.shape[0], weight_i8.shape[0]))
 
 
 # ---------------------------------------------------------------- hyper-connection mix
@@ -193,8 +478,20 @@ def _rdna_hc_mix(
     have to copy (and which it specializes on the trace-time stride of).
     """
     n = _ntok(xn)
+    _invalidate_prequant_cache(xn.device)
     down_key = rdna_rot.key_for(w_down_i8, down_key)
-    hc_max = _HC_I8_MAX if w_down_i8 is not None else _DECODE_MAX
+    use_hc_w8a16 = (
+        w_down_i8 is not None
+        and s_down is not None
+        and w_up_i8 is not None
+        and s_up is not None
+        and hasattr(torch.ops._rocm_C, "rdna_hc_mix_prefill_i8")
+    )
+    hc_max = (
+        _DECODE_MAX
+        if use_hc_w8a16
+        else (_HC_I8_MAX if w_down_i8 is not None else _DECODE_MAX)
+    )
     if 0 < n <= hc_max and xn.dtype == torch.float16 and xn.is_contiguous():
         from vllm import _custom_ops as ops
 
@@ -296,6 +593,41 @@ def _rdna_hc_mix(
             :, lora_rank : lora_rank + _hc_inj_cols(w_down_i8, lora_rank, hc_count)
         ]
         return block_input, inj.contiguous()
+
+    if (
+        use_hc_w8a16
+        and hc_count == 4
+        and xn.dtype == torch.float16
+        and xn.dim() == 2
+        and xn.is_contiguous()
+        and xn.data_ptr() % 16 == 0
+        and xn.size(-1) % (32 * hc_count) == 0
+        and lora_rank % 32 == 0
+        and w_down_i8 is not None
+        and s_down is not None
+        and w_up_i8 is not None
+        and s_up is not None
+        and w_down_i8.dtype == torch.int8
+        and w_up_i8.dtype == torch.int8
+        and w_down_i8.is_contiguous()
+        and w_up_i8.is_contiguous()
+        and w_down_i8.data_ptr() % 16 == 0
+        and w_up_i8.data_ptr() % 16 == 0
+        and w_down_i8.shape[1] == xn.shape[1]
+        and w_down_i8.shape[0] >= lora_rank
+        and w_down_i8.shape[0] % 4 == 0
+        and w_up_i8.shape[0] == xn.shape[1]
+        and w_up_i8.shape[1] == lora_rank
+        and s_down.dtype == torch.float16
+        and s_down.is_contiguous()
+        and s_up.dtype == torch.float16
+        and s_up.is_contiguous()
+    ):
+        from vllm import _custom_ops as ops
+
+        return ops.rdna_hc_mix_prefill_i8(
+            xn, w_down_i8, s_down, w_up_i8, s_up, lora_rank, hc_count
+        )
 
     # Both w_down and w_up can be live together (e.g. rdna_hc_mix_prefill),
     # so dequantize them into distinct scratch slots.
@@ -436,6 +768,52 @@ def _rdna_shared_expert(
 ) -> torch.Tensor:
     """Per-rank partial of sigmoid(w_gate.x) * down(silu(gate)*up); caller reduces."""
     n = _ntok(x)
+    use_se_w8a16 = (
+        w1_i8 is not None
+        and s1 is not None
+        and w2_i8 is not None
+        and s2 is not None
+        and hasattr(torch.ops._rocm_C, "rdna_se_gate_up_tile_i8")
+        and hasattr(torch.ops._rocm_C, "rdna_se_down_tile_i8")
+    )
+    if (
+        use_se_w8a16
+        and _DECODE_MAX < n <= _W8A16_TILE_MAX
+        and (n < _W8A8_PREFILL_MIN or not _W8A8_PREFILL_EN)
+        and x.dtype == torch.float16
+        and x.dim() == 2
+        and x.is_contiguous()
+        and x.data_ptr() % 16 == 0
+        and w1_i8 is not None
+        and s1 is not None
+        and w2_i8 is not None
+        and s2 is not None
+        and w1_i8.dtype == torch.int8
+        and w2_i8.dtype == torch.int8
+        and w1_i8.is_contiguous()
+        and w2_i8.is_contiguous()
+        and w1_i8.data_ptr() % 16 == 0
+        and w2_i8.data_ptr() % 16 == 0
+        and w1_i8.shape[0] % 32 == 0
+        and w1_i8.shape[0] // 32 + 1 <= 128
+        and w1_i8.shape[1] == x.size(1)
+        and w1_i8.shape[1] % 32 == 0
+        and w2_i8.shape[1] == w1_i8.shape[0] // 2
+        and w2_i8.shape[1] % 32 == 0
+        and w2_i8.shape[0] % 4 == 0
+        and s1.dtype == torch.float16
+        and s1.is_contiguous()
+        and s2.dtype == torch.float16
+        and s2.is_contiguous()
+        and w_gate.dtype == torch.float16
+        and w_gate.is_contiguous()
+        and w_gate.numel() == x.size(1)
+        and w_gate.data_ptr() % 16 == 0
+    ):
+        from vllm import _custom_ops as ops
+
+        act, gate = ops.rdna_se_gate_up_tile_i8(x, w1_i8, s1, w_gate)
+        return ops.rdna_se_down_tile_i8(act, w2_i8, s2, gate)
     se_max = _DECODE_I8_MAX if w1_i8 is not None else _SE_DECODE_MAX
     if (
         0 < n <= se_max
@@ -471,13 +849,61 @@ def _rdna_shared_expert(
         and s1 is not None
         and s2 is not None
         and _w8a8_prefill_ok(x, w1_i8)
-        and w2_i8.size(-1) % 64 == 0
+        and w2_i8.size(-1) % 32 == 0
         and not (_w8a8_excluded(gu_key) and _w8a8_excluded(down_key))
     ):
         from vllm import _custom_ops as ops
         from vllm.model_executor.layers.rdna_dense_int8 import weight_for_gemm
 
         x2 = x.reshape(-1, x.size(-1)).contiguous()
+        if (
+            not calib.capture()
+            and not _w8a8_excluded(gu_key)
+            and not _w8a8_excluded(down_key)
+            and w_gate.dtype == torch.float16
+            and w_gate.numel() == x2.size(-1)
+            and hasattr(torch.ops._rocm_C, "se_prefill_w8a8_rdna2")
+        ):
+            z1 = calib.shift_for(gu_key, w1_i8.device)
+            asym1 = _W8A8_ASYM and w1_colsum is not None
+            x_i8_out = x_sc_out = x_base_out = None
+            if z1 is None and x.is_contiguous() and x2.size(-1) == 2560:
+                m_se, k_se = x2.shape
+                x_i8_out = torch.empty((m_se, k_se), dtype=torch.int8, device=x2.device)
+                x_sc_out = torch.empty((m_se,), dtype=torch.float32, device=x2.device)
+                x_base_out = torch.empty((m_se,), dtype=torch.float32, device=x2.device)
+            out = ops.se_prefill_w8a8_rdna2(
+                x2,
+                w1_i8,
+                s1,
+                calib.bias_for(gu_key, w1_i8, s1, None, torch.float16),
+                w1_colsum if _W8A8_ASYM else None,
+                z1,
+                w2_i8,
+                s2,
+                calib.bias_for(down_key, w2_i8, s2, None, torch.float16),
+                w2_colsum if _W8A8_ASYM else None,
+                calib.shift_for(down_key, w2_i8.device),
+                w_gate.reshape(-1).contiguous(),
+                _W8A8_ASYM,
+                x_i8_out,
+                x_sc_out,
+                x_base_out,
+            )
+            if x_i8_out is not None:
+                _PREQUANT_CACHE[_prequant_key(x2.device)] = (
+                    x2,
+                    x2.data_ptr(),
+                    _tensor_version(x2),
+                    x2.shape[0],
+                    x2.shape[1],
+                    asym1,
+                    x_i8_out,
+                    x_sc_out,
+                    x_base_out,
+                    True,
+                )
+            return out.reshape(*x.shape[:-1], out.shape[-1])
         if not _w8a8_excluded(gu_key):
             calib.observe(gu_key, x2)
             gu = ops.gemm_w8a8_i8_rdna2(
@@ -506,6 +932,13 @@ def _rdna_shared_expert(
             )
         else:
             out = F.linear(act, weight_for_gemm(w2, w2_i8, s2))
+        if (
+            x2.size(-1) % 8 == 0
+            and w_gate.dtype == torch.float16
+            and hasattr(torch.ops._rocm_C, "se_gate_mul_f16_rdna2")
+        ):
+            ops.se_gate_mul_f16_rdna2(x2, w_gate.reshape(-1).contiguous(), out)
+            return out.reshape(*x.shape[:-1], out.shape[-1])
         out = out.reshape(*x.shape[:-1], out.shape[-1])
         return torch.sigmoid(F.linear(x, w_gate.reshape(1, -1))) * out
     from vllm.model_executor.layers.rdna_dense_int8 import weight_for_gemm
@@ -515,6 +948,22 @@ def _rdna_shared_expert(
     half = gu.shape[-1] // 2
     act = F.silu(gu[..., :half]) * gu[..., half:]
     out = F.linear(act, weight_for_gemm(w2, w2_i8, s2))
+    if (
+        _w8a8_op_available()
+        and x.dtype == torch.float16
+        and out.dtype == torch.float16
+        and w_gate.dtype == torch.float16
+        and x.size(-1) % 8 == 0
+        and out.size(-1) == x.size(-1)
+        and w_gate.numel() == x.size(-1)
+        and hasattr(torch.ops._rocm_C, "se_gate_mul_f16_rdna2")
+    ):
+        from vllm import _custom_ops as ops
+
+        x2 = x.reshape(-1, x.size(-1)).contiguous()
+        out2 = out.reshape(-1, out.size(-1)).contiguous()
+        ops.se_gate_mul_f16_rdna2(x2, w_gate.reshape(-1).contiguous(), out2)
+        return out2.reshape(*x.shape[:-1], out.shape[-1])
     return torch.sigmoid(F.linear(x, w_gate.reshape(1, -1))) * out
 
 
@@ -536,6 +985,235 @@ def _rdna_shared_expert_fake(
     return x.new_empty((*x.shape[:-1], n_out))
 
 
+_HC_COMBINE_QUANT_EN = os.environ.get("VLLM_RDNA_HC_COMBINE_QUANT", "1") != "0"
+_HC_QUANT_SCRATCH: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+
+
+def _get_hc_quant_scratch(
+    device: torch.device, m: int, dim: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if torch.cuda.is_current_stream_capturing():
+        return (
+            torch.empty((m, dim), dtype=torch.int8, device=device),
+            torch.empty((m,), dtype=torch.float32, device=device),
+            torch.empty((m,), dtype=torch.float32, device=device),
+        )
+    idx = device.index or 0
+    buf = _HC_QUANT_SCRATCH.get(idx)
+    if buf is None or buf[0].shape[0] < m or buf[0].shape[1] != dim:
+        y_i8 = torch.empty((m, dim), dtype=torch.int8, device=device)
+        y_sc = torch.empty((m,), dtype=torch.float32, device=device)
+        y_base = torch.empty((m,), dtype=torch.float32, device=device)
+        _HC_QUANT_SCRATCH[idx] = (y_i8, y_sc, y_base)
+        return y_i8, y_sc, y_base
+    return buf[0][:m], buf[1][:m], buf[2][:m]
+
+
+def _rdna_hc_combine_mix(
+    residual: torch.Tensor,
+    prev_block_output: torch.Tensor,
+    prev_injection: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+    w_down: torch.Tensor,
+    w_down_i8: torch.Tensor | None,
+    s_down: torch.Tensor | None,
+    w_up: torch.Tensor,
+    w_up_i8: torch.Tensor | None,
+    s_up: torch.Tensor | None,
+    lora_rank: int,
+    hc_count: int,
+    w_down_colsum: torch.Tensor | None = None,
+    w_up_colsum: torch.Tensor | None = None,
+    down_key: str = "",
+    up_key: str = "",
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    n = _ntok(residual)
+    _invalidate_prequant_cache(residual.device)
+    if (
+        _HC_COMBINE_QUANT_EN
+        and _HC_W8A8_DOWN_EN
+        and not calib.capture()
+        and w_down_i8 is not None
+        and s_down is not None
+        and _w8a8_op_available()
+        and hasattr(torch.ops._rocm_C, "hc_combine_norm_quant_rdna2")
+        and hasattr(torch.ops._rocm_C, "gemm_w8a8_i8_prequant_rdna2")
+        and residual.dtype == torch.float16
+        and residual.is_contiguous()
+        and prev_block_output.is_contiguous()
+        and prev_injection.dim() == 2
+        and prev_injection.stride(1) == 1
+        and norm_weight.is_contiguous()
+        and hc_count == 4
+        and residual.size(-1) == 10240
+        and n >= _W8A8_PREFILL_MIN
+        and w_down_i8.dtype == torch.int8
+    ):
+        from vllm import _custom_ops as ops
+
+        down_key = rdna_rot.key_for(w_down_i8, down_key)
+        asym_down = _W8A8_ASYM and w_down_colsum is not None
+        zd = calib.shift_for(down_key, w_down_i8.device)
+        bd = calib.bias_for(down_key, w_down_i8, s_down, None, torch.float16)
+
+        out = torch.empty_like(residual)
+        xn = torch.empty_like(residual)
+        y_i8, y_sc, y_base = _get_hc_quant_scratch(residual.device, n, 10240)
+        ops.hc_combine_norm_quant_rdna2(
+            residual,
+            prev_block_output,
+            prev_injection,
+            norm_weight,
+            zd,
+            out,
+            xn,
+            y_i8,
+            y_sc,
+            y_base,
+            hc_count,
+            eps,
+            asym_down,
+        )
+        inj_cols = _hc_inj_cols(w_down_i8, lora_rank, hc_count)
+        if (
+            _HC_W8A8_UP_EN
+            and w_up_i8 is not None
+            and s_up is not None
+            and hasattr(torch.ops._rocm_C, "rdna_hc_down_up_mix_prefill_i8")
+            and lora_rank % 64 == 0
+            and w_down_i8.shape[0] % 8 == 0
+            and w_up_i8.shape[1] == lora_rank
+            and w_up_i8.shape[0] == xn.shape[1]
+        ):
+            wu, su, cu, up_rot = rdna_rot.select(up_key, w_up_i8, s_up, w_up_colsum)
+            assert wu is not None and su is not None
+            inj = torch.empty(
+                (n, inj_cols), dtype=residual.dtype, device=residual.device
+            )
+            block_input = ops.rdna_hc_down_up_mix_prefill_i8(
+                y_i8,
+                y_sc,
+                y_base,
+                w_down_i8,
+                s_down,
+                bd,
+                w_down_colsum if asym_down else None,
+                asym_down,
+                wu,
+                su,
+                xn,
+                lora_rank,
+                hc_count,
+                w_up_colsum=cu,
+                asym_up=_HC_UP_ASYM and cu is not None,
+                up_shift=calib.shift_for(up_key, wu.device),
+                up_bias=calib.bias_for(up_key, wu, su, None, torch.float32, up_rot),
+                rot=up_rot,
+                inj_out=inj if inj_cols > 0 else None,
+            )
+            return out, block_input, inj
+        dai = ops.gemm_w8a8_i8_prequant_rdna2(
+            y_i8,
+            y_sc,
+            y_base,
+            w_down_i8,
+            s_down,
+            bd,
+            w_colsum=w_down_colsum,
+            asym=asym_down,
+        )
+        if (
+            _HC_W8A8_UP_EN
+            and w_up_i8 is not None
+            and s_up is not None
+            and hasattr(torch.ops._rocm_C, "rdna_hc_up_gate_mix_prefill_i8")
+            and lora_rank % 64 == 0
+            and w_up_i8.shape[1] == lora_rank
+            and w_up_i8.shape[0] == xn.shape[1]
+            and dai.stride(0) % 8 == 0
+        ):
+            wu, su, cu, up_rot = rdna_rot.select(up_key, w_up_i8, s_up, w_up_colsum)
+            assert wu is not None and su is not None
+            inj = torch.empty((n, inj_cols), dtype=dai.dtype, device=dai.device)
+            block_input = ops.rdna_hc_up_gate_mix_prefill_i8(
+                dai,
+                wu,
+                su,
+                xn,
+                lora_rank,
+                hc_count,
+                w_colsum=cu,
+                asym=_HC_UP_ASYM and cu is not None,
+                shift=calib.shift_for(up_key, wu.device),
+                bias=calib.bias_for(up_key, wu, su, None, torch.float32, up_rot),
+                rot=up_rot,
+                inj_out=inj,
+            )
+            return out, block_input, inj
+        else:
+            from vllm.model_executor.layers.rdna_dense_int8 import weight_for_gemm
+            from vllm.models.qwen4_exp.amd.ops.hc import hc_gate_mix, hc_silu
+
+            w_up_fp16 = weight_for_gemm(w_up, w_up_i8, s_up)
+            lora = hc_silu(dai[:, :lora_rank].contiguous(), hc_count)
+            gate = _linear_padded_m(lora, w_up_fp16)
+            block_input = hc_gate_mix(xn, gate, hc_count)
+            inj = dai[:, lora_rank : lora_rank + inj_cols].contiguous()
+            return out, block_input, inj
+
+    from vllm.models.qwen4_exp.amd.ops.hc import hc_combine_norm
+
+    out, xn = hc_combine_norm(
+        residual, prev_block_output, prev_injection, norm_weight, eps, hc_count
+    )
+    block_input, inj = _rdna_hc_mix(
+        xn,
+        w_down,
+        w_down_i8,
+        s_down,
+        w_up,
+        w_up_i8,
+        s_up,
+        lora_rank,
+        hc_count,
+        w_down_colsum,
+        w_up_colsum,
+        down_key,
+        up_key,
+    )
+    return out, block_input, inj
+
+
+def _rdna_hc_combine_mix_fake(
+    residual,
+    prev_block_output,
+    prev_injection,
+    norm_weight,
+    eps,
+    w_down,
+    w_down_i8,
+    s_down,
+    w_up,
+    w_up_i8,
+    s_up,
+    lora_rank,
+    hc_count,
+    w_down_colsum=None,
+    w_up_colsum=None,
+    down_key="",
+    up_key="",
+):
+    h = residual.shape[-1] // hc_count
+    wd = w_down_i8 if w_down_i8 is not None else w_down
+    n_inj = _hc_inj_cols(wd, lora_rank, hc_count)
+    return (
+        residual.new_empty(residual.shape),
+        residual.new_empty((*residual.shape[:-1], h)),
+        residual.new_empty((*residual.shape[:-1], n_inj)),
+    )
+
+
 direct_register_custom_op(
     op_name="rdna_dense_gemm",
     op_func=_rdna_dense_gemm,
@@ -549,8 +1227,26 @@ direct_register_custom_op(
     fake_impl=_rdna_hc_mix_fake,
 )
 direct_register_custom_op(
+    op_name="rdna_hc_combine_mix",
+    op_func=_rdna_hc_combine_mix,
+    mutates_args=[],
+    fake_impl=_rdna_hc_combine_mix_fake,
+)
+direct_register_custom_op(
     op_name="rdna_shared_expert",
     op_func=_rdna_shared_expert,
     mutates_args=[],
     fake_impl=_rdna_shared_expert_fake,
+)
+direct_register_custom_op(
+    op_name="rdna_gdn_norm_out_proj",
+    op_func=_rdna_gdn_norm_out_proj,
+    mutates_args=[],
+    fake_impl=_rdna_gdn_norm_out_proj_fake,
+)
+direct_register_custom_op(
+    op_name="rdna_qsa_gate_o_proj",
+    op_func=_rdna_qsa_gate_o_proj,
+    mutates_args=[],
+    fake_impl=_rdna_qsa_gate_o_proj_fake,
 )
