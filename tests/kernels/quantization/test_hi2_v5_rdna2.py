@@ -527,3 +527,175 @@ def test_hi2v5_int8row_embedding_and_ple_lookup(tmp_path):
     ).to(torch.float16)
     expected[-1].zero_()  # id=10 is outside rank partition [50, 150)
     torch.testing.assert_close(out, expected.to(device), atol=1e-3, rtol=1e-3)
+
+
+def test_hi2v5_cb4_i8_field_and_per_slice_stack_cpu():
+    q_pfx = "model.language_model.layers.0.self_attn.q_proj"
+    e_pfx = "model.language_model.layers.0.mlp.experts.gate_up"
+    cfg = HI2Config.from_config({"quant_method": "hi2", "format_version": "5.0"})
+    cfg.set_v5_checkpoint_tensor_names(
+        [
+            f"{q_pfx}.hi2v5_codes",
+            f"{q_pfx}.hi2v5_block_off",
+            f"{q_pfx}.hi2v5_block_nbits",
+            f"{q_pfx}.hi2v5_row_scale",
+            f"{q_pfx}.hi2v5_cb4_i8",
+            f"{e_pfx}.hi2v5_codes",
+            f"{e_pfx}.hi2v5_block_off",
+            f"{e_pfx}.hi2v5_block_nbits",
+            f"{e_pfx}.hi2v5_row_scale",
+            f"{e_pfx}.hi2v5_part_off",
+            f"{e_pfx}.hi2v5_cb4_i8",
+        ]
+    )
+    assert cfg._v5_modules is not None
+    assert "cb4_i8" in cfg._v5_modules[q_pfx]
+    assert "cb4_i8" in cfg._v5_modules[e_pfx]
+
+    # to_a8_blane_dense handles both cb4_i8 and cb4 identically
+    t_lin = _make_synthetic_linear_v5(
+        64, 128, [4], seed=5, with_col_scale=False, with_cb_tables=False
+    )
+    custom_cb4 = torch.tensor(
+        [-127, -104, -82, -64, -48, -34, -20, -7, 7, 20, 34, 48, 64, 82, 104, 127],
+        dtype=torch.int8,
+    )
+    a_cb4 = hv5.to_a8_blane_dense({**t_lin, "cb4": custom_cb4})
+    a_cb4_i8 = hv5.to_a8_blane_dense({**t_lin, "cb4_i8": custom_cb4})
+    assert torch.equal(a_cb4["cb4_i8"], a_cb4_i8["cb4_i8"])
+
+    # 2-D per-slice stacked cb4_i8 survives canonicalize -> slice -> pack
+    w13 = _make_synthetic_stack_v5(4, 2, 64, 128, [4], seed=6)
+    g = torch.Generator(device="cpu").manual_seed(17)
+    cb_2d = torch.randint(-120, 121, (8, 16), generator=g, dtype=torch.int8)
+    w13["cb4_i8"] = cb_2d
+    can = hv5.canonicalize_stack_v5(w13)
+    assert can["cb4"].shape == (8, 16)
+    sl, _, _ = hv5.slice_stack_v5(
+        can, "w13", parts=2, rows_per_part=64, k=128, lo=0, hi=64, experts=4
+    )
+    bufs = hv5.adapt_v5_stack_to_a8_buffers(sl, codebook="gauss_lm_i8")
+    assert bufs["cb4_i8"].shape == (8, 4)
+    # Distinct slices stay distinct after packing
+    assert not torch.equal(bufs["cb4_i8"][0], bufs["cb4_i8"][1])
+
+
+@pytest.mark.skipif(
+    not hi2v5_kernels_available(), reason="requires gfx1030 HI2 v5 HIP kernels"
+)
+def test_hi2v5_dense_cb4_i8_gpu_parity():
+    device = torch.device("cuda:0")
+    t_lin = _make_synthetic_linear_v5(
+        128, 256, [4, 4], seed=33, with_col_scale=True, with_cb_tables=False
+    )
+    custom_cb4 = torch.tensor(
+        [-127, -108, -86, -68, -50, -35, -21, -8, 8, 21, 35, 50, 68, 86, 108, 127],
+        dtype=torch.int8,
+    )
+    t_with_i8 = {**t_lin, "cb4_i8": custom_cb4}
+
+    lin = object.__new__(torch.nn.Module)
+    torch.nn.Module.__init__(lin)
+    lin.tp_rank = 0
+    lin.tp_size = 1
+    lin.output_size = 128
+    lin.output_size_per_partition = 128
+    method = HI2V5LinearMethod(optional_fields={"col_scale", "cb4_i8"}, rot_in=128)
+    method.create_weights(lin, 256, [128], 256, 128, torch.float16)
+    lin.to(device)
+    for k, v in t_with_i8.items():
+        getattr(lin, f"hi2v5_{k}").weight_loader(getattr(lin, f"hi2v5_{k}"), v)
+    method.process_weights_after_loading(lin)
+
+    x = torch.randn((5, 256), dtype=torch.float16, device=device)
+    out = method.apply(lin, x)
+    ref = hv5.reference_linear_v5(x.cpu(), t_with_i8, rot_in=128).to(device)
+    cos = F.cosine_similarity(out.float().reshape(-1), ref.float().reshape(-1), dim=0)
+    assert float(cos) > 0.9995
+    torch.testing.assert_close(out, ref, atol=3e-2, rtol=2e-2)
+
+
+@pytest.mark.skipif(
+    not hi2v5_moe_kernels_available(), reason="requires gfx1030 HI2 A8 MoE HIP kernels"
+)
+def test_hi2v5_moe_per_slice_cb4_i8_gpu_parity():
+    device = torch.device("cuda:0")
+    g = torch.Generator(device="cpu").manual_seed(81)
+    num_experts, top_k, hidden, inter = 6, 2, 256, 128
+    w13 = _make_synthetic_stack_v5(num_experts, 2, inter, hidden, [4], seed=40)
+    w2 = _make_synthetic_stack_v5(
+        num_experts, 1, hidden, inter, [4], seed=41, with_col_scale=True
+    )
+    w13["row_scale"] *= 0.05
+    w2["row_scale"] *= 0.05
+
+    base4 = hv5.codebook_i8_v5(4, "gauss_lm_i8", "cpu").to(torch.int32)
+    cb13 = (
+        (base4.unsqueeze(0) + torch.arange(num_experts * 2).unsqueeze(1) - 5)
+        .clamp(-127, 127)
+        .to(torch.int8)
+    )
+    cb2 = (
+        (base4.unsqueeze(0) + (torch.arange(num_experts) * 2).unsqueeze(1) - 4)
+        .clamp(-127, 127)
+        .to(torch.int8)
+    )
+    w13["cb4_i8"] = cb13
+    w2["cb4_i8"] = cb2
+
+    class _DummyRouted:
+        layer_name = "test.experts_cb_i8"
+        activation = "silu"
+        swiglu_limit = None
+
+    dummy_moe_cfg = SimpleNamespace(
+        moe_parallel_config=SimpleNamespace(use_ep=False),
+        tp_rank=0,
+        tp_size=1,
+        swiglu_limit=None,
+    )
+    method = HI2V5MoEMethod(dummy_moe_cfg, codebook="gauss_lm_i8", rot_in=128)
+    layer: Any = _DummyRouted()
+    layer._hi2v5_staging = {
+        "gate_up": {k: v.clone() for k, v in w13.items()},
+        "down": {k: v.clone() for k, v in w2.items()},
+    }
+    layer._hi2v5_weights = {}
+    layer._hi2v5_col_off = {}
+    layer._hi2v5_act_offset = {}
+    layer._hi2v5_k = {}
+    layer._hi2v5_max_tiles64 = {}
+    layer._hi2v5_max_tiles128 = {}
+    layer._hi2v5_max_tiles512 = {}
+    layer._hi2v5_hidden_size = hidden
+    layer._hi2v5_inter_per_part = inter
+    layer._hi2v5_num_experts = num_experts
+    layer._hi2v5_processed = False
+    layer.w13_weight = torch.empty(1, device=device)
+    layer.register_buffer = lambda name, tensor, persistent=False: setattr(
+        layer, name, tensor
+    )
+
+    method.process_weights_after_loading(layer)
+
+    x = torch.randn((8, hidden), generator=g, dtype=torch.float16).to(device)
+    topk_ids = torch.randint(
+        0, num_experts, (8, top_k), generator=g, dtype=torch.int32
+    ).to(device)
+    topk_w = torch.softmax(torch.randn((8, top_k), generator=g), dim=-1).to(
+        device=device, dtype=torch.float32
+    )
+
+    out = method.apply(layer, x, topk_w, topk_ids, None, None)
+    ref = hv5.reference_moe_v5(
+        x.cpu(),
+        w13,
+        w2,
+        topk_w.cpu(),
+        topk_ids.cpu(),
+        codebook="gauss_lm_i8",
+        rot_in=128,
+    ).to(device)
+    cos = F.cosine_similarity(out.float().reshape(-1), ref.float().reshape(-1), dim=0)
+    assert float(cos) > 0.9995
+    torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)

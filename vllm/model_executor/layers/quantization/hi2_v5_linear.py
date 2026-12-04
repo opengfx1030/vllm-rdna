@@ -54,9 +54,9 @@ def _canonicalize_linear_v5(
             buffers["col_scale"].reshape(-1).to(torch.float16).contiguous()
         )
     for nb in hv5.QUANT_NBITS_V5:
-        key = f"cb{nb}"
-        if buffers.get(key) is not None and buffers[key].numel() > 0:
-            out[key] = buffers[key].reshape(1 << nb).to(torch.int8).contiguous()
+        cb = hv5._get_cb(buffers, nb)
+        if cb is not None:
+            out[f"cb{nb}"] = cb.reshape(1 << nb).to(torch.int8).contiguous()
     return out
 
 

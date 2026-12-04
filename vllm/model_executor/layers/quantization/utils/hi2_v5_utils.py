@@ -93,13 +93,22 @@ _GAUSS_LM_I8: dict[int, tuple[int, ...]] = {
 _UNIFORM_DELTA = {2: 0.9957, 3: 0.5860, 4: 0.3352}
 
 FIELDS_V5 = ("codes", "block_off", "block_nbits", "row_scale")
-OPTIONAL_FIELDS_V5 = ("col_scale", "cb2", "cb3", "cb4")
+OPTIONAL_FIELDS_V5 = ("col_scale", "cb2", "cb3", "cb4", "cb2_i8", "cb3_i8", "cb4_i8")
 STACK_FIELDS_V5 = FIELDS_V5 + OPTIONAL_FIELDS_V5 + ("part_off",)
 
 STACK_GROUPS_V5: dict[str, tuple[str, int]] = {
     "gate_up": ("w13", 2),
     "down": ("w2", 1),
 }
+
+
+def _get_cb(t: dict[str, Any], nb: int) -> torch.Tensor | None:
+    """Return optional int8 codebook for bit width ``nb`` (``cb{nb}_i8``/``cb{nb}``)."""
+    for key in (f"cb{nb}_i8", f"cb{nb}"):
+        val = t.get(key)
+        if val is not None and val.numel() > 0:
+            return val
+    return None
 
 
 def row_words_v5(k: int, nbits: int) -> int:
@@ -359,9 +368,9 @@ def slice_linear_v5(
     if t.get("col_scale") is not None and t["col_scale"].numel() > 0:
         out["col_scale"] = t["col_scale"][c0:c1].contiguous()
     for nb in QUANT_NBITS_V5:
-        key = f"cb{nb}"
-        if t.get(key) is not None:
-            out[key] = t[key].contiguous()
+        cb = _get_cb(t, nb)
+        if cb is not None:
+            out[f"cb{nb}"] = cb.contiguous()
     return out
 
 
@@ -377,9 +386,13 @@ def canonicalize_stack_v5(t: dict[str, Any]) -> dict[str, torch.Tensor]:
         cs = t["col_scale"]
         out["col_scale"] = cs.reshape(cs.shape[0], -1).to(torch.float16).contiguous()
     for nb in QUANT_NBITS_V5:
-        key = f"cb{nb}"
-        if t.get(key) is not None:
-            out[key] = t[key].reshape(1 << nb).to(torch.int8).contiguous()
+        cb = _get_cb(t, nb)
+        if cb is not None:
+            n_lvl = 1 << nb
+            if cb.ndim == 2:
+                out[f"cb{nb}"] = cb.reshape(-1, n_lvl).to(torch.int8).contiguous()
+            else:
+                out[f"cb{nb}"] = cb.reshape(n_lvl).to(torch.int8).contiguous()
     return out
 
 
@@ -456,8 +469,9 @@ def slice_stack_v5(
         if t.get("col_scale") is not None:
             out["col_scale"] = t["col_scale"].contiguous()
         for nb in QUANT_NBITS_V5:
-            if t.get(f"cb{nb}") is not None:
-                out[f"cb{nb}"] = t[f"cb{nb}"].contiguous()
+            cb = _get_cb(t, nb)
+            if cb is not None:
+                out[f"cb{nb}"] = cb.contiguous()
         return out, 0, 0
 
     if stage != "w2":
@@ -496,8 +510,9 @@ def slice_stack_v5(
     if t.get("col_scale") is not None:
         out["col_scale"] = t["col_scale"][:, tile_lo:tile_hi].contiguous()
     for nb in QUANT_NBITS_V5:
-        if t.get(f"cb{nb}") is not None:
-            out[f"cb{nb}"] = t[f"cb{nb}"].contiguous()
+        cb = _get_cb(t, nb)
+        if cb is not None:
+            out[f"cb{nb}"] = cb.contiguous()
     return out, col_off, act_offset
 
 
@@ -509,34 +524,45 @@ def pack_codebooks_i8_v5(
     *,
     codebook: str = "gauss_lm_i8",
 ) -> dict[str, torch.Tensor]:
-    """Pack ``int8`` codebooks into 32-bit words for ``sdot4``/``v_perm_b32``."""
+    """Pack ``int8`` codebooks into 32-bit words for ``sdot4``/``v_perm_b32``.
+
+    Supports 1-D ``(2**nb,)`` codebooks (returning ``(words,)``) as well as 2-D
+    per-slice ``(S, 2**nb)`` stacked codebooks (returning ``(S,)`` for 2-bit or
+    ``(S, words)`` for 3/4-bit).
+    """
     raw = {2: cb2, 3: cb3, 4: cb4}
     out: dict[str, torch.Tensor] = {}
+    perm3 = torch.tensor([4, 5, 6, 7, 3, 2, 1, 0], device=device)
     for nb in QUANT_NBITS_V5:
         n_lvl = 1 << nb
         src = raw[nb]
+        if src is not None and src.ndim == 2:
+            s_cnt = int(src.shape[0])
+            tab = src.to(device=device, dtype=torch.int8).reshape(s_cnt, n_lvl)
+            if nb == 3:
+                tab = tab[:, perm3]
+            bytes_u8 = tab.contiguous().view(torch.uint8).reshape(s_cnt, n_lvl // 4, 4)
+            words = _pack_bytes_le_i32(bytes_u8)
+            out[f"cb{nb}_i8"] = (
+                words.reshape(s_cnt).contiguous()
+                if nb == 2
+                else words.reshape(s_cnt, n_lvl // 4).contiguous()
+            )
+            continue
+
         tab = (
             codebook_i8_v5(nb, kind=codebook, device=device)
             if (src is None or src.numel() == 0)
             else src.to(device=device, dtype=torch.int8).reshape(n_lvl)
         )
         bytes_u8 = (
-            (
-                tab[torch.tensor([4, 5, 6, 7, 3, 2, 1, 0], device=device)]
-                if nb == 3
-                else tab
-            )
+            (tab[perm3] if nb == 3 else tab)
             .contiguous()
             .view(torch.uint8)
             .reshape(n_lvl // 4, 4)
         )
         words = _pack_bytes_le_i32(bytes_u8)
-        if nb == 2:
-            out["cb2_i8"] = words.reshape(1).contiguous()
-        elif nb == 3:
-            out["cb3_i8"] = words.reshape(2).contiguous()
-        else:
-            out["cb4_i8"] = words.reshape(4).contiguous()
+        out[f"cb{nb}_i8"] = words.reshape(n_lvl // 4).contiguous()
     return out
 
 
@@ -552,7 +578,7 @@ def to_a8_blane_dense(
     bn = t["block_nbits"].reshape(-1).to(device=dev, dtype=torch.uint8).contiguous()
     rs = t["row_scale"].reshape(-1).to(device=dev, dtype=torch.float32).contiguous()
     cbs = pack_codebooks_i8_v5(
-        t.get("cb2"), t.get("cb3"), t.get("cb4"), dev, codebook=codebook
+        _get_cb(t, 2), _get_cb(t, 3), _get_cb(t, 4), dev, codebook=codebook
     )
     out = {
         "codes": codes,
@@ -696,8 +722,29 @@ def adapt_v5_stack_to_a8_buffers(
                 m2 = torch.cat(rows_2, dim=0)
                 kcodes_i8[b2:b3].view(nw2, c2_p)[:, :c2].copy_(m2.transpose(0, 1))
 
+    for nb in QUANT_NBITS_V5:
+        cb = _get_cb(t, nb)
+        if cb is not None and cb.ndim == 2 and cb.shape[0] != total_slices:
+            raise ValueError(
+                f"hi2v5 stack: cb{nb} slice count {cb.shape[0]} != {total_slices}"
+            )
     cbs = pack_codebooks_i8_v5(
-        t.get("cb2"), t.get("cb3"), t.get("cb4"), dev, codebook=codebook
+        _get_cb(t, 2), _get_cb(t, 3), _get_cb(t, 4), dev, codebook=codebook
+    )
+    cb2_i8 = (
+        cbs["cb2_i8"].contiguous()
+        if cbs["cb2_i8"].numel() == total_slices
+        else cbs["cb2_i8"].reshape(1).expand(total_slices).contiguous()
+    )
+    cb3_i8 = (
+        cbs["cb3_i8"].contiguous()
+        if cbs["cb3_i8"].ndim == 2
+        else cbs["cb3_i8"].unsqueeze(0).expand(total_slices, 2).contiguous()
+    )
+    cb4_i8 = (
+        cbs["cb4_i8"].contiguous()
+        if cbs["cb4_i8"].ndim == 2
+        else cbs["cb4_i8"].unsqueeze(0).expand(total_slices, 4).contiguous()
     )
     out = {
         "kcodes_i8": kcodes_i8.contiguous(),
@@ -706,9 +753,9 @@ def adapt_v5_stack_to_a8_buffers(
         "part_off": t["part_off"].to(device=dev, dtype=torch.int32).contiguous(),
         "row_id": row_id,
         "width_off": width_off,
-        "cb2_i8": cbs["cb2_i8"].expand(total_slices).contiguous(),
-        "cb3_i8": cbs["cb3_i8"].unsqueeze(0).expand(total_slices, 2).contiguous(),
-        "cb4_i8": cbs["cb4_i8"].unsqueeze(0).expand(total_slices, 4).contiguous(),
+        "cb2_i8": cb2_i8,
+        "cb3_i8": cb3_i8,
+        "cb4_i8": cb4_i8,
     }
     if t.get("col_scale") is not None:
         out["col_scale"] = (
@@ -734,8 +781,8 @@ def dequantize_linear_v5(
     w_rot = torch.empty((r, k), dtype=torch.float32, device=dev)
     cb_cache = {
         nb: codebook_i8_v5(nb, codebook, dev).float()
-        if t.get(f"cb{nb}") is None
-        else t[f"cb{nb}"].to(dev, dtype=torch.float32)
+        if (cb := _get_cb(t, nb)) is None
+        else cb.to(dev, dtype=torch.float32)
         for nb in QUANT_NBITS_V5
     }
     for g, nb in enumerate(bn):
@@ -802,6 +849,14 @@ def reference_moe_v5(
     b_p13 = math.ceil(inter / ROW_GROUP_V5)
     b_p2 = math.ceil(hidden / ROW_GROUP_V5)
 
+    def _slice_cb(stack: dict[str, torch.Tensor], slice_idx: int) -> dict[str, Any]:
+        out_cb: dict[str, Any] = {}
+        for nb in QUANT_NBITS_V5:
+            cb = _get_cb(stack, nb)
+            if cb is not None:
+                out_cb[f"cb{nb}"] = cb[slice_idx] if cb.ndim == 2 else cb
+        return out_cb
+
     for e in range(num_experts):
         hits = (topk_ids == e).nonzero(as_tuple=False)
         if hits.numel() == 0:
@@ -811,17 +866,29 @@ def reference_moe_v5(
         weights_e = topk_weights[t_idx, k_idx].float().unsqueeze(-1)
         # w13 slice (2 parts: gate, up)
         g_s = 2 * e * b_p13
+        g_m = g_s + b_p13
         g_e = 2 * (e + 1) * b_p13
-        t13 = {
+        t1 = {
             "codes": w13_stack["codes"],
-            "block_off": bo13[g_s : g_e + 1],
-            "block_nbits": bn13[g_s:g_e],
-            "row_scale": w13_stack["row_scale"][po13[2 * e] : po13[2 * e + 2]],
-            "cb2": w13_stack.get("cb2"),
-            "cb3": w13_stack.get("cb3"),
-            "cb4": w13_stack.get("cb4"),
+            "block_off": bo13[g_s : g_m + 1],
+            "block_nbits": bn13[g_s:g_m],
+            "row_scale": w13_stack["row_scale"][po13[2 * e] : po13[2 * e + 1]],
+            **_slice_cb(w13_stack, 2 * e),
         }
-        w13 = dequantize_linear_v5(t13, codebook=codebook, r_override=2 * inter)
+        t3 = {
+            "codes": w13_stack["codes"],
+            "block_off": bo13[g_m : g_e + 1],
+            "block_nbits": bn13[g_m:g_e],
+            "row_scale": w13_stack["row_scale"][po13[2 * e + 1] : po13[2 * e + 2]],
+            **_slice_cb(w13_stack, 2 * e + 1),
+        }
+        w13 = torch.cat(
+            [
+                dequantize_linear_v5(t1, codebook=codebook, r_override=inter),
+                dequantize_linear_v5(t3, codebook=codebook, r_override=inter),
+            ],
+            dim=0,
+        )
         x_e = rot_activation_1d_v5(x[t_idx], None, rot_in=rot_in)
         if act_mode == "a8_pertok":
             xq, xsc = quantize_activation_a8_pertok(x_e)
@@ -837,9 +904,7 @@ def reference_moe_v5(
             "block_nbits": bn2[g2_s:g2_e],
             "row_scale": w2_stack["row_scale"][po2[e] : po2[e + 1]],
             "col_scale": cs2,
-            "cb2": w2_stack.get("cb2"),
-            "cb3": w2_stack.get("cb3"),
-            "cb4": w2_stack.get("cb4"),
+            **_slice_cb(w2_stack, e),
         }
         w2 = dequantize_linear_v5(t2, codebook=codebook, r_override=hidden)
         a2 = rot_activation_1d_v5(inter_act, cs2, rot_in=rot_in)
