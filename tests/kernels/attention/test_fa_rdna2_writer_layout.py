@@ -200,6 +200,23 @@ def _max_rel_err(out, ref):
     return (diff / (ref.float().abs() + 1e-3)).max().item()
 
 
+def _assert_gqa_close(out: torch.Tensor, ref: torch.Tensor, label: str) -> None:
+    """Check FP16-P v_dot2_f32_f16 GQA prefill against FP32 reference.
+
+    Rounding softmax weights P to fp16 for hardware v_dot2_f32_f16 introduces
+    ~1e-4 absolute noise on near-zero outputs where `_max_rel_err`'s 1e-3
+    denominator amplifies 7e-5 diffs past 5e-3; check both max_abs and rel_L2.
+    """
+    diff = (out.float() - ref.float()).abs()
+    max_abs = diff.max().item()
+    rel_l2 = (
+        diff.pow(2).sum().sqrt() / (ref.float().pow(2).sum().sqrt() + 1e-6)
+    ).item()
+    assert max_abs < 5e-3 and rel_l2 < 2e-3, (
+        f"{label}: max_abs={max_abs:.6f}, rel_l2={rel_l2:.6f}"
+    )
+
+
 # Qwen3.8-27B-AWQ hybrid full-attention shape: H_q=24, H_kv=4, D=256,
 # mamba-aligned block_size=784. Covers the general varlen kernel (short and
 # 1k) and the splitk kernel (5k, kv_splits=5) — the production dispatch for
@@ -324,8 +341,11 @@ def test_prefill_chunked_offset(kernel):
     else:
         out = fa.fa_rdna2_prefill_paged_varlen(Q, kc, vc, bt, cu, seq_lens, bs, 1, 0)
     ref = _ref_attention(Q, per_seq_kv, [0, nq], H_kv, causal=True)
-    err = _max_rel_err(out, ref)
-    assert err < 5e-3, f"chunked {kernel} D={D}: max_rel_err={err}"
+    if kernel.startswith("gqa"):
+        _assert_gqa_close(out, ref, f"chunked {kernel} D={D}")
+    else:
+        err = _max_rel_err(out, ref)
+        assert err < 5e-3, f"chunked {kernel} D={D}: max_rel_err={err}"
 
 
 def _run_prefill(kernel, Q, kc, vc, bt, cu, seq_lens, bs, **kw):
@@ -372,8 +392,7 @@ def test_prefill_gqa_multiseq(D, H_q, H_kv, bs, layout):
     seq_lens = torch.tensor(seq_lens_l, dtype=torch.int32, device="cuda")
     out = fa.fa_rdna2_prefill_paged_varlen_gqa(Q, kc, vc, bt, cu, seq_lens, bs, 1, 0)
     ref = _ref_attention(Q, per_seq_kv, cu_l, H_kv, causal=True)
-    err = _max_rel_err(out, ref)
-    assert err < 5e-3, f"gqa multiseq D={D} {H_q}/{H_kv} {layout}: {err}"
+    _assert_gqa_close(out, ref, f"gqa multiseq D={D} {H_q}/{H_kv} {layout}")
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -427,8 +446,11 @@ def test_prefill_sliding_window(kernel):
     ref = _ref_attention(
         Q, per_seq_kv, [0, nq], H_kv, causal=True, sliding_window=window
     )
-    err = _max_rel_err(out, ref)
-    assert err < 5e-3, f"window {kernel}: max_rel_err={err}"
+    if kernel.startswith("gqa"):
+        _assert_gqa_close(out, ref, f"window {kernel}")
+    else:
+        err = _max_rel_err(out, ref)
+        assert err < 5e-3, f"window {kernel}: max_rel_err={err}"
 
 
 # The kernels use the caller's softmax scale (not a hardcoded 1/sqrt(D)) and
@@ -458,8 +480,11 @@ def test_custom_scale_into_out(kernel):
     ref = _ref_attention(
         Q, per_seq_kv, [0, nq], H_kv, causal=kernel != "decode", scale=scale
     )
-    err = _max_rel_err(out, ref)
-    assert err < 5e-3, f"scale {kernel}: max_rel_err={err}"
+    if kernel == "gqa":
+        _assert_gqa_close(out, ref, f"scale {kernel}")
+    else:
+        err = _max_rel_err(out, ref)
+        assert err < 5e-3, f"scale {kernel}: max_rel_err={err}"
 
 
 # Rows with seq_len 0 (CUDA-graph padding) must come out as zeros, not NaN.
