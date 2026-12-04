@@ -13,7 +13,7 @@
 # that window; without it the whole run is traced. Analyse the tail with:
 #   python3 tools/rdna/prof/rocprof_gaps.py OUT/trace --window-ms 15000
 #
-# Env: OUT_ROOT (default ~/w4a8_runs/prof), VENV, MODEL, PLE_QUANT_DIR,
+# Env: OUT_ROOT (default ~/w4a8_runs/prof), VENV, MODEL, BENCH_TOKENIZER (bench client, default MODEL), PLE_QUANT_DIR,
 #      LOAD_S (60), CDEC (6), DEC_NUM (requests per decode bench, default CDEC; set it above CDEC so that CDEC requests
 #      stay in flight while the bench client restarts), INJ_GAP (10), INJECT (1; 0 = decode load only), SEED (777),
 #      TRACE_OPTS, PERIOD,
@@ -112,7 +112,7 @@ log "up after $(($(date +%s) - T0))s served=$SN"
 bench() { # name in out n conc
     "$V/bin/python" -m vllm.entrypoints.cli.main bench serve --backend openai \
         --endpoint /v1/completions --base-url "http://127.0.0.1:$PT" --model "$SN" \
-        --tokenizer "$M" --dataset-name random --random-input-len "$2" \
+        --tokenizer "${BENCH_TOKENIZER:-$M}" --dataset-name random --random-input-len "$2" \
         --random-output-len "$3" --num-prompts "$4" --max-concurrency "$5" \
         --ignore-eos --request-rate inf --seed "${SEED:-777}" --save-result \
         --result-dir "$O" --result-filename "$1.json" > "$O/$1.log" 2>&1
