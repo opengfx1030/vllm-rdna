@@ -354,6 +354,8 @@ def test_hi2v5_moe_forward_gpu_parity(tokens: int):
     w2 = _make_synthetic_stack_v5(
         num_experts, 1, hidden, inter, [4, 3], seed=31, with_col_scale=True
     )
+    w13["row_scale"] *= 0.05
+    w2["row_scale"] *= 0.05
 
     class _DummyRouted:
         layer_name = "test.experts"
@@ -409,8 +411,8 @@ def test_hi2v5_moe_forward_gpu_parity(tokens: int):
         rot_in=128,
     ).to(device)
     cos = F.cosine_similarity(out.float().reshape(-1), ref.float().reshape(-1), dim=0)
-    assert float(cos) > 0.995
-    torch.testing.assert_close(out, ref, atol=8e-2, rtol=4e-2)
+    assert float(cos) > 0.9995
+    torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU/ROCm device")

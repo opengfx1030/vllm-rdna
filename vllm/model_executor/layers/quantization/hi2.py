@@ -289,7 +289,7 @@ class HI2Config(QuantizationConfig):
             norm = _norm_name(base)
             if field in _V5_FIELDS:
                 modules.setdefault(norm, set()).add(field)
-            elif field in _V5_ROW_TABLE_FIELDS:
+            if field in _V5_ROW_TABLE_FIELDS:
                 row_tables.setdefault(norm, set()).add(field)
         self._v5_modules = modules
         self._v5_row_tables = row_tables
