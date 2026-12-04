@@ -50,8 +50,25 @@ constexpr int kMaxSeM = 32;  // shared expert: guarded MT = 16 / 24 / 32 above 8
 // striding K ----
 struct RowF16 {
   const half* w;
+  // Above K = 1024 the K walk starts at a row-dependent 32*4-chunk step (the
+  // gemv_f16_rdna2 stagger): rows of a power-of-two K otherwise hit the same
+  // memory channels in lockstep. With one step the plain loop is faster.
+  int steps, rot;
   __device__ __forceinline__ RowF16(const void* base, int n, int K, const half*)
-      : w(reinterpret_cast<const half*>(base) + (size_t)n * K) {}
+      : w(reinterpret_cast<const half*>(base) + (size_t)n * K),
+        steps((K / 8 + 32 * 4 - 1) / (32 * 4)),
+        rot(n % steps) {}
+  template <class F>
+  __device__ __forceinline__ void walk(int K8, int lane, F&& step) const {
+    if (steps > 1) {
+      for (int s0 = 0; s0 < steps; s0++) {
+        const int sk = s0 + rot < steps ? s0 + rot : s0 + rot - steps;
+        step(sk * 32 * 4 + lane);
+      }
+    } else {
+      for (int i = lane; i < K8; i += 32 * 4) step(i);
+    }
+  }
   // GUARD: MT is a capacity and rows m >= M are skipped (wave-uniform), for
   // MTP verify batches with 8 < M <= MT.
   template <int MT, bool GUARD = false>
@@ -61,7 +78,7 @@ struct RowF16 {
     const int K8 = K / 8;
     const uint4* wr = reinterpret_cast<const uint4*>(w);
     const uint4* xr = reinterpret_cast<const uint4*>(x);
-    for (int i = lane; i < K8; i += 32 * 4) {
+    const auto step = [&](const int i) {
       uint4 wq[4];
 #pragma unroll
       for (int u = 0; u < 4; u++) {
@@ -87,7 +104,8 @@ struct RowF16 {
           }
         }
       }
-    }
+    };
+    walk(K8, lane, step);
   }
   // Two rows against the same activations: every x load feeds both. Each
   // accumulator sums its own row in the same order as dot().
@@ -100,7 +118,8 @@ struct RowF16 {
     const uint4* w0 = reinterpret_cast<const uint4*>(w);
     const uint4* w1 = reinterpret_cast<const uint4*>(o.w);
     const uint4* xr = reinterpret_cast<const uint4*>(x);
-    for (int i = lane; i < K8; i += 32 * 4) {
+    // both rows follow this row's stagger (they share the x loads)
+    const auto step = [&](const int i) {
       uint4 q0[4], q1[4];
 #pragma unroll
       for (int u = 0; u < 4; u++) {
@@ -133,7 +152,8 @@ struct RowF16 {
           }
         }
       }
-    }
+    };
+    walk(K8, lane, step);
   }
   __device__ __forceinline__ float scale() const { return 1.f; }
 };

@@ -215,14 +215,23 @@ void moe_skinny_int4_decode(const at::Tensor& input, const at::Tensor& w13,
 // fp16 skinny GEMM for gfx1030 decode (M <= 8 tokens): y[M,N] = x[M,K].w[N,K]^T
 // (+ bias). Wave-per-output-row, lanes stride K with 16-byte loads, 4-deep
 // unroll for memory-level parallelism, v_dot2_f32_f16 accumulate, wave32
-// shuffle reduce. Same design as the int4 MoE GEMV above. vLLM's own skinny
-// kernels (wvSplitK/LLMM1) are gated to gfx9/gfx11+ and their RDNA path
-// gives wrong results when built for gfx10, so every dense projection had
-// been falling to rocBLAS Tensile tiles at ~35% of bandwidth (T43).
+// shuffle reduce, row-staggered K walk above K = 1024. Same design as the int4
+// MoE GEMV above. vLLM's own skinny kernels (wvSplitK/LLMM1) are gated to
+// gfx9/gfx11+ and their RDNA path gives wrong results when built for gfx10, so
+// every dense projection had been falling to rocBLAS Tensile tiles at ~35% of
+// bandwidth (T43).
 // ---------------------------------------------------------------------------
 // MT is the row count; with GUARD it is a capacity and rows >= M are skipped
 // wave-uniformly (MTP verify batches, 8 < M <= 32).
-template <int WAVES, int MT, bool GUARD = false>
+typedef unsigned int gemv_u32x4 __attribute__((ext_vector_type(4)));
+
+// ST (K > 1024): each row starts its K walk at a different 32*4-chunk step,
+// with non-temporal weight loads. Rows of a power-of-two K otherwise hit the
+// same memory channels in lockstep: cold weights, 1.6-1.8x on K = 2048 and
+// 8192 projections, -15 % on the lm_head. With one step (K <= 1024) the
+// rotated loop only costs (+70 % at K = 256, M = 8), hence the flag. The order
+// depends on n only, so a row's sum does not depend on M.
+template <int WAVES, int MT, bool GUARD = false, bool ST = false>
 __global__ void __launch_bounds__(WAVES * 32)
     gemv_f16_rdna2_(const half* __restrict__ x, const half* __restrict__ w,
                     const half* __restrict__ bias, half* __restrict__ y,
@@ -237,12 +246,20 @@ __global__ void __launch_bounds__(WAVES * 32)
   float acc[MT];
 #pragma unroll
   for (int m = 0; m < MT; m++) acc[m] = 0.f;
-  for (int i = lane; i < K8; i += 32 * 4) {
+  const auto step = [&](const int i) {
     uint4 wq[4];
 #pragma unroll
     for (int u = 0; u < 4; u++) {
       const int idx = i + 32 * u;
-      wq[u] = (idx < K8) ? wrow[idx] : make_uint4(0, 0, 0, 0);
+      if (idx >= K8) {
+        wq[u] = make_uint4(0, 0, 0, 0);
+      } else if (ST) {
+        const gemv_u32x4 v = __builtin_nontemporal_load(
+            reinterpret_cast<const gemv_u32x4*>(wrow + idx));
+        wq[u] = make_uint4(v.x, v.y, v.z, v.w);
+      } else {
+        wq[u] = wrow[idx];
+      }
     }
 #pragma unroll
     for (int u = 0; u < 4; u++) {
@@ -263,6 +280,16 @@ __global__ void __launch_bounds__(WAVES * 32)
         }
       }
     }
+  };
+  if constexpr (ST) {
+    const int steps = (K8 + 32 * 4 - 1) / (32 * 4);
+    const int rot = n % steps;
+    for (int s0 = 0; s0 < steps; s0++) {
+      const int sk = s0 + rot < steps ? s0 + rot : s0 + rot - steps;
+      step(sk * 32 * 4 + lane);
+    }
+  } else {
+    for (int i = lane; i < K8; i += 32 * 4) step(i);
   }
 #pragma unroll
   for (int m = 0; m < MT; m++) {
@@ -283,23 +310,40 @@ template <int MT>
 static void gemv_f16_rdna2_guarded_launch(const half* x, const half* w,
                                           const half* bias, half* y, int N,
                                           int K, int M, cudaStream_t s) {
-  gemv_f16_rdna2_<8, MT, true>
-      <<<(N + 7) / 8, 256, 0, s>>>(x, w, bias, y, N, K, M);
+  if (K > 1024)
+    gemv_f16_rdna2_<8, MT, true, true>
+        <<<(N + 7) / 8, 256, 0, s>>>(x, w, bias, y, N, K, M);
+  else
+    gemv_f16_rdna2_<8, MT, true>
+        <<<(N + 7) / 8, 256, 0, s>>>(x, w, bias, y, N, K, M);
+}
+
+template <int MT, bool ST>
+static void gemv_f16_rdna2_launch_st(const half* x, const half* w,
+                                     const half* bias, half* y, int N, int K,
+                                     cudaStream_t s) {
+  // Fewer waves per block for small N so the grid still covers all CUs.
+  if (N >= 1152)
+    gemv_f16_rdna2_<8, MT, false, ST>
+        <<<(N + 7) / 8, 256, 0, s>>>(x, w, bias, y, N, K);
+  else if (N >= 576)
+    gemv_f16_rdna2_<4, MT, false, ST>
+        <<<(N + 3) / 4, 128, 0, s>>>(x, w, bias, y, N, K);
+  else if (N >= 288)
+    gemv_f16_rdna2_<2, MT, false, ST>
+        <<<(N + 1) / 2, 64, 0, s>>>(x, w, bias, y, N, K);
+  else
+    gemv_f16_rdna2_<1, MT, false, ST><<<N, 32, 0, s>>>(x, w, bias, y, N, K);
 }
 
 template <int MT>
 static void gemv_f16_rdna2_launch(const half* x, const half* w,
                                   const half* bias, half* y, int N, int K,
                                   cudaStream_t s) {
-  // Fewer waves per block for small N so the grid still covers all CUs.
-  if (N >= 1152)
-    gemv_f16_rdna2_<8, MT><<<(N + 7) / 8, 256, 0, s>>>(x, w, bias, y, N, K);
-  else if (N >= 576)
-    gemv_f16_rdna2_<4, MT><<<(N + 3) / 4, 128, 0, s>>>(x, w, bias, y, N, K);
-  else if (N >= 288)
-    gemv_f16_rdna2_<2, MT><<<(N + 1) / 2, 64, 0, s>>>(x, w, bias, y, N, K);
+  if (K > 1024)
+    gemv_f16_rdna2_launch_st<MT, true>(x, w, bias, y, N, K, s);
   else
-    gemv_f16_rdna2_<1, MT><<<N, 32, 0, s>>>(x, w, bias, y, N, K);
+    gemv_f16_rdna2_launch_st<MT, false>(x, w, bias, y, N, K, s);
 }
 
 at::Tensor gemv_f16_rdna2(const at::Tensor& x, const at::Tensor& w,
