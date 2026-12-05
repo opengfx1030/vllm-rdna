@@ -34,10 +34,12 @@ using u32x2 = unsigned int __attribute__((ext_vector_type(2)));
 using u32x4 = unsigned int __attribute__((ext_vector_type(4)));
 
 constexpr int BQ = 64;
-constexpr int BKV = 64;
+[[maybe_unused]] constexpr int BKV = 64;
 constexpr int THREADS = 128;
-constexpr int QP = 40;  // dwords per Q row in LDS (32 for D=64, 36 for D=72)
-constexpr int PP = 40;  // dwords per P row in LDS (32 used, bank-conflict pad)
+[[maybe_unused]] constexpr int QP =
+    40;  // dwords per Q row in LDS (32 for D=64, 36 for D=72)
+[[maybe_unused]] constexpr int PP =
+    40;  // dwords per P row in LDS (32 used, bank-conflict pad)
 constexpr float kLog2e = 1.4426950408889634f;
 
 __device__ __forceinline__ float dot2u(unsigned a, unsigned b, float c) {
