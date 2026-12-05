@@ -489,3 +489,111 @@ def test_rocm_unquantized_gemm_gfx10x_bf16_gemv_real_kernel(monkeypatch, rows):
     torch.testing.assert_close(
         out, torch.nn.functional.linear(x, weight), atol=5e-2, rtol=2e-2
     )
+
+
+def _on_gfx1030() -> bool:
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx1030
+
+    return on_gfx1030()
+
+
+@pytest.mark.skipif(not _on_gfx1030(), reason="gfx1030-only kernel test")
+@pytest.mark.parametrize(
+    "n, k", [(3072, 2048), (272, 8192), (8192, 256), (640, 2048), (2560, 160)]
+)
+@pytest.mark.parametrize("rows", [33, 64, 160, 512])
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_rdna_hip_prefill_gemm_matches_reference(monkeypatch, n, k, rows, with_bias):
+    monkeypatch.setattr(utils, "_RDNA_HIP_PREFILL_GEMM", True)
+    g = torch.Generator(device="cuda").manual_seed(0)
+    x = torch.randn(rows, k, dtype=torch.half, device="cuda", generator=g)
+    w = torch.randn(n, k, dtype=torch.half, device="cuda", generator=g) * 0.02
+    b = torch.randn(n, dtype=torch.half, device="cuda", generator=g)
+    bias = b if with_bias else None
+    out = utils.rocm_unquantized_gemm_impl(x, w, bias)
+    ref = x.float() @ w.float().t() + (b.float() if with_bias else 0)
+    torch.testing.assert_close(out.float(), ref, atol=2e-2, rtol=1e-2)
+
+
+@pytest.mark.skipif(not _on_gfx1030(), reason="gfx1030-only kernel test")
+@pytest.mark.parametrize("n, k", [(3072, 2048), (2048, 1024), (8192, 256), (2560, 160)])
+def test_rdna_hip_prefill_gemm_rows_do_not_depend_on_batch(monkeypatch, n, k):
+    """A token's row is bit-equal whether its prefill batch holds 33 or 512
+    rows (each size picks a different tile design)."""
+    monkeypatch.setattr(utils, "_RDNA_HIP_PREFILL_GEMM", True)
+    g = torch.Generator(device="cuda").manual_seed(1)
+    x = torch.randn(512, k, dtype=torch.half, device="cuda", generator=g)
+    w = torch.randn(n, k, dtype=torch.half, device="cuda", generator=g) * 0.02
+    full = utils.rocm_unquantized_gemm_impl(x, w, None)
+    for rows in (33, 64, 160):
+        assert torch.equal(
+            utils.rocm_unquantized_gemm_impl(x[:rows], w, None), full[:rows]
+        )
+
+
+@pytest.mark.skipif(not _on_gfx1030(), reason="gfx1030-only kernel test")
+def test_rdna_hip_prefill_gemm_leaves_verify_rows_to_decode_kernels(monkeypatch):
+    """MTP verify batches (<= 32 rows) skip the dense kernel, except on the LM
+    head, whose 17-32 row tile beats rocBLAS."""
+    monkeypatch.setattr(utils, "_RDNA_HIP_PREFILL_GEMM", True)
+    calls: list[int] = []
+    real = utils._rdna_hip_prefill_gemm
+
+    def spy(x, weight, bias):
+        calls.append(weight.shape[0])
+        return real(x, weight, bias)
+
+    monkeypatch.setattr(utils, "_rdna_hip_prefill_gemm", spy)
+    x = torch.randn(24, 2048, dtype=torch.half, device="cuda")
+    utils.rocm_unquantized_gemm_impl(
+        x, torch.randn(3072, 2048, dtype=torch.half, device="cuda"), None
+    )
+    assert calls == []
+    head = torch.randn(16384, 2048, dtype=torch.half, device="cuda") * 0.02
+    out = utils.rocm_unquantized_gemm_impl(x, head, None, max_gemv_rows=16)
+    assert calls == [16384]
+    torch.testing.assert_close(
+        out.float(), x.float() @ head.float().t(), atol=2e-2, rtol=1e-2
+    )
+
+
+@pytest.mark.skipif(not _on_gfx1030(), reason="gfx1030-only kernel test")
+def test_smallm_runs_before_a_raised_gemv_cap(monkeypatch):
+    monkeypatch.setattr(utils, "_RDNA_HIP_PREFILL_GEMM", True)
+    monkeypatch.setattr(utils, "_RDNA_SMALLM_MAX_BYTES", 4 << 20)
+    smallm = MagicMock(side_effect=utils.ops.rdna_gemm_smallm)
+    gemv = MagicMock(side_effect=utils.ops.gemv_f16_rdna2)
+    monkeypatch.setattr(utils.ops, "rdna_gemm_smallm", smallm)
+    monkeypatch.setattr(utils.ops, "gemv_f16_rdna2", gemv)
+    x = torch.randn(24, 2048, dtype=torch.half, device="cuda")
+    w = torch.randn(256, 2048, dtype=torch.half, device="cuda") * 0.02
+    out = utils.rocm_unquantized_gemm_impl(x, w, None, max_gemv_rows=24)
+    smallm.assert_called_once()
+    gemv.assert_not_called()
+    torch.testing.assert_close(
+        out.float(), x.float() @ w.float().t(), atol=2e-2, rtol=1e-2
+    )
+
+
+@pytest.mark.skipif(not _on_gfx1030(), reason="gfx1030-only kernel test")
+@pytest.mark.parametrize("n, k", [(3072, 2048), (256, 2048), (2048, 128)])
+@pytest.mark.parametrize("rows", [9, 24, 160])
+def test_rdna_dense_gemm_designs_give_the_same_bits(n, k, rows):
+    """Every tile design sums k in one order: the picker may choose by speed."""
+    op = torch.ops._rocm_C.rdna_hint_flex_dense_gemm_rdna2
+    g = torch.Generator(device="cuda").manual_seed(2)
+    x = torch.randn(rows, k, dtype=torch.half, device="cuda", generator=g)
+    w = torch.randn(n, k, dtype=torch.half, device="cuda", generator=g) * 0.02
+    ref = torch.empty(rows, n, dtype=torch.half, device="cuda")
+    op(x, w, ref, 0)
+    torch.testing.assert_close(
+        ref.float(), x.float() @ w.float().t(), atol=2e-2, rtol=1e-2
+    )
+    for design in range(1, 12):
+        if k % 64 and design not in (0, 1, 3):
+            continue
+        out = torch.empty_like(ref)
+        op(x, w, out, design)
+        assert torch.equal(out, ref), design

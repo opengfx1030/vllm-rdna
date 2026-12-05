@@ -20,6 +20,8 @@ _NGRAM_LAYER_FIELDS = {
     "HYV4FlashVLForConditionalGeneration": "engram_layer_ids",
     "Qwen4ExpForCausalLM": "ple_layer_ids",
     "Qwen4ExpForConditionalGeneration": "ple_layer_ids",
+    "Qwen4MoeForCausalLM": "ple_layer_ids",
+    "Qwen4MoeForConditionalGeneration": "ple_layer_ids",
 }
 
 

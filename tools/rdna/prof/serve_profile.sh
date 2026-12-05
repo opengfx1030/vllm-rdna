@@ -13,7 +13,7 @@
 # that window; without it the whole run is traced. Analyse the tail with:
 #   python3 tools/rdna/prof/rocprof_gaps.py OUT/trace --window-ms 15000
 #
-# Env: OUT_ROOT (default ~/w4a8_runs/prof), VENV, MODEL, PLE_QUANT_DIR,
+# Env: OUT_ROOT (default ~/w4a8_runs/prof), VENV, MODEL, BENCH_TOKENIZER (bench client, default MODEL), PLE_QUANT_DIR,
 #      LOAD_S (60), CDEC (6), DEC_NUM (requests per decode bench, default CDEC; set it above CDEC so that CDEC requests
 #      stay in flight while the bench client restarts), INJ_GAP (10), INJECT (1; 0 = decode load only), SEED (777),
 #      TRACE_OPTS, PERIOD,
@@ -25,6 +25,7 @@
 # GPU kernels and HIP API events as well; the offload launcher hard-sets PYTHONPATH, so offload torch traces are
 # CPU-only (use the rocprofv3 branch there). The stop-time device-time table is disabled (it blocks every worker for
 # minutes on a with_stack trace).
+# TORCH_INJECT=1 sends one fresh 16k prompt as each window opens (prefill profiles; pair with INJECT=0).
 # Windows are triggered by server state: TORCH_STATES="mixed decode" opens one TORCH_S-second window (default 3) per
 # state, each waiting up to TORCH_WAIT s (120) on /metrics for CDEC running requests and prompt tokens moving (mixed)
 # or not moving (decode); the load clients are stopped after the last window. Without TORCH_STATES: TORCH_AT seconds
@@ -112,9 +113,9 @@ log "up after $(($(date +%s) - T0))s served=$SN"
 bench() { # name in out n conc
     "$V/bin/python" -m vllm.entrypoints.cli.main bench serve --backend openai \
         --endpoint /v1/completions --base-url "http://127.0.0.1:$PT" --model "$SN" \
-        --tokenizer "$M" --dataset-name random --random-input-len "$2" \
+        --tokenizer "${BENCH_TOKENIZER:-$M}" --dataset-name random --random-input-len "$2" \
         --random-output-len "$3" --num-prompts "$4" --max-concurrency "$5" \
-        --ignore-eos --request-rate inf --seed "${SEED:-777}" --save-result \
+        --ignore-eos --request-rate inf --seed "${BSEED:-${SEED:-777}}" --save-result \
         --result-dir "$O" --result-filename "$1.json" > "$O/$1.log" 2>&1
 }
 bench warm 1024 64 8 4
@@ -133,7 +134,8 @@ LD=$!
     k=0
     # INJECT=0 skips the 16k injector (offload: its ~100 s prefill fills the window)
     while [[ ${INJECT:-1} == 1 ]] && (($(date +%s) < END)); do
-        bench "inject$k" 16384 16 1 1
+        # a new prompt per run: a repeated one is a full prefix-cache hit (no prefill)
+        BSEED=$((${SEED:-777} + 1000 + k)) bench "inject$k" 16384 16 1 1
         k=$((k + 1))
         sleep "${INJ_GAP:-10}"
     done
@@ -160,6 +162,11 @@ wait_state() { # wait_state decode|mixed MAX_S: all CDEC decoders running and pr
 torch_window() { # torch_window NAME STATE SECONDS [MAXWAIT]: trigger on server state, not on a fixed delay
     if [[ $2 == fixed ]]; then :; elif wait_state "$2" "${4:-120}"; then log "state $2 reached"; else log "state $2 NOT reached; profiling anyway"; fi
     curl -sf -X POST "localhost:$PT/start_profile" && log "torch profile $1 started"
+    # TORCH_INJECT=1: send one fresh 16k prompt inside the window, so its prefill
+    # chunks are traced (the mixed-state probe only fires after a prefill ends)
+    if [[ ${TORCH_INJECT:-0} == 1 ]]; then
+        BSEED=$((${SEED:-777} + 5000 + ${#1})) bench "tinject_$1" 16384 16 1 1 &
+    fi
     sleep "$3"
     curl -sf -X POST "localhost:$PT/stop_profile" && log "torch profile $1 stopped"
 }

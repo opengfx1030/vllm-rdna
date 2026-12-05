@@ -259,11 +259,23 @@ def test_spec_update_null_block_rows_are_zero(path, monkeypatch):
     assert torch.equal(state_out[NULL_BLOCK_ID], state[NULL_BLOCK_ID])
 
 
-def test_decode_update_null_block_rows_are_zero(monkeypatch):
-    """Single-token batch-gather decode on the Triton kernel. (The gfx1030
-    HIP single-token kernel treats the null block as a scratch line and
-    writes every row, so it is not exercised here.)"""
-    monkeypatch.setenv("VLLM_CAUSAL_CONV1D_RDNA2_UPDATE", "0")
+@pytest.mark.parametrize("path", ["triton", "hip"])
+def test_decode_update_null_block_rows_are_zero(path, monkeypatch):
+    """Single-token batch-gather decode. HIP: ``causal_conv1d_update_rdna2``,
+    which in-place GDN decode runs on the paged state, so a null-block row
+    must not touch the cache's null block."""
+    if path == "hip" and not _hip_op_available("causal_conv1d_update_rdna2"):
+        pytest.skip("causal_conv1d_update_rdna2 needs a gfx1030 ROCm build")
+    import vllm.model_executor.layers.mamba.ops.causal_conv1d as cc
+
+    if path == "hip":
+
+        class _NoLaunch:
+            def __getitem__(self, _key):
+                raise AssertionError("Triton kernel launched on the HIP path")
+
+        monkeypatch.setattr(cc, "_causal_conv1d_update_kernel", _NoLaunch())
+    monkeypatch.setenv("VLLM_CAUSAL_CONV1D_RDNA2_UPDATE", "1" if path == "hip" else "0")
     slots = [2, NULL_BLOCK_ID, 5, NULL_BLOCK_ID, 1]
     g = torch.Generator(device=DEVICE).manual_seed(2)
     x = torch.randn(len(slots), DIM, generator=g, device=DEVICE, dtype=torch.float16)

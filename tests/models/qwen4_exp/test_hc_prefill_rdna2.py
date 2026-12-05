@@ -439,3 +439,76 @@ def test_dense_dispatch_routes_small_weights_to_smallm(monkeypatch):
     before = len(calls)
     run(24, 512, 2560)
     assert len(calls) == before
+
+
+# Qwen4-35B-A3B (Qwen4Moe): hidden 2048, hc_lowrank 256.
+Q4_HIDDEN, Q4_LORA = 2048, 256
+Q4_DOWN_N = Q4_LORA + HC + 12
+
+
+@pytest.fixture(scope="module")
+def q4_weights():
+    torch.manual_seed(1)
+    w_down = (torch.randn(Q4_DOWN_N, HC * Q4_HIDDEN, device="cuda") * 0.02).half()
+    w_up = (torch.randn(HC * Q4_HIDDEN, Q4_LORA, device="cuda") * 0.05).half()
+    return w_down, w_up
+
+
+def _q4_mix(xn, w_down, w_up, mode, monkeypatch):
+    from vllm.model_executor.layers import rdna_ops
+
+    monkeypatch.setattr(rdna_ops, "_HC_PREFILL_FUSED", mode)
+    return rdna_ops._rdna_hc_mix(xn, w_down, None, None, w_up, None, None, Q4_LORA, HC)
+
+
+@pytest.mark.parametrize("mode", [1, 2])
+@pytest.mark.parametrize("m", [9, 20, 64, 65, 300, 1030])
+def test_fused_prefill_matches_torch_qwen4_geometry(q4_weights, mode, m, monkeypatch):
+    w_down, w_up = q4_weights
+    xn = torch.randn(m, HC * Q4_HIDDEN, device="cuda").half()
+    ref_out, ref_inj = _q4_mix(xn, w_down, w_up, 0, monkeypatch)
+    out, inj = _q4_mix(xn, w_down, w_up, mode, monkeypatch)
+    torch.testing.assert_close(inj, ref_inj, atol=4e-3, rtol=2e-3)
+    torch.testing.assert_close(out, ref_out, atol=3e-3, rtol=1e-2)
+
+
+@pytest.mark.parametrize("mode", [0, 1, 2])
+def test_prefill_rows_do_not_depend_on_batch_qwen4_geometry(
+    q4_weights, mode, monkeypatch
+):
+    """A token's mix is the same whether its prefill chunk holds 20 or 300
+    rows (to fp16 rounding)."""
+    w_down, w_up = q4_weights
+    xn = torch.randn(300, HC * Q4_HIDDEN, device="cuda").half()
+    big_out, big_inj = _q4_mix(xn, w_down, w_up, mode, monkeypatch)
+    small_out, small_inj = _q4_mix(xn[:20], w_down, w_up, mode, monkeypatch)
+    torch.testing.assert_close(small_inj, big_inj[:20], atol=2e-3, rtol=2e-3)
+    torch.testing.assert_close(small_out, big_out[:20], atol=2e-3, rtol=1e-2)
+
+
+@pytest.mark.parametrize("mode", [0, 1])
+def test_hip_prefill_gemm_down_matches_torch(weights, mode, monkeypatch):
+    """VLLM_RDNA_HIP_PREFILL_GEMM moves the rocBLAS down (and torch-mode up)
+    GEMM to the dense HIP kernel."""
+    from vllm.model_executor.layers import utils
+
+    w_down, w_up = weights
+    xn = torch.randn(300, HC * HIDDEN, device="cuda").half()
+    ref_out, ref_inj = _mix(xn, w_down, w_up, 0, monkeypatch)
+    monkeypatch.setattr(utils, "_RDNA_HIP_PREFILL_GEMM", True)
+    out, inj = _mix(xn, w_down, w_up, mode, monkeypatch)
+    torch.testing.assert_close(out, ref_out, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(inj, ref_inj, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("mode", [0, 1])
+def test_hip_prefill_gemm_rows_do_not_depend_on_batch(weights, mode, monkeypatch):
+    from vllm.model_executor.layers import utils
+
+    monkeypatch.setattr(utils, "_RDNA_HIP_PREFILL_GEMM", True)
+    w_down, w_up = weights
+    xn = torch.randn(2048, HC * HIDDEN, device="cuda").half()
+    out, inj = _mix(xn, w_down, w_up, mode, monkeypatch)
+    for m in (33, 64, 160, 300):
+        o, i = _mix(xn[:m].contiguous(), w_down, w_up, mode, monkeypatch)
+        assert torch.equal(o, out[:m]) and torch.equal(i, inj[:m]), m

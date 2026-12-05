@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
 from importlib import import_module
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -9,11 +10,12 @@ import pytest
 import torch
 from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
 
-from vllm.config import CacheConfig, ParallelConfig
+from vllm.config import CacheConfig, ModelConfig, ParallelConfig
 from vllm.config.speculative import SpeculativeConfig
 from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
     should_ignore_layer,
 )
+from vllm.model_executor.model_loader.utils import get_model_architecture
 from vllm.model_executor.models.config import (
     Qwen3_5ForConditionalGenerationConfig,
     Qwen4ExpForConditionalGenerationConfig,
@@ -57,6 +59,40 @@ def _text_config(**kwargs) -> Qwen4ExpTextConfig:
     }
     values.update(kwargs)
     return Qwen4ExpTextConfig(**values)
+
+
+def test_qwen4_moe_checkpoint_config_loads(tmp_path) -> None:
+    """A `qwen4_moe` config.json (Qwen/Qwen4-35B-A3B) loads as a Qwen4Exp
+    config, keeps its QSA layers, and resolves to the Qwen4Exp model."""
+    text_config = _text_config(
+        ple_layer_ids=[],
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=8,
+        indexer_budget=8,
+        indexer_compress_ratio=4,
+    ).to_dict()
+    config = {
+        "model_type": "qwen4_moe",
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "text_config": {**text_config, "model_type": "qwen4_moe_text"},
+        "vision_config": {"model_type": "qwen4_moe_vision"},
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+
+    model_config = ModelConfig(str(tmp_path), skip_tokenizer_init=True)
+
+    assert isinstance(model_config.hf_config, Qwen4ExpConfig)
+    assert isinstance(model_config.hf_text_config, Qwen4ExpTextConfig)
+    assert model_config.hf_config.model_type == "qwen4_moe"
+    assert model_config.hf_text_config.layer_types == [
+        "linear_attention",
+        "indexed_attention",
+    ]
+    model_cls, arch = get_model_architecture(model_config)
+    assert arch == "Qwen4MoeForConditionalGeneration"
+    qwen4_exp = import_module("vllm.models.qwen4_exp")
+    assert model_cls is qwen4_exp.Qwen4ExpForConditionalGeneration
 
 
 def test_moe_sp_rejects_pipeline_parallel() -> None:

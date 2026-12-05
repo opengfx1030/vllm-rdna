@@ -534,15 +534,16 @@ class RMSNormGated(CustomOp):
             and z.shape == x.shape
         ):
             # The kernel takes 2D rows; GDN passes [tokens, heads, head_dim]
-            # and normalizes per head, i.e. over the last dim. Released builds
-            # of _rocm_C.gated_rms_norm still declare 2D inputs, so a 3D z is
-            # always flattened: passing a heads-contiguous 3D z in place
-            # raised "input and z must be 2D [M, N]" at the first TP2 profile
-            # run (model_runner.profile_run -> _output_projection -> forward_hip).
+            # and normalizes per head, i.e. over the last dim. A 3D z with
+            # contiguous heads (a view into the packed projection) is read in
+            # place through its token stride; anything else is flattened.
             act = 1 if self.activation == "sigmoid" else 0
             x2 = x.reshape(-1, x.shape[-1]).contiguous()
             out = torch.empty_like(x2)
-            z_arg = z.reshape(-1, z.shape[-1]).contiguous()
+            if z.dim() == 3 and z.stride(2) == 1 and z.stride(1) == z.shape[2]:
+                z_arg = z
+            else:
+                z_arg = z.reshape(-1, z.shape[-1]).contiguous()
             torch.ops._rocm_C.gated_rms_norm(
                 out,
                 x2,

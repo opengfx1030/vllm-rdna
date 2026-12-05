@@ -66,16 +66,15 @@ def gdn_decode_inplace_enabled(vllm_config: VllmConfig) -> bool:
     ephemeral block-table views (a captured graph replays the address it was
     captured with). ``build()`` now stages the slot indices in static buffers
     (as upstream's CUDA FULL graphs do), which is all the graph needs, and the
-    kernels already index the paged state: ``gdn_decode_rdna2`` and the Triton
-    conv update skip NULL slots (zero output row, no state access). So the
-    gather/scatter copies the arenas cost per layer are dead weight.
+    kernels already index the paged state: ``gdn_decode_rdna2`` and both conv
+    updates (Triton and ``causal_conv1d_update_rdna2``) skip NULL slots (zero
+    output row, no state access). So the gather/scatter copies the arenas cost
+    per layer are dead weight.
 
     Only the validated envelope: the gfx10x HIP kernels, an fp16 model, the HIP
-    GDN decode with strided inputs (``_rdna_strided_decode_inputs``) and the
-    Triton conv update (the HIP conv update runs a NULL slot as an ordinary
-    line, harmless in a private arena but a write into the paged cache's null
-    block), and not LeapQuant state, whose kernels were validated against the
-    arenas. Anything else keeps the arenas.
+    GDN decode with strided inputs (``_rdna_strided_decode_inputs``), and not
+    LeapQuant state, whose kernels were validated against the arenas. Anything
+    else keeps the arenas.
     """
     if os.environ.get("VLLM_RDNA_GDN_DECODE_INPLACE", "0") != "1":
         return False
@@ -83,8 +82,6 @@ def gdn_decode_inplace_enabled(vllm_config: VllmConfig) -> bool:
         reason = "it needs the gfx10x HIP kernels (VLLM_RDNA_ALL_HIP=1)"
     elif vllm_config.model_config.dtype != torch.float16:
         reason = "it needs an fp16 model"
-    elif os.environ.get("VLLM_CAUSAL_CONV1D_RDNA2_UPDATE", "1") != "0":
-        reason = "it needs VLLM_CAUSAL_CONV1D_RDNA2_UPDATE=0 (Triton conv update)"
     elif any(os.environ.get(name, "1") == "0" for name in _STRIDED_DECODE_ENVS):
         reason = (
             "it needs the HIP decode with strided inputs, none of "

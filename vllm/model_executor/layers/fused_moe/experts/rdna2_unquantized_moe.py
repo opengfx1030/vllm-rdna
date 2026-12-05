@@ -59,6 +59,16 @@ def _require_ops() -> None:
 
 
 class Rdna2UnquantizedExperts(mk.FusedMoEExpertsModular):
+    # apply() reads its inputs and workspaces only, and its last op (moe_sum)
+    # writes every output row, so it may write the layer output in place.
+    rocm_output_alias_safe = True
+    # Batches of at least this many tokens take the grouped GEMM path. The pair
+    # GEMV is faster up to ~290 tokens (Qwen4-35B-A3B EP4, cold weights:
+    # 2216 vs 2375 us at 256, 2906 vs 2392 at 384); the two paths round
+    # differently, so the switch is also where a token's result starts to
+    # depend on its batch.
+    prefill_min_tokens = 288
+
     @staticmethod
     def is_monolithic() -> bool:
         return False
@@ -176,11 +186,11 @@ class Rdna2UnquantizedExperts(mk.FusedMoEExpertsModular):
         n_dim = self.adjust_N_for_activation(N, activation)
         assert w1.shape[1] == N and w1.shape[2] == K and 2 * n_dim == N
 
-        # Pair-blocked HIP GEMV re-reads each expert once per token-slot (fast
-        # for decode M <= 32, slow at prefill M >= 64). Route large prefill
-        # batches to the pure HIP grouped FP16 v_dot2 kernel (zero Triton).
+        # Pair-blocked HIP GEMV re-reads each expert once per token-slot (slow
+        # for large prefill batches). Route those to the pure HIP grouped FP16
+        # v_dot2 kernel (zero Triton).
         if (
-            num_tokens >= 64
+            num_tokens >= self.prefill_min_tokens
             and K % 32 == 0
             and n_dim % 32 == 0
             and hasattr(torch.ops._rocm_C, "moe_gemm_unquantized_prefill_rdna2")

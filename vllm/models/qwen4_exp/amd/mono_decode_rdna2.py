@@ -87,7 +87,7 @@ def is_qwen4exp(vllm_config) -> bool:
     VllmConfig, which carries the flag too; the drafter keeps its modules)."""
     model_config = getattr(vllm_config, "model_config", None)
     archs = getattr(model_config, "architectures", None) or ()
-    return any(a.startswith("Qwen4Exp") for a in archs)
+    return any(a.startswith(("Qwen4Exp", "Qwen4Moe")) for a in archs)
 
 
 def _on_gfx10x() -> bool:

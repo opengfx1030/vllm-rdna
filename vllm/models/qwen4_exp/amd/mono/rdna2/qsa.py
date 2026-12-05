@@ -290,7 +290,7 @@ def epilogue(
     qsa_compress_groups, k norm+RoPE into the compressed cache and the raw-key
     / RoPE-position ring rows. None when the layout or the step is not one
     the kernel covers (the caller runs the separate launches)."""
-    if p_cache is None or not _has_hip_epilogue():
+    if not _has_hip_epilogue():
         return None
     n = qk.shape[0]
     ring = r_cache.shape[1]
@@ -298,20 +298,21 @@ def epilogue(
     # rows) must not share a slot: at most ring - ratio + 1 rows per request
     if n == 0 or raw_metadata.max_query_len > ring - compress_ratio + 1:
         return None
+    # 1-D positions (text-only, also under MRoPE) rotate every section by the
+    # same position
     mrope_section = getattr(rotary_emb, "mrope_section", None)
-    if mrope_section:
-        if not (
-            len(mrope_section) == 3
-            and getattr(rotary_emb, "mrope_interleaved", False)
-            and positions.ndim == 2
-            and positions.shape[0] == 3
-        ):
-            return None
-        sec_h, sec_w = int(mrope_section[1]), int(mrope_section[2])
-    else:
-        if positions.ndim != 1:
-            return None
+    if positions.ndim == 1:
         sec_h = sec_w = 0
+    elif not (
+        mrope_section
+        and len(mrope_section) == 3
+        and getattr(rotary_emb, "mrope_interleaved", False)
+        and positions.ndim == 2
+        and positions.shape[0] == 3
+    ):
+        return None
+    else:
+        sec_h, sec_w = int(mrope_section[1]), int(mrope_section[2])
     cache = rotary_emb._match_cos_sin_cache_dtype(qk)  # noqa: SLF001
     if (
         not getattr(rotary_emb, "is_neox_style", False)
@@ -352,7 +353,7 @@ def epilogue(
         compressed_metadata.slot_mapping,
         r_cache,
         raw_metadata.slot_mapping,
-        p_cache,
+        qk.new_empty((0,), dtype=torch.int64) if p_cache is None else p_cache,
     )
     _log_once("indexer epilogue (HIP)", n, True)
     return q

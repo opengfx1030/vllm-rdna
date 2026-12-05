@@ -54,7 +54,11 @@ from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
 from vllm.sequence import IntermediateTensors
 
 from ..common.hyperconnection import is_hc_sequence_parallel_enabled
-from .hyperconnection import GatedResidual, HyperConnectionConfig
+from .hyperconnection import (
+    GatedResidual,
+    HyperConnectionConfig,
+    fill_hc_alignment_padding,
+)
 from .low_latency_gemm import enable_qwen4_exp_low_latency_gemm
 from .model import (
     _EXTRA_WEIGHTS_MAPPER,
@@ -410,7 +414,9 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             self,
             ignore_unexpected_suffixes=_QWEN4_EXP_IGNORED_MISSING_SUFFIXES.copy(),
         )
-        return loader.load_weights(weights, mapper=mapper)
+        loaded = loader.load_weights(weights, mapper=mapper)
+        fill_hc_alignment_padding(self)
+        return loaded
 
 
 @support_torch_compile(
@@ -523,7 +529,9 @@ class Qwen4ExpMTP(
             self,
             ignore_unexpected_suffixes=_QWEN4_EXP_IGNORED_MISSING_SUFFIXES.copy(),
         )
-        return loader.load_weights(remap_weight_names(), mapper=mapper)
+        loaded = loader.load_weights(remap_weight_names(), mapper=mapper)
+        fill_hc_alignment_padding(self)
+        return loaded
 
 
 __all__ = ["Qwen4ExpMTP", "Qwen4ExpMultiTokenPredictor"]

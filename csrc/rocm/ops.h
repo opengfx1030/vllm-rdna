@@ -1162,7 +1162,8 @@ void causal_conv1d_update_rdna2(
     torch::Tensor bias,                // [dim] fp16 or undefined
     torch::Tensor out,                 // [batch, dim, 1] fp16
     torch::Tensor conv_state_indices,  // [batch] int32
-    bool silu_activation);
+    bool silu_activation,
+    int64_t null_block_id);  // padding slot: zero row, no state access; -1 none
 
 // causal_conv1d_update for AMD RDNA2 (gfx1030), varlen / speculative-decoding
 // path (the IS_VARLEN / IS_SPEC_DECODING cases of the Triton kernel). Per

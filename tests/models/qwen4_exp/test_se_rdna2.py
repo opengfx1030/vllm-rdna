@@ -257,3 +257,39 @@ def test_hc_int8_weights_matches_reference(m):
     ref_out = (gate.unflatten(-1, (hc, h)) * xn.float().unflatten(-1, (hc, h))).mean(-2)
     torch.testing.assert_close(inj.float(), ref_inj, atol=2e-2, rtol=1e-2)
     torch.testing.assert_close(out.float(), ref_out, atol=2e-2, rtol=1e-2)
+
+
+# (I per rank, K, H): Qwen4-35B-A3B at TP4, Flash-Next at TP4.
+HIP_PREFILL_GEOMETRIES = [(128, 2048, 2048), (160, 2560, 2560)]
+
+
+@pytest.mark.parametrize("geom", HIP_PREFILL_GEOMETRIES)
+@pytest.mark.parametrize("m", [33, 64, 160, 300])
+def test_hip_prefill_gemm_matches_reference(geom, m, monkeypatch):
+    from vllm.model_executor.layers import utils
+
+    monkeypatch.setattr(utils, "_RDNA_HIP_PREFILL_GEMM", True)
+    w1, w2, wg = _weights(*geom)
+    x = torch.randn(m, geom[1], device="cuda").half()
+    torch.testing.assert_close(
+        _se(x, w1, w2, wg).float(),
+        _reference(x, w1, w2, wg).float(),
+        atol=2e-3,
+        rtol=5e-3,
+    )
+
+
+@pytest.mark.parametrize("geom", HIP_PREFILL_GEOMETRIES)
+def test_hip_prefill_gemm_rows_do_not_depend_on_batch(geom, monkeypatch):
+    """With VLLM_RDNA_HIP_PREFILL_GEMM every batch above 32 rows (decode and
+    MTP verify stay on the tile kernels) takes the dense HIP GEMM: a lone
+    33-token prompt, the same prompt in a 160-token batch and in a 2048-token
+    chunk give the same bits."""
+    from vllm.model_executor.layers import utils
+
+    monkeypatch.setattr(utils, "_RDNA_HIP_PREFILL_GEMM", True)
+    w1, w2, wg = _weights(*geom)
+    x = torch.randn(2048, geom[1], device="cuda").half()
+    full = _se(x, w1, w2, wg)
+    for m in (33, 64, 160, 300):
+        assert torch.equal(_se(x[:m], w1, w2, wg), full[:m]), m

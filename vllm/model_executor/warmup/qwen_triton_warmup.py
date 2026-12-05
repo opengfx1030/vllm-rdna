@@ -25,6 +25,8 @@ _QWEN_MODEL_TYPES = frozenset(
         "qwen3_5_moe_text",
         "qwen4_exp",
         "qwen4_exp_text",
+        "qwen4_moe",
+        "qwen4_moe_text",
     }
 )
 

@@ -4898,6 +4898,8 @@ steps:
     pytest -v -s
     models/qwen4_exp/test_qsa_amd.py
     models/qwen4_exp/test_qsa_prepare_amd.py
+    models/qwen4_exp/test_hc_padding.py
+    models/qwen4_exp/test_qsa_compress_rdna2.py
   # PLE and QSA import conflicting HC registrations in a shared process.
   - pytest -v -s models/qwen4_exp/test_ple.py
   - pytest -v -s models/qwen4_exp/test_qsa_reference.py

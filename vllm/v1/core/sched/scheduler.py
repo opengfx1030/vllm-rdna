@@ -519,7 +519,7 @@ class Scheduler(SchedulerInterface):
         # otherwise) and Flash-Next (as on 0.28).
         rdna_v2_aligned_split = speculative_config is not None or (
             getattr(vllm_config.model_config.hf_config, "model_type", None)
-            == "qwen4_exp"
+            in ("qwen4_exp", "qwen4_moe")
         )
         self.need_mamba_block_aligned_split = (
             self.has_mamba_layers

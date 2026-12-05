@@ -347,6 +347,8 @@ class Worker(WorkerBase):
         if self.model_config.architecture not in {
             "Qwen4ExpForCausalLM",
             "Qwen4ExpForConditionalGeneration",
+            "Qwen4MoeForCausalLM",
+            "Qwen4MoeForConditionalGeneration",
         }:
             unsupported.append("architecture")
         if self.vllm_config.weight_transfer_config is not None:

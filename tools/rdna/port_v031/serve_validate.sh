@@ -13,6 +13,8 @@
 # BENCH_EXTRA="--temperature 0" passes extra args to `vllm bench serve`. Without
 # it the server's generation_config sampling applies (e.g. temperature 1.0,
 # top_k 20, top_p 0.95 for Qwen3.8); greedy reference numbers need the flag.
+# BENCH_TOKENIZER=/path overrides the bench client tokenizer (default $MODEL),
+# e.g. a checkpoint whose root tokenizer needs remote code.
 # CELLS=none skips the bench cells. WARMUP=0 skips the capture-ladder warm-up
 # (tools/rdna/port_v031/ladder_warmup.py) that runs before the stall probe.
 #
@@ -402,7 +404,7 @@ for cell in $CELLS; do
     # shellcheck disable=SC2086
     "$VENV/bin/python" -m vllm.entrypoints.cli.main bench serve \
         --backend openai --endpoint /v1/completions \
-        --base-url "http://127.0.0.1:$PORT" --model "$SERVED" --tokenizer "$MODEL" \
+        --base-url "http://127.0.0.1:$PORT" --model "$SERVED" --tokenizer "${BENCH_TOKENIZER:-$MODEL}" \
         --dataset-name random --random-input-len "$in" --random-output-len "$out" \
         --num-prompts "$n" --max-concurrency "$conc" --ignore-eos \
         --request-rate inf --seed 12345 --save-result --result-dir "$OUT" \

@@ -58,8 +58,13 @@ constexpr int kWarpThreads = 8 * kWarpSize;
 constexpr int kColsPerWarp = 8;
 constexpr int kRowsPerWarp = 4;
 
+// Negative ids (CUDA-graph dummy routing pads with -1) are skipped before the
+// expert_map lookup, which would otherwise read expert_map[-1].
 __device__ __forceinline__ int local_expert(int32_t global_id,
                                             const int32_t* expert_map) {
+  if (global_id < 0) {
+    return -1;
+  }
   return expert_map != nullptr ? expert_map[global_id] : global_id;
 }
 

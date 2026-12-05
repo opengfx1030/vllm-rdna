@@ -66,7 +66,8 @@ def cpu_weight_context(quant_method, layer):
     if not config.kernel_config.monokernel:
         raise ValueError("expert_cache_slots requires --monokernel")
     if not any(
-        name.startswith("Qwen4Exp") for name in config.model_config.architectures
+        name.startswith(("Qwen4Exp", "Qwen4Moe"))
+        for name in config.model_config.architectures
     ):
         raise ValueError("expert cache currently supports Qwen4Exp only")
     from vllm.platforms import current_platform

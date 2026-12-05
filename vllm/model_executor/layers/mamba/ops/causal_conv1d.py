@@ -1382,6 +1382,7 @@ def causal_conv1d_update(
             out,
             conv_state_indices,
             activation in ("silu", "swish"),
+            -1 if null_block_id is None else int(null_block_id),
         )
         if unsqueeze:
             out = out.squeeze(-1)

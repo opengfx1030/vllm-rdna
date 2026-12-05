@@ -131,6 +131,9 @@ DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
         "Qwen4ExpForCausalLM",
         "Qwen4ExpForConditionalGeneration",
         "Qwen4ExpMTP",
+        "Qwen4MoeForCausalLM",
+        "Qwen4MoeForConditionalGeneration",
+        "Qwen4MoeMTP",
         "Step5ForCausalLM",
         "Step5ForConditionalGeneration",
     }
