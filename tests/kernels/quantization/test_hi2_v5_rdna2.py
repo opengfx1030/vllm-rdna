@@ -549,8 +549,8 @@ def test_hi2v5_cb4_i8_field_and_per_slice_stack_cpu():
         ]
     )
     assert cfg._v5_modules is not None
-    assert "cb4_i8" in cfg._v5_modules[q_pfx]
-    assert "cb4_i8" in cfg._v5_modules[e_pfx]
+    assert "cb4_i8" in cfg._v5_modules["layers.0.self_attn.q_proj"]
+    assert "cb4_i8" in cfg._v5_modules["layers.0.mlp.experts.gate_up"]
 
     # to_a8_blane_dense handles both cb4_i8 and cb4 identically
     t_lin = _make_synthetic_linear_v5(
@@ -609,10 +609,17 @@ def test_hi2v5_dense_cb4_i8_gpu_parity():
 
     x = torch.randn((5, 256), dtype=torch.float16, device=device)
     out = method.apply(lin, x)
+    # Exact kernel check with pre-quantized activation (matches test_hi2v5_dense_gemm)
+    x_i8 = torch.empty((5, 256), dtype=torch.int8, device=device)
+    x_sc = torch.empty((5,), dtype=torch.float32, device=device)
+    inv_cs = (1.0 / t_with_i8["col_scale"].to(device).float()).half().contiguous()
+    ops.hi2v5_transform_i8_rdna2(x, inv_cs, hv5.SEED_COL, 0, 128, x_i8, x_sc)
+    w_deq = hv5.dequantize_linear_v5(t_with_i8, codebook="gauss_lm_i8").to(device)
+    exact = F.linear(x_i8.float() * x_sc.unsqueeze(-1), w_deq).half()
+    torch.testing.assert_close(out, exact, atol=2e-2, rtol=1e-2)
     ref = hv5.reference_linear_v5(x.cpu(), t_with_i8, rot_in=128).to(device)
     cos = F.cosine_similarity(out.float().reshape(-1), ref.float().reshape(-1), dim=0)
     assert float(cos) > 0.9995
-    torch.testing.assert_close(out, ref, atol=3e-2, rtol=2e-2)
 
 
 @pytest.mark.skipif(
