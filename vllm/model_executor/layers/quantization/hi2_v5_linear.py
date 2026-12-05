@@ -329,6 +329,7 @@ class HI2V5LinearMethod(QuantizeMethodBase):
                 groups.append(([sp], start, start + n))
 
         segments: list[dict[str, Any]] = []
+        prev_cs_key: tuple[int, int] | None = None
         for seg_idx, (grp, r_start, _r_end) in enumerate(groups):
             merged = _concat_linear_v5(grp)
             row_count = int(merged["row_scale"].numel())
@@ -360,6 +361,12 @@ class HI2V5LinearMethod(QuantizeMethodBase):
                         f"_hi2v5_s{seg_idx}_{bk}", buf, persistent=False
                     )
                     seg_entry[bk] = buf
+                cs_key = (
+                    int(inv_cs.data_ptr()) if inv_cs.numel() > 0 else 0,
+                    col_off_seg,
+                )
+                seg_entry["needs_transform"] = cs_key != prev_cs_key
+                prev_cs_key = cs_key
             else:
                 w = hv5.dequantize_linear_v5(
                     merged, codebook=self.codebook, r_override=row_count
@@ -405,23 +412,17 @@ class HI2V5LinearMethod(QuantizeMethodBase):
             x_i8 = torch.empty((m, k), dtype=torch.int8, device=x.device)
             x_sc = torch.empty((m,), dtype=torch.float32, device=x.device)
             outs: list[torch.Tensor] = []
-            prev_cs_ptr: int | None = None
-            prev_col_off: int | None = None
             for seg in segments:
-                inv_cs: torch.Tensor = seg["inv_col_scale"]
-                cs_ptr = int(inv_cs.data_ptr()) if inv_cs.numel() > 0 else 0
-                if prev_cs_ptr != cs_ptr or prev_col_off != seg["col_off"]:
+                if seg.get("needs_transform", True):
                     ops.hi2v5_transform_i8_rdna2(
                         x16,
-                        inv_cs,
+                        seg["inv_col_scale"],
                         self.col_seed,
                         seg["col_off"],
                         self.rot_in,
                         x_i8,
                         x_sc,
                     )
-                    prev_cs_ptr = cs_ptr
-                    prev_col_off = seg["col_off"]
                 seg_out = torch.empty(
                     (m, seg["rows"]), dtype=torch.float16, device=x.device
                 )
