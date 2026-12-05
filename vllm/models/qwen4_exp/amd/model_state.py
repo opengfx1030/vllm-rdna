@@ -8,11 +8,17 @@ import torch
 import torch.nn as nn
 
 from vllm.config import VllmConfig
+from vllm.models.qwen4_exp.common.hi2v5_ple_embedding import (
+    Qwen4ExpPLEHI2V5DiskOffloadEmbedding,
+)
+from vllm.models.qwen4_exp.common.ops.ple import ple_ngram_ids
 from vllm.models.qwen4_exp.common.ple_pp import rdna_ple_pp_unsupported_reason
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.states import RequestState
+
+from .ple_layer import Qwen4ExpNGramEmbedding
 
 
 class Qwen4ExpModelState(MambaHybridModelState):
@@ -31,6 +37,10 @@ class Qwen4ExpModelState(MambaHybridModelState):
         if not self.uses_ngram_embedding:
             self.ngram_context_len = 0
             self.ngram_eos_token_id = 0
+            self.disk_offload_modules: list[
+                tuple[Qwen4ExpNGramEmbedding, Qwen4ExpPLEHI2V5DiskOffloadEmbedding]
+            ] = []
+            self._disk_ngram_ids: list[torch.Tensor] = []
             return
 
         # Only the first pipeline stage receives the raw input_ids the n-gram
@@ -72,6 +82,24 @@ class Qwen4ExpModelState(MambaHybridModelState):
             dtype=torch.int32,
             device=self.device,
         )
+        self.disk_offload_modules = [
+            (module, emb)
+            for module in model.modules()
+            if isinstance(module, Qwen4ExpNGramEmbedding)
+            and isinstance(
+                (emb := getattr(module, "ngram_embedding", None)),
+                Qwen4ExpPLEHI2V5DiskOffloadEmbedding,
+            )
+        ]
+        max_batched = int(vllm_config.scheduler_config.max_num_batched_tokens)
+        self._disk_ngram_ids = [
+            torch.empty(
+                (max_batched, mod.ngram_heads),
+                dtype=torch.int64,
+                device=self.device,
+            )
+            for mod, _ in self.disk_offload_modules
+        ]
 
     def _prepare_ngram_context(
         self,
@@ -117,9 +145,31 @@ class Qwen4ExpModelState(MambaHybridModelState):
         # Unused capacity must be zero-length requests; the replay searches the
         # whole buffer at the request count it was captured with.
         buffer[num_reqs_padded + 1 :].fill_(input_batch.num_tokens)
+        ngram_context = self._prepare_ngram_context(input_batch, req_states)
+        if self.disk_offload_modules:
+            num_tok = int(input_batch.num_tokens)
+            num_reqs = int(input_batch.num_reqs)
+            if num_tok > 0 and num_reqs > 0:
+                ids_in = input_batch.input_ids[:num_tok].reshape(-1)
+                qsl_in = buffer[: num_reqs + 1]
+                for (mod, emb), out_ids in zip(
+                    self.disk_offload_modules, self._disk_ngram_ids
+                ):
+                    ple_ngram_ids(
+                        input_ids=ids_in,
+                        query_start_loc=qsl_in,
+                        ngram_context=ngram_context,
+                        layer_multipliers=mod.layer_multipliers,
+                        ngram_heads_vocab_sizes=mod.ngram_heads_vocab_sizes,
+                        ngram_heads_offsets=mod.ngram_heads_offsets,
+                        eos_token_id=mod.eos_token_id,
+                        heads_per_ngram=mod.heads_per_ngram,
+                        output=out_ids[:num_tok],
+                    )
+                    emb.stage_ids(out_ids, num_tok)
         model_inputs.update(
             query_start_loc=query_start_loc,
-            ngram_context=self._prepare_ngram_context(input_batch, req_states),
+            ngram_context=ngram_context,
         )
         return model_inputs
 

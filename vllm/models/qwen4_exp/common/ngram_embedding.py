@@ -240,6 +240,23 @@ class Qwen4ExpPLEEmbeddingMethod(QuantizeMethodBase):
             from .fitq_ple_embedding import Qwen4ExpPLEFITQInt8RowEmbeddingMethod
 
             return Qwen4ExpPLEFITQInt8RowEmbeddingMethod(fitq_payload)
+        hi2v5_payload = getattr(quant_config, "hi2v5_ple_payload", None)
+        if quant_config is not None and hi2v5_payload is not None:
+            if embedding_dtype is not None:
+                raise ValueError(
+                    "HI2 v5 int8row PLE is incompatible with embedding_dtype"
+                )
+            if envs.VLLM_PLE_QUANT_DIR:
+                raise ValueError("HI2 v5 int8row PLE conflicts with VLLM_PLE_QUANT_DIR")
+            if envs.VLLM_PLE_CPU_OFFLOAD:
+                # The CPU PLE sidecar owns and mmapped-reads the hi2v5 shards via
+                # Hi2v5NgramTable, while GPU workers skip allocating PLE storage.
+                return Qwen4ExpPLEUnquantizedEmbeddingMethod()
+            if quant_config.get_name() != "hi2":
+                raise ValueError("hi2v5_ple_payload requires HI2 quantization")
+            from .hi2v5_ple_embedding import Qwen4ExpPLEHI2V5Int8RowEmbeddingMethod
+
+            return Qwen4ExpPLEHI2V5Int8RowEmbeddingMethod(hi2v5_payload)
         if embedding_dtype == "nvfp4":
             return Qwen4ExpPLENvFp4EmbeddingMethod()
         if embedding_dtype == "float8_e4m3fn":

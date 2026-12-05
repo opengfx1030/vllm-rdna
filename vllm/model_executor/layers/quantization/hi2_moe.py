@@ -55,6 +55,17 @@ class _HI2MoEWorkspace:
         self.inter_f16 = torch.empty(0, dtype=torch.float16, device=device)
         self.act_f16 = torch.empty(0, dtype=torch.float16, device=device)
         self.empty_i32 = torch.empty(0, dtype=torch.int32, device=device)
+        self.local_eids = torch.empty(0, dtype=torch.int32, device=device)
+        self.ntpp_zero = torch.zeros(1, dtype=torch.int32, device=device)
+
+    def ensure_eids(self, need_pairs: int) -> torch.Tensor:
+        if self.local_eids.numel() < need_pairs:
+            self.local_eids = torch.empty(
+                _align_up(need_pairs, 1024),
+                dtype=torch.int32,
+                device=self.device,
+            )
+        return self.local_eids.narrow(0, 0, need_pairs)
 
     def ensure_f16(self, need_f16: int) -> torch.Tensor:
         if self.inter_f16.numel() < need_f16:

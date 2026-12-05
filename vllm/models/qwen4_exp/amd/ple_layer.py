@@ -385,17 +385,38 @@ class Qwen4ExpNGramEmbedding(_NGramEmbeddingBase):  # type: ignore[valid-type,mi
                 "checkpoint with a BF16 or FP8 PLE table."
             )
         engram_config = get_current_vllm_config().engram_config
-        embedding_cls = (
-            Qwen4ExpPLEPinnedHostEmbedding
-            if engram_config is not None
-            and engram_config.cpu_offload
+        disk_offload = (
+            engram_config is not None
+            and engram_config.disk_offload
             and not envs.VLLM_PLE_CPU_OFFLOAD
-            else Qwen4ExpPLEDeviceEmbedding
         )
+        if disk_offload:
+            from vllm.models.qwen4_exp.common.hi2v5_ple_embedding import (
+                Qwen4ExpPLEHI2V5DiskOffloadEmbedding,
+                Qwen4ExpPLEHI2V5Int8RowEmbeddingMethod,
+            )
+
+            if not isinstance(
+                embedding_quant_method, Qwen4ExpPLEHI2V5Int8RowEmbeddingMethod
+            ):
+                raise NotImplementedError(
+                    "ROCm PLE disk_offload currently requires HI2 v5 int8row PLE"
+                )
+            embedding_cls = Qwen4ExpPLEHI2V5DiskOffloadEmbedding
+        else:
+            embedding_cls = (
+                Qwen4ExpPLEPinnedHostEmbedding
+                if engram_config is not None
+                and engram_config.cpu_offload
+                and not envs.VLLM_PLE_CPU_OFFLOAD
+                else Qwen4ExpPLEDeviceEmbedding
+            )
         # A TP reduce-scatter covers all vocabulary owners only when ETP=TP.
+        # Disk-offload ranks hold full rows, so they only shard tokens.
         self.use_reduce_scatter = (
             self.use_sequence_parallel
             and get_etp_group().world_size == get_tp_group().world_size
+            and not disk_offload
         )
         self.ngram_embedding = embedding_cls(
             padded_vocab_size,
@@ -617,6 +638,12 @@ class Qwen4ExpNGramEmbedding(_NGramEmbeddingBase):  # type: ignore[valid-type,mi
         del hidden_states, output_buffer
         input_ids = input_ids.reshape(-1)
         offload = is_offload_process()
+        embedding = self.ngram_embedding
+        if not offload and getattr(embedding, "_is_hi2v5_disk_offload", False):
+            output = embedding.staged_rows(input_ids.shape[0])
+            if not self.use_sequence_parallel:
+                return output
+            return self._sp_shard_embeddings(output)
         if offload:
             ngram_ids = self._ngram_ids_torch(input_ids, query_start_loc, ngram_context)
         else:
@@ -707,11 +734,16 @@ class Qwen4ExpNGramEmbedding(_NGramEmbeddingBase):  # type: ignore[valid-type,mi
                     )
                 loaded.add(name)
                 continue
-            if name.startswith(shard_prefix) and name.endswith(".weight"):
+            if name.startswith(shard_prefix) and (
+                name.endswith(".weight")
+                or name.endswith((".hi2v5_row_i8", ".hi2v5_row_scale"))
+            ):
                 method = getattr(self.ngram_embedding, "embedding_method", None)
                 if getattr(method, "lookup_dequantizes", False):
-                    # The table comes from VLLM_PLE_QUANT_DIR after loading.
+                    # Table loads directly from quantized shards or PLE quant dir.
                     loaded.add("ngram_embedding.weight")
+                    if hasattr(self.ngram_embedding, "weight_scale"):
+                        loaded.add("ngram_embedding.weight_scale")
                     continue
                 shard_text = name[len(shard_prefix) : -len(".weight")]
                 if not shard_text.isdigit():
@@ -781,7 +813,8 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         # in-graph n-gram ids go wrong on padded piecewise HIP-graph replays:
         # every in-sequence position (row >= ngram_size - 1) of a prefill
         # whose token count is padded up to a capture size diverges.
-        self._rdna_opaque_embedding = on_rdna_family() and not envs.VLLM_PLE_CPU_OFFLOAD
+        # staged_rows() returns a fixed-address GPU buffer slice for CUDA
+        # graph capture safety.
         self.hidden_size = int(config.hidden_size)
         self.hc_count = config.hc_count
         self.hc_hidden_size = self.hidden_size * self.hc_count
@@ -801,6 +834,18 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             quant_config=quant_config,
             params_dtype=model_config.dtype,
             use_sequence_parallel=self.use_sequence_parallel,
+        )
+        from vllm.models.qwen4_exp.common.hi2v5_ple_embedding import (
+            Qwen4ExpPLEHI2V5DiskOffloadEmbedding,
+        )
+
+        self._rdna_opaque_embedding = (
+            on_rdna_family()
+            and not envs.VLLM_PLE_CPU_OFFLOAD
+            and not isinstance(
+                getattr(self.ple_embedding, "ngram_embedding", None),
+                Qwen4ExpPLEHI2V5DiskOffloadEmbedding,
+            )
         )
         # Projection weights stay replicated even when their token rows are sharded.
         self.kv_proj = MergedColumnParallelLinear(

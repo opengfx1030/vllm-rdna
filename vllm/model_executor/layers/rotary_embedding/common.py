@@ -124,7 +124,12 @@ class ApplyRotaryEmb(CustomOp):
         self.enable_fp32_compute = enable_fp32_compute
 
         self.apply_rotary_emb_flash_attn = None
-        if not current_platform.is_cpu():
+        skip_flash_attn = False
+        if current_platform.is_rocm():
+            from vllm.platforms.rocm import on_gfx10x
+
+            skip_flash_attn = on_gfx10x()
+        if not current_platform.is_cpu() and not skip_flash_attn:
             with suppress(ModuleNotFoundError):
                 self.apply_rotary_emb_flash_attn = import_module(
                     "flash_attn.ops.triton.rotary"
