@@ -955,6 +955,15 @@ class Qwen4ExpProcessingInfo(Qwen3VLProcessingInfo):
     def get_hf_config(self) -> Qwen4ExpConfig:
         return self.ctx.get_hf_config(Qwen4ExpConfig)
 
+    def get_hf_processor(self, **kwargs: object):
+        if getattr(self.get_hf_config(), "model_type", None) == "qwen4_moe":
+            from vllm.transformers_utils.processors.qwen4_moe import (
+                Qwen4MoeProcessor,
+            )
+
+            return self.ctx.get_hf_processor(Qwen4MoeProcessor, **kwargs)
+        return super().get_hf_processor(**kwargs)
+
 
 @MULTIMODAL_REGISTRY.register_processor(
     Qwen3VLMultiModalProcessor,

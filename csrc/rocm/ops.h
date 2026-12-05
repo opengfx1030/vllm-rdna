@@ -1380,6 +1380,17 @@ torch::Tensor bilinear_pos_embed_rdna2(
     int64_t m_size);
 
 // ---------------------------------------------------------------------------
+// Native gfx1030 vision-encoder NeoX RoPE and varlen attention kernels for
+// Qwen3-VL / Qwen4 ViT (HEAD_DIM 64 and 72).
+// ---------------------------------------------------------------------------
+
+void qwen_vit_rope_qk_rdna2(torch::Tensor qkv, torch::Tensor cos,
+                            torch::Tensor sin);
+
+void qwen_vit_attention_rdna2(torch::Tensor qkv, torch::Tensor cu_seqlens,
+                              torch::Tensor out, double scale);
+
+// ---------------------------------------------------------------------------
 // Inkling-2-Mini vision encoder kernels for gfx1030 (RDNA2); see
 // csrc/rocm/inkling2_vit_rdna2.cu and docs/rdna2/inkling2-vision.md. `meta` is
 // the per-image int32 [n_img, 4] = {rows, cols, tok0, patch0} table.

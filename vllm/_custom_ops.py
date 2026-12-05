@@ -3795,6 +3795,40 @@ def inkling2_vit_rope_qk(qkv: torch.Tensor, cs: torch.Tensor) -> None:
     torch.ops._rocm_C.inkling2_vit_rope_qk(qkv, cs)
 
 
+def qwen_vit_rope_qk_rdna2(
+    qkv: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+) -> None:
+    """Apply NeoX 2D RoPE in place to Q and K inside packed qkv [S, 3, H, D]."""
+    torch.ops._rocm_C.qwen_vit_rope_qk_rdna2(qkv, cos, sin)
+
+
+def qwen_vit_attention_rdna2(
+    qkv: torch.Tensor, cu_seqlens: torch.Tensor, out: torch.Tensor, scale: float
+) -> None:
+    """Bidirectional varlen ViT attention over packed qkv [S, 3, H, D] on gfx1030."""
+    torch.ops._rocm_C.qwen_vit_attention_rdna2(qkv, cu_seqlens, out, scale)
+
+
+if hasattr(torch.ops, "_rocm_C") and hasattr(
+    torch.ops._rocm_C, "qwen_vit_rope_qk_rdna2"
+):
+
+    @register_fake("_rocm_C::qwen_vit_rope_qk_rdna2")
+    def _qwen_vit_rope_qk_rdna2_fake(
+        qkv: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+    ) -> None:
+        return None
+
+    @register_fake("_rocm_C::qwen_vit_attention_rdna2")
+    def _qwen_vit_attention_rdna2_fake(
+        qkv: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        out: torch.Tensor,
+        scale: float,
+    ) -> None:
+        return None
+
+
 def inkling2_vit_attention(
     qkv: torch.Tensor,
     out: torch.Tensor,

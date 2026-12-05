@@ -104,9 +104,9 @@ port on purpose: only one runs on a given set of cards at a time.
 | `inkling2-mini-tp1-offload` | Inkling-2-Mini | 1 x 1 | 1 | 18221 | 65536 | 8 | none (`DSPARK=1` optional) | sources `inkling2-mini-tp1`; TP=1 MoE expert offload (`EXPERT_SLOTS=48`, 16 GiB & 32 GiB unified; `MAXLEN=450000` on 32 GiB) |
 | `inkling2-mini-tp2` | Inkling-2-Mini | 2 x 1 | 2 | 18222 | 760000 | 8 | DSpark, 7 drafted, 2 verified (`b<=2`), off at `b>=3` | one-shot HIP all-reduce, `MAXBAT=1024`; `ADAPTIVE=1` (`720000`) / `DRAFT_VOCAB`, `DSPARK=0` for 1M ctx |
 | `inkling2-mini-tp4` | Inkling-2-Mini | 4 x 1 | 4 | 18223 | 1048576 | 8 | DSpark, 7 drafted, 2 verified (`b<=2`), off at `b>=3` | one-shot HIP all-reduce, 4096-tok prefill, full 1M ctx fits; `ADAPTIVE=1` / `DRAFT_VOCAB` / `DSPARK=0` |
-| `qwen4-35b-hi2-tp1` | Qwen4-35B-A3B HI2 v5.0 (~4 bpw) | 1 x 1 | 1 | 18120 | 65536 | 8 | MTP=2 | sources `qwen4-35b-mtp2`, `TP=1`, `RDNA_AR=0`, `TUNABLEOP=0`, auto `tokenizer-compat`, `PLE=bf16\|engram-disk\|hi2-disk` |
-| `qwen4-35b-hi2-tp2` | Qwen4-35B-A3B HI2 v5.0 (~4 bpw) | 2 x 1 (EP2) | 2 | 18120 | 65536 | 8 | MTP=2 | sources `qwen4-35b-mtp2`, `TP=2` (`EP=2`), `RDNA_AR=1` (256 KiB), `TUNABLEOP=0`, auto `tokenizer-compat`, `PLE=bf16\|engram-disk\|hi2-disk` |
-| `qwen4-35b-mtp0` | Qwen4-35B-A3B BF16->FP16 | 4 x 1 (EP4) | 4 | 18120 | 65536 | 8 | none | native HIP GDN/QSA/HC/SE + dense HIP prefill GEMM, `RDNA_AR=1` (64 KiB), `PLE=bf16` |
+| `qwen4-35b-hi2-tp1` | Qwen4-35B-A3B HI2 v5.0 (~4 bpw) | 1 x 1 | 1 | 18120 | 65536 | 8 | MTP=2 | sources `qwen4-35b-mtp2`, `TP=1`, `RDNA_AR=0`, `TUNABLEOP=0`, vision (`vision-cap`, HIP ViT), auto `tokenizer-compat`, `PLE=bf16\|engram-disk\|hi2-disk` |
+| `qwen4-35b-hi2-tp2` | Qwen4-35B-A3B HI2 v5.0 (~4 bpw) | 2 x 1 (EP2) | 2 | 18120 | 65536 | 8 | MTP=2 | sources `qwen4-35b-mtp2`, `TP=2` (`EP=2`), `RDNA_AR=1` (256 KiB), `TUNABLEOP=0`, vision (`vision-cap`, HIP ViT), auto `tokenizer-compat`, `PLE=bf16\|engram-disk\|hi2-disk` |
+| `qwen4-35b-mtp0` | Qwen4-35B-A3B BF16->FP16 | 4 x 1 (EP4) | 4 | 18120 | 65536 | 8 | none | native HIP GDN/QSA/HC/SE + dense HIP prefill GEMM, `RDNA_AR=1` (64 KiB), vision (`vision-cap`), `PLE=bf16` |
 | `qwen4-35b-mtp2` | Qwen4-35B-A3B BF16->FP16 | 4 x 1 (EP4) | 4 | 18120 | 65536 | 8 | MTP=2 | same as `qwen4-35b-mtp0` + MTP=2 (`256 KiB` AR, `GEMV_F16_MAX_M=24`, `LM_HEAD_GEMV_MAX_M=16`) |
 
 The three `flashnext-pp3*`, `flashnext-tp4pp2-mtp2` and `flashnext-tp8-mtp2`

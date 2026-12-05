@@ -1210,6 +1210,18 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
   rocm_ops.impl("bilinear_pos_embed_rdna2", torch::kCUDA,
                 &bilinear_pos_embed_rdna2);
 
+  // Qwen3-VL / Qwen4 ViT NeoX RoPE and varlen attention
+  // (csrc/rocm/qwen_vit_rdna2.cu).
+  rocm_ops.def(
+      "qwen_vit_rope_qk_rdna2(Tensor! qkv, Tensor cos, Tensor sin) -> ()");
+  rocm_ops.impl("qwen_vit_rope_qk_rdna2", torch::kCUDA,
+                &qwen_vit_rope_qk_rdna2);
+  rocm_ops.def(
+      "qwen_vit_attention_rdna2(Tensor qkv, Tensor cu_seqlens, Tensor! out, "
+      "float scale) -> ()");
+  rocm_ops.impl("qwen_vit_attention_rdna2", torch::kCUDA,
+                &qwen_vit_attention_rdna2);
+
   // Inkling-2-Mini vision encoder (csrc/rocm/inkling2_vit_rdna2.cu).
   rocm_ops.def(
       "inkling2_vit_gather_patches(Tensor raw, Tensor! out, int mode) -> ()");
