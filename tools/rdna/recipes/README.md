@@ -33,7 +33,7 @@ references.
 `<model>-<variant>`, lowercase, dash separated:
 
 - `<model>` is the model family: `27b`, `flashnext`, `inkling2-mini`,
-  `dsv4-flash`.
+  `qwen4-35b`, `dsv4-flash`.
 - `<variant>` is a sequence of the tokens that distinguish the recipe from its
   siblings, in this order: checkpoint format (`awq`, `exl3`, `gguf`, `hi2`,
   `leapquant`), parallelism (`tp<N>`, `pp<N>`, `tp4pp2`), speculation (`mtp0`,
@@ -85,6 +85,8 @@ port on purpose: only one runs on a given set of cards at a time.
 | `flashnext-dflash2` | Flash-Next AWQ-W4A16 + Inco DFlash2 drafter | 4 x 1 (EP4) | 4 | 18096 | 262144 | 8 | DFlash2, `DFLASH_TOKENS=3` | `--monokernel`, drafter downloaded beforehand |
 | `flashnext-leapquant-mtp2` | Flash-Next AWQ-W4A16 | 4 x 1 (EP4) | 4 | 18096 | 262144 | 8 | MTP=2 | `REPLAYSSM_STATE_DTYPE=leapquant` (lossy INT8 GDN state), `--monokernel` |
 | `flashnext-exl3` | Flash-Next EXL3 | 4 x 1 (EP4) | 4 | 18094 | model | 6 | none | `PLE=exl3`, `HOST=0.0.0.0`, tool/reasoning parsers |
+| `flashnext-fitq-dflash2` | Flash-Next FITQ v1 + DFlash2 drafter | 4 x 1 (EP4) | 4 | 18096 | 262144 | 8 | DFlash2, `DFLASH_TOKENS=3` | `--load-format auto`, `RDNA_DFLASH2_DRAFT_BF16=1`, UVA `int8row` PLE |
+| `flashnext-fitq-mtp0` | Flash-Next FITQ v1 3.90 bpw | 4 x 1 (EP4) | 4 | 18096 | 262144 | 8 | none | `--load-format fitq`, rank-local UVA `int8row` PLE |
 | `flashnext-gguf-mtp0` | Flash-Next UD-Q4_K_XL GGUF | 4 x 1 | 4 | 18096 | 32768 | 8 | none | needs `GGUF_DIR` and the gguf plugin fork |
 | `flashnext-pp3` | Flash-Next AWQ-W4A16 | 1 x 3 | 3 | 18096 | 262144 | 8 | none | partition 16,16,16, dense INT8 only, `KV=auto` |
 | `flashnext-pp3-mtp2` | Flash-Next AWQ-W4A16 | 1 x 3 | 3 | 18097 | 262144 | 4 | MTP=2 | partition 17,17,14, needs the W4A16 drafter checkpoint |
@@ -102,6 +104,10 @@ port on purpose: only one runs on a given set of cards at a time.
 | `inkling2-mini-tp1-offload` | Inkling-2-Mini | 1 x 1 | 1 | 18221 | 65536 | 8 | none (`DSPARK=1` optional) | sources `inkling2-mini-tp1`; TP=1 MoE expert offload (`EXPERT_SLOTS=48`, 16 GiB & 32 GiB unified; `MAXLEN=450000` on 32 GiB) |
 | `inkling2-mini-tp2` | Inkling-2-Mini | 2 x 1 | 2 | 18222 | 760000 | 8 | DSpark, 7 drafted, 2 verified (`b<=2`), off at `b>=3` | one-shot HIP all-reduce, `MAXBAT=1024`; `ADAPTIVE=1` (`720000`) / `DRAFT_VOCAB`, `DSPARK=0` for 1M ctx |
 | `inkling2-mini-tp4` | Inkling-2-Mini | 4 x 1 | 4 | 18223 | 1048576 | 8 | DSpark, 7 drafted, 2 verified (`b<=2`), off at `b>=3` | one-shot HIP all-reduce, 4096-tok prefill, full 1M ctx fits; `ADAPTIVE=1` / `DRAFT_VOCAB` / `DSPARK=0` |
+| `qwen4-35b-hi2-tp1` | Qwen4-35B-A3B HI2 v5.0 (~4 bpw) | 1 x 1 | 1 | 18120 | 65536 | 8 | MTP=2 | sources `qwen4-35b-mtp2`, `TP=1`, `RDNA_AR=0`, `TUNABLEOP=0`, auto `tokenizer-compat`, `PLE=bf16\|engram-disk\|hi2-disk` |
+| `qwen4-35b-hi2-tp2` | Qwen4-35B-A3B HI2 v5.0 (~4 bpw) | 2 x 1 (EP2) | 2 | 18120 | 65536 | 8 | MTP=2 | sources `qwen4-35b-mtp2`, `TP=2` (`EP=2`), `RDNA_AR=1` (256 KiB), `TUNABLEOP=0`, auto `tokenizer-compat`, `PLE=bf16\|engram-disk\|hi2-disk` |
+| `qwen4-35b-mtp0` | Qwen4-35B-A3B BF16->FP16 | 4 x 1 (EP4) | 4 | 18120 | 65536 | 8 | none | native HIP GDN/QSA/HC/SE + dense HIP prefill GEMM, `RDNA_AR=1` (64 KiB), `PLE=bf16` |
+| `qwen4-35b-mtp2` | Qwen4-35B-A3B BF16->FP16 | 4 x 1 (EP4) | 4 | 18120 | 65536 | 8 | MTP=2 | same as `qwen4-35b-mtp0` + MTP=2 (`256 KiB` AR, `GEMV_F16_MAX_M=24`, `LM_HEAD_GEMV_MAX_M=16`) |
 
 The three `flashnext-pp3*`, `flashnext-tp4pp2-mtp2` and `flashnext-tp8-mtp2`
 recipes assume cards of 29.98 GiB (V620). The two recipes with `PCI_BUSES` carry
