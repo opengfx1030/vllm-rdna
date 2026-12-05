@@ -1836,6 +1836,7 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
       "csrc/rocm/v1_topk_topp_rdna2.cu"
       "csrc/rocm/qsa_metadata_rdna2.cu"
       "csrc/rocm/vit_pos_embed_rdna2.cu"
+      "csrc/rocm/qwen_vit_rdna2.cu"
       "csrc/rocm/inkling2_vit_rdna2.cu"
       "csrc/rocm/inkling2_linear_rdna2.cu"
       "csrc/rocm/inkling2_glue_rdna2.cu"
@@ -1909,6 +1910,7 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
       "${CMAKE_CURRENT_BINARY_DIR}/csrc/rocm/int4_fp16_kv_cache.hip"
       "${CMAKE_CURRENT_BINARY_DIR}/csrc/rocm/int8_fp16_kv_cache.hip"
       "${CMAKE_CURRENT_BINARY_DIR}/csrc/rocm/moe_unquantized_rdna2.hip"
+      "${CMAKE_CURRENT_BINARY_DIR}/csrc/rocm/qwen_vit_rdna2.hip"
       "${CMAKE_CURRENT_BINARY_DIR}/csrc/rocm/inkling2_vit_rdna2.hip"
       "${CMAKE_CURRENT_BINARY_DIR}/csrc/rocm/inkling2_linear_rdna2.hip"
       PROPERTIES COMPILE_OPTIONS "-O3")

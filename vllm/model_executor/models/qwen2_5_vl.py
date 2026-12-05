@@ -26,6 +26,7 @@
 # limitations under the License.
 """Inference-only Qwen2.5-VL model compatible with HuggingFace weights."""
 
+import os
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from functools import partial
 from typing import Annotated, Any, Literal, TypeAlias
@@ -90,6 +91,7 @@ from vllm.multimodal.video_prune.evs import (
     recompute_mrope_positions,
 )
 from vllm.platforms import current_platform
+from vllm.platforms.rdna import on_rdna2_hip
 from vllm.sequence import IntermediateTensors
 from vllm.utils.cache import LRUCache
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
@@ -402,6 +404,20 @@ class Qwen2_5_VisionAttention(nn.Module):
         )
 
         self.apply_rotary_emb = ApplyRotaryEmb(enforce_enable=True)
+        self._use_rdna2_vit_hip = (
+            on_rdna2_hip()
+            and os.environ.get("VLLM_RDNA_VIT_HIP", "1") != "0"
+            and self.hidden_size_per_attention_head in (64, 72)
+            and hasattr(torch.ops, "_rocm_C")
+            and hasattr(torch.ops._rocm_C, "qwen_vit_attention_rdna2")
+            and hasattr(torch.ops._rocm_C, "qwen_vit_rope_qk_rdna2")
+        )
+        if self._use_rdna2_vit_hip:
+            logger.info_once(
+                "Qwen2.5/3/4 ViT: native gfx1030 HIP RoPE + attention active "
+                "(head_dim=%d, VLLM_RDNA_VIT_HIP=1)",
+                self.hidden_size_per_attention_head,
+            )
 
     def forward(
         self,
@@ -416,6 +432,51 @@ class Qwen2_5_VisionAttention(nn.Module):
         # [s, b, c] --> [s, b, head * 3 * head_dim]
         x, _ = self.qkv(x)
         seq_len, batch_size, _ = x.shape
+
+        if (
+            self._use_rdna2_vit_hip
+            and x.is_cuda
+            and x.dtype == torch.float16
+            and batch_size == 1
+            and seq_len > 0
+            and cu_seqlens is not None
+            and cu_seqlens.is_cuda
+            and cu_seqlens.dtype == torch.int32
+            and cu_seqlens.dim() == 1
+            and cu_seqlens.shape[0] >= 2
+        ):
+            if not x.is_contiguous():
+                x = x.contiguous()
+            if x.data_ptr() % 16 == 0:
+                qkv_4d = x.view(
+                    seq_len,
+                    3,
+                    self.num_attention_heads_per_partition,
+                    self.hidden_size_per_attention_head,
+                )
+                if rotary_pos_emb_cos is not None and rotary_pos_emb_sin is not None:
+                    torch.ops._rocm_C.qwen_vit_rope_qk_rdna2(
+                        qkv_4d,
+                        rotary_pos_emb_cos.contiguous(),
+                        rotary_pos_emb_sin.contiguous(),
+                    )
+                attn_out = torch.empty(
+                    (
+                        seq_len,
+                        self.num_attention_heads_per_partition,
+                        self.hidden_size_per_attention_head,
+                    ),
+                    dtype=qkv_4d.dtype,
+                    device=qkv_4d.device,
+                )
+                torch.ops._rocm_C.qwen_vit_attention_rdna2(
+                    qkv_4d,
+                    cu_seqlens.contiguous(),
+                    attn_out,
+                    self.hidden_size_per_attention_head**-0.5,
+                )
+                output, _ = self.proj(attn_out.view(seq_len, 1, -1))
+                return output
 
         qkv = einops.rearrange(
             x,
