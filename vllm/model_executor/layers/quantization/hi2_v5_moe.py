@@ -26,7 +26,6 @@ from vllm.model_executor.layers.quantization.hi2_moe import (
     _MAX_TOKENS_PER_CALL,
     _block_size_m,
     _get_workspace,
-    _prefill_min_tokens,
 )
 from vllm.model_executor.layers.quantization.utils import hi2_v5_utils as hv5
 from vllm.model_executor.utils import set_weight_attrs
@@ -50,6 +49,22 @@ def hi2v5_moe_kernels_available() -> bool:
     )
 
 
+def _hi2v5_prefill_min_tokens() -> int:
+    raw = (
+        os.environ.get("VLLM_HI2_PREFILL_MIN_TOKENS")
+        or os.environ.get("VLLM_INKLING2_HI2_PREFILL_MIN_TOKENS")
+        or "32"
+    )
+    return int(raw)
+
+
+def _hi2v5_direct_decode_max_tokens() -> int:
+    raw = os.environ.get("VLLM_HI2_DIRECT_DECODE_MAX_TOKENS")
+    if raw is None or raw == "":
+        return 24
+    return max(0, int(raw))
+
+
 class HI2V5MoEMethod(FusedMoEMethodBase):
     """RDNA2 (``gfx1030``) stacked HI2 v5.0 routed-expert execution."""
 
@@ -63,10 +78,6 @@ class HI2V5MoEMethod(FusedMoEMethodBase):
         col_seed: int = hv5.SEED_COL,
     ) -> None:
         super().__init__(moe)
-        if moe.moe_parallel_config.use_ep:
-            raise NotImplementedError(
-                "HI2V5MoEMethod does not support expert parallelism (EP) yet"
-            )
         if codebook not in hv5.CODEBOOKS_V5:
             raise ValueError(f"HI2V5MoEMethod: unsupported codebook {codebook!r}")
         if rot_in not in hv5.SUPPORTED_ROT_IN_V5:
@@ -77,7 +88,8 @@ class HI2V5MoEMethod(FusedMoEMethodBase):
         self.rot_in = int(rot_in)
         self.rot_out = int(rot_out)
         self.col_seed = int(col_seed)
-        self.prefill_min_tokens = _prefill_min_tokens()
+        self.prefill_min_tokens = _hi2v5_prefill_min_tokens()
+        self.direct_decode_max_tokens = _hi2v5_direct_decode_max_tokens()
 
     def get_fused_moe_quant_config(
         self, layer: RoutedExperts
@@ -160,7 +172,23 @@ class HI2V5MoEMethod(FusedMoEMethodBase):
         inter_part = int(layer._hi2v5_inter_per_part)
         inter_full = inter_part * tp_size
         hidden_size = int(layer._hi2v5_hidden_size)
-        num_experts = int(layer._hi2v5_num_experts)
+        local_experts = int(layer._hi2v5_num_experts)
+        global_experts = int(getattr(layer, "global_num_experts", local_experts))
+        emap = getattr(layer, "expert_map", None)
+        if emap is None:
+            local_to_global = list(range(local_experts))
+        else:
+            local_to_global = [-1] * local_experts
+            for g_id, l_id in enumerate(emap.detach().cpu().tolist()):
+                if l_id >= 0:
+                    local_to_global[int(l_id)] = g_id
+            if any(g < 0 for g in local_to_global):
+                raise RuntimeError(
+                    f"{layer.layer_name}: incomplete local_to_global expert map "
+                    f"(global_E={global_experts}, local_E={local_experts}, "
+                    f"ep_rank={self.moe.ep_rank})"
+                )
+        layer._hi2v5_global_num_experts = global_experts
         lo = tp_rank * inter_part
         hi = (tp_rank + 1) * inter_part
         req = set(hv5.FIELDS_V5) | {"part_off"}
@@ -180,10 +208,10 @@ class HI2V5MoEMethod(FusedMoEMethodBase):
                     )
                 rows_per_part = inter_full if stage == "w13" else hidden_size
                 k_full = hidden_size if stage == "w13" else inter_full
-                if tp_size > 1:
+                if tp_size > 1 or emap is not None:
                     raw_cpu = hv5.canonicalize_stack_v5(raw_dict)
                     raw_dict.clear()
-                    sliced_cpu, col_off, act_offset = hv5.slice_stack_v5(
+                    sliced_cpu, col_off, act_offset = hv5.slice_stack_v5_ep(
                         raw_cpu,
                         stage,
                         parts=nparts,
@@ -191,7 +219,8 @@ class HI2V5MoEMethod(FusedMoEMethodBase):
                         k=k_full,
                         lo=lo,
                         hi=hi,
-                        experts=num_experts,
+                        local_to_global=local_to_global,
+                        global_experts=global_experts,
                         rot_in=self.rot_in,
                     )
                     del raw_cpu
@@ -205,7 +234,7 @@ class HI2V5MoEMethod(FusedMoEMethodBase):
                         for k, v in hv5.canonicalize_stack_v5(raw_dict).items()
                     }
                     raw_dict.clear()
-                    sliced, col_off, act_offset = hv5.slice_stack_v5(
+                    sliced, col_off, act_offset = hv5.slice_stack_v5_ep(
                         raw,
                         stage,
                         parts=nparts,
@@ -213,7 +242,8 @@ class HI2V5MoEMethod(FusedMoEMethodBase):
                         k=k_full,
                         lo=lo,
                         hi=hi,
-                        experts=num_experts,
+                        local_to_global=local_to_global,
+                        global_experts=global_experts,
                         rot_in=self.rot_in,
                     )
                     del raw
@@ -315,32 +345,66 @@ class HI2V5MoEMethod(FusedMoEMethodBase):
         device = x.device
         pairs = tokens * top_k
         num_experts = int(layer._hi2v5_num_experts)
+        global_num_experts = int(
+            getattr(layer, "_hi2v5_global_num_experts", num_experts)
+        )
         inter_dim = int(layer._hi2v5_inter_per_part)
         hidden_dim = int(layer._hi2v5_hidden_size)
         if tokens == 0:
             return x.new_empty((0, hidden_dim))
 
         x16 = x.to(torch.float16).contiguous()
-        flat = topk_ids.to(torch.int32).reshape(-1).contiguous()
-        prefill = tokens >= self.prefill_min_tokens and num_experts <= 1024
-        bm = _BLOCK_M_WIDE if prefill else _block_size_m(tokens, top_k, num_experts)
+        ws = _get_workspace(device)
+        emap = getattr(layer, "expert_map", None)
+        use_fused = os.environ.get("VLLM_HI2_FUSED_FORWARD", "1") != "0"
+        use_direct = use_fused and tokens <= self.direct_decode_max_tokens
 
-        sorted_ids, expert_ids, ntpp = moe_align_block_size(
-            flat.view(pairs, 1),
-            bm,
-            num_experts,
-            pad_sorted_ids=True,
-            ignore_invalid_experts=True,
-        )
+        if emap is None:
+            flat = topk_ids.to(torch.int32).reshape(-1).contiguous()
+            flat_global = flat
+        else:
+            emap_i32 = (
+                emap if emap.dtype == torch.int32 else emap.to(torch.int32)
+            ).contiguous()
+            flat_ids = topk_ids.reshape(-1).contiguous()
+            flat = ws.ensure_eids(pairs)
+            ops.fitq_map_eids_rdna2(flat_ids, emap_i32, flat)
+            flat_global = (
+                None
+                if use_direct
+                else topk_ids.to(torch.int32).reshape(-1).contiguous()
+            )
+
+        if use_direct:
+            sorted_ids = ws.empty_i32
+            expert_ids = ws.empty_i32
+            ntpp = ws.ntpp_zero
+            cta = None
+            bm = 1
+        else:
+            assert flat_global is not None
+            prefill = tokens >= self.prefill_min_tokens and num_experts <= 1024
+            bm = (
+                _BLOCK_M_WIDE
+                if prefill
+                else _block_size_m(tokens, top_k, global_num_experts)
+            )
+            sorted_ids, expert_ids, ntpp = moe_align_block_size(
+                flat_global.view(pairs, 1),
+                bm,
+                global_num_experts,
+                expert_map=emap,
+                pad_sorted_ids=True,
+                ignore_invalid_experts=True,
+            )
+            cta = (
+                ops.moe_prefill_cta_rdna2(expert_ids, ntpp, num_experts, bm)
+                if prefill
+                else None
+            )
 
         w13, w2 = layer._hi2v5_weights["w13"], layer._hi2v5_weights["w2"]
         k13, k2 = layer._hi2v5_k["w13"], layer._hi2v5_k["w2"]
-        cta = (
-            ops.moe_prefill_cta_rdna2(expert_ids, ntpp, num_experts, bm)
-            if prefill
-            else None
-        )
-        ws = _get_workspace(device)
         out = torch.empty(tokens, hidden_dim, dtype=torch.float16, device=device)
         topk_w_f32 = (
             topk_weights
@@ -355,7 +419,6 @@ class HI2V5MoEMethod(FusedMoEMethodBase):
             max(x13_rows, pairs),
             need_f16,
         )
-        use_fused = os.environ.get("VLLM_HI2_FUSED_FORWARD", "1") != "0"
         if use_fused:
             ops.hi2_moe_forward_a8_rdna2(
                 x16,

@@ -516,6 +516,120 @@ def slice_stack_v5(
     return out, col_off, act_offset
 
 
+def select_experts_stack_v5(
+    t: dict[str, torch.Tensor],
+    local_to_global: list[int],
+    *,
+    parts: int,
+    rows_per_part: int,
+    global_experts: int,
+) -> dict[str, torch.Tensor]:
+    """Extract only the ``local_to_global`` experts from a stacked HI2 v5 dict."""
+    if local_to_global == list(range(global_experts)):
+        return t
+
+    po = t["part_off"].to(torch.int64)
+    bo = t["block_off"].to(torch.int64)
+    bn = t["block_nbits"].to(torch.uint8)
+    codes = t["codes"].reshape(-1)
+    rs = t["row_scale"]
+    if po.numel() != global_experts * parts + 1:
+        raise ValueError(
+            f"hi2v5: part_off length {po.numel()} != {global_experts * parts + 1}"
+        )
+    actual_rpp = int(po[1] - po[0])
+    if actual_rpp != rows_per_part:
+        raise ValueError(f"hi2v5: rows_per_part={actual_rpp} != {rows_per_part}")
+
+    blocks_per_part = math.ceil(rows_per_part / ROW_GROUP_V5)
+    c_chunks: list[torch.Tensor] = []
+    bn_chunks: list[torch.Tensor] = []
+    rs_chunks: list[torch.Tensor] = []
+    bo_parts: list[int] = [0]
+    slice_indices: list[int] = []
+    off = 0
+    for g_id in local_to_global:
+        for pt in range(parts):
+            p_idx = g_id * parts + pt
+            slice_indices.append(p_idx)
+            g_start = p_idx * blocks_per_part
+            g_end = g_start + blocks_per_part
+            w_start = int(bo[g_start])
+            w_end = int(bo[g_end])
+            c_chunks.append(codes[w_start:w_end])
+            for g in range(g_start + 1, g_end + 1):
+                bo_parts.append(off + (int(bo[g]) - w_start))
+            off += w_end - w_start
+            bn_chunks.append(bn[g_start:g_end])
+            rs_chunks.append(rs[int(po[p_idx]) : int(po[p_idx + 1])])
+
+    local_slices = len(local_to_global) * parts
+    out: dict[str, torch.Tensor] = {
+        "codes": torch.cat(c_chunks).contiguous() if c_chunks else codes.new_empty(0),
+        "block_off": torch.tensor(bo_parts, dtype=torch.int32, device=codes.device),
+        "block_nbits": torch.cat(bn_chunks).contiguous(),
+        "row_scale": torch.cat(rs_chunks).contiguous(),
+        "part_off": torch.cumsum(
+            torch.tensor(
+                [0] + [rows_per_part] * local_slices,
+                dtype=torch.int64,
+                device=codes.device,
+            ),
+            0,
+        ).to(torch.int32),
+    }
+    if t.get("col_scale") is not None:
+        idx_t = torch.tensor(
+            local_to_global, dtype=torch.long, device=t["col_scale"].device
+        )
+        out["col_scale"] = t["col_scale"].index_select(0, idx_t).contiguous()
+    for nb in QUANT_NBITS_V5:
+        cb = _get_cb(t, nb)
+        if cb is not None:
+            if cb.ndim == 2:
+                s_idx_t = torch.tensor(
+                    slice_indices, dtype=torch.long, device=cb.device
+                )
+                out[f"cb{nb}"] = cb.index_select(0, s_idx_t).contiguous()
+            else:
+                out[f"cb{nb}"] = cb.contiguous()
+    return out
+
+
+def slice_stack_v5_ep(
+    t: dict[str, torch.Tensor],
+    stage: str,
+    *,
+    parts: int,
+    rows_per_part: int,
+    k: int,
+    lo: int,
+    hi: int,
+    local_to_global: list[int],
+    global_experts: int,
+    rot_in: int = 128,
+) -> tuple[dict[str, torch.Tensor], int, int]:
+    """Slice a stacked ``hi2v5`` MoE container for an EP+TP rank."""
+    selected = select_experts_stack_v5(
+        t,
+        local_to_global,
+        parts=parts,
+        rows_per_part=rows_per_part,
+        global_experts=global_experts,
+    )
+    return slice_stack_v5(
+        selected,
+        stage,
+        parts=parts,
+        rows_per_part=rows_per_part,
+        k=k,
+        lo=lo,
+        hi=hi,
+        experts=len(local_to_global),
+        rot_in=rot_in,
+    )
+
+
 def pack_codebooks_i8_v5(
     cb2: torch.Tensor | None,
     cb3: torch.Tensor | None,

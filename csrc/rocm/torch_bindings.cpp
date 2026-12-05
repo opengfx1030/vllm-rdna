@@ -111,6 +111,18 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "int design=-1, Tensor? w_colsum=None, bool asym=False, "
       "Tensor? shift=None) -> Tensor");
   rocm_ops.impl("gemm_w8a8_i8_rdna2", torch::kCUDA, &gemm_w8a8_i8_rdna2);
+  rocm_ops.def(
+      "gemm_w8a8_i8_prequant_rdna2(Tensor x_i8, Tensor x_sc, Tensor w_i8, "
+      "Tensor w_scale_f32, Tensor! out, int out_col_off=0, int design=-1) "
+      "-> ()");
+  rocm_ops.impl("gemm_w8a8_i8_prequant_rdna2", torch::kCUDA,
+                &gemm_w8a8_i8_prequant_rdna2);
+  rocm_ops.def(
+      "gemm_w8a8_i8_prequant_multiseg_rdna2(Tensor x_i8_all, Tensor x_sc_all, "
+      "Tensor w_i8, Tensor w_scale_f32, Tensor! out, int end0, int end1) "
+      "-> ()");
+  rocm_ops.impl("gemm_w8a8_i8_prequant_multiseg_rdna2", torch::kCUDA,
+                &gemm_w8a8_i8_prequant_multiseg_rdna2);
   // int8 shadow -> fp16 for the VLLM_RDNA_DENSE_INT8_ONLY prefill dequant.
   rocm_ops.def(
       "dequant_i8_f16_rdna2(Tensor weight_i8, Tensor scale, Tensor! out) "
@@ -1985,11 +1997,27 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
   rocm_ops.impl("hi2v5_transform_i8_rdna2", torch::kCUDA,
                 &hi2v5_transform_i8_rdna2);
   rocm_ops.def(
+      "hi2v5_transform_i8_batched_rdna2(Tensor x, Tensor inv_col_scales, "
+      "int col_seed, int col_off, int rot_in, Tensor! out_i8, "
+      "Tensor! out_sc) -> ()");
+  rocm_ops.impl("hi2v5_transform_i8_batched_rdna2", torch::kCUDA,
+                &hi2v5_transform_i8_batched_rdna2);
+  rocm_ops.def(
       "hi2v5_dense_gemm_a8_rdna2(Tensor x_i8, Tensor x_sc, Tensor codes, "
       "Tensor block_off, Tensor block_nbits, Tensor row_scale, Tensor cb2_i8, "
-      "Tensor cb3_i8, Tensor cb4_i8, Tensor! out) -> ()");
+      "Tensor cb3_i8, Tensor cb4_i8, Tensor! out, int out_col_off=0) -> ()");
   rocm_ops.impl("hi2v5_dense_gemm_a8_rdna2", torch::kCUDA,
                 &hi2v5_dense_gemm_a8_rdna2);
+  rocm_ops.def(
+      "hi2v5_int8row_lookup_rdna2(Tensor weight_i8, Tensor scale_f16, "
+      "Tensor ids, Tensor! out, int start=0, int end=-1) -> ()");
+  rocm_ops.impl("hi2v5_int8row_lookup_rdna2", torch::kCUDA,
+                &hi2v5_int8row_lookup_rdna2);
+  rocm_ops.def(
+      "hi2v5_gate_sigmoid_mul_rdna2(Tensor x, Tensor gate_weight, "
+      "Tensor! out) -> ()");
+  rocm_ops.impl("hi2v5_gate_sigmoid_mul_rdna2", torch::kCUDA,
+                &hi2v5_gate_sigmoid_mul_rdna2);
 
   // FITQ RDNA2 kernels (csrc/rocm/fitq_rdna2.cu).
   rocm_ops.def(

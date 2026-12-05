@@ -10,7 +10,6 @@ import torch
 import torch.nn.functional as F
 
 from vllm import _custom_ops as ops
-from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     QKVParallelLinear,
@@ -37,6 +36,19 @@ def hi2v5_kernels_available() -> bool:
         and hasattr(torch.ops, "_rocm_C")
         and hasattr(torch.ops._rocm_C, "hi2v5_transform_i8_rdna2")
         and hasattr(torch.ops._rocm_C, "hi2v5_dense_gemm_a8_rdna2")
+    )
+
+
+def hi2v5_prequant_w8a8_available() -> bool:
+    """Return True when pre-quantized W8A8 sdot4 prefill GEMM is compiled."""
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx10x
+
+    return (
+        on_gfx10x()
+        and hasattr(torch.ops, "_rocm_C")
+        and hasattr(torch.ops._rocm_C, "gemm_w8a8_i8_prequant_rdna2")
     )
 
 
@@ -149,6 +161,7 @@ class HI2V5LinearMethod(QuantizeMethodBase):
         self.use_kernels = (
             hi2v5_kernels_available() if use_kernels is None else bool(use_kernels)
         )
+        self.use_prequant_w8a8 = self.use_kernels and hi2v5_prequant_w8a8_available()
 
     def create_weights(
         self,
@@ -361,6 +374,12 @@ class HI2V5LinearMethod(QuantizeMethodBase):
                         f"_hi2v5_s{seg_idx}_{bk}", buf, persistent=False
                     )
                     seg_entry[bk] = buf
+                is_plain8 = bool((seg_entry["block_nbits"] == 8).all().item())
+                seg_entry["is_plain8"] = is_plain8
+                if is_plain8:
+                    seg_entry["w_i8"] = (
+                        seg_entry["codes"].view(torch.int8).view(row_count, k_part)
+                    )
                 cs_key = (
                     int(inv_cs.data_ptr()) if inv_cs.numel() > 0 else 0,
                     col_off_seg,
@@ -387,6 +406,55 @@ class HI2V5LinearMethod(QuantizeMethodBase):
             segments.append(seg_entry)
 
         layer._hi2v5_segments = segments
+        layer._hi2v5_multiseg = None
+        if (
+            self.use_kernels
+            and self.use_prequant_w8a8
+            and self.rot_out == 1
+            and 2 <= len(segments) <= 3
+            and all(
+                s.get("is_plain8", False)
+                and s["k"] == k_part
+                and s["col_off"] == col_off_seg
+                and int(s["k"]) % 16 == 0
+                for s in segments
+            )
+            and hasattr(torch.ops._rocm_C, "hi2v5_transform_i8_batched_rdna2")
+            and hasattr(torch.ops._rocm_C, "gemm_w8a8_i8_prequant_multiseg_rdna2")
+        ):
+            rows_per_seg = [int(s["rows"]) for s in segments]
+            w_i8_cat = torch.cat([s["w_i8"] for s in segments], dim=0).contiguous()
+            rs_cat = torch.cat([s["row_scale"] for s in segments], dim=0).contiguous()
+            inv_cs_list = [
+                s["inv_col_scale"]
+                if s["inv_col_scale"].numel() > 0
+                else torch.ones(k_part, dtype=torch.float16, device=device)
+                for s in segments
+            ]
+            inv_cs_stack = torch.stack(inv_cs_list, dim=0).contiguous()
+            for seg_idx, s in enumerate(segments):
+                for bk in list(s.keys()):
+                    if isinstance(s[bk], torch.Tensor):
+                        del s[bk]
+                    attr = f"_hi2v5_s{seg_idx}_{bk}"
+                    if hasattr(layer, attr):
+                        delattr(layer, attr)
+            layer.register_buffer("_hi2v5_ms_w_i8", w_i8_cat, persistent=False)
+            layer.register_buffer("_hi2v5_ms_row_scale", rs_cat, persistent=False)
+            layer.register_buffer("_hi2v5_ms_inv_cs", inv_cs_stack, persistent=False)
+            end0 = rows_per_seg[0]
+            end1 = end0 + rows_per_seg[1]
+            layer._hi2v5_multiseg = {
+                "s": len(rows_per_seg),
+                "k": k_part,
+                "col_off": col_off_seg,
+                "total_rows": sum(rows_per_seg),
+                "end0": end0,
+                "end1": end1,
+                "w_i8": w_i8_cat,
+                "row_scale": rs_cat,
+                "inv_cs": inv_cs_stack,
+            }
 
     def apply(
         self,
@@ -398,10 +466,15 @@ class HI2V5LinearMethod(QuantizeMethodBase):
         x2 = x.reshape(-1, orig_shape[-1])
         m, k = x2.shape
         segments: list[dict[str, Any]] = layer._hi2v5_segments
+        ms: dict[str, Any] | None = getattr(layer, "_hi2v5_multiseg", None)
         expected_out = (
             int(layer.num_embeddings_per_partition)
             if isinstance(layer, ParallelLMHead)
-            else sum(int(s["rows"]) for s in segments)
+            else (
+                int(ms["total_rows"])
+                if ms is not None
+                else sum(int(s["rows"]) for s in segments)
+            )
         )
         if m == 0:
             y = x.new_empty((0, expected_out))
@@ -409,44 +482,125 @@ class HI2V5LinearMethod(QuantizeMethodBase):
 
         if self.use_kernels:
             x16 = x2.to(torch.float16).contiguous()
-            x_i8 = torch.empty((m, k), dtype=torch.int8, device=x.device)
-            x_sc = torch.empty((m,), dtype=torch.float32, device=x.device)
-            outs: list[torch.Tensor] = []
-            for seg in segments:
-                if seg.get("needs_transform", True):
-                    ops.hi2v5_transform_i8_rdna2(
-                        x16,
-                        seg["inv_col_scale"],
-                        self.col_seed,
-                        seg["col_off"],
-                        self.rot_in,
-                        x_i8,
-                        x_sc,
+            if ms is not None:
+                x_i8_all = torch.empty(
+                    (ms["s"], m, k), dtype=torch.int8, device=x.device
+                )
+                x_sc_all = torch.empty(
+                    (ms["s"], m), dtype=torch.float32, device=x.device
+                )
+                y = torch.empty(
+                    (m, ms["total_rows"]), dtype=torch.float16, device=x.device
+                )
+                ops.hi2v5_transform_i8_batched_rdna2(
+                    x16,
+                    ms["inv_cs"],
+                    self.col_seed,
+                    ms["col_off"],
+                    self.rot_in,
+                    x_i8_all,
+                    x_sc_all,
+                )
+                ops.gemm_w8a8_i8_prequant_multiseg_rdna2(
+                    x_i8_all,
+                    x_sc_all,
+                    ms["w_i8"],
+                    ms["row_scale"],
+                    y,
+                    ms["end0"],
+                    ms["end1"],
+                )
+            elif self.rot_out == 1:
+                x_i8 = torch.empty((m, k), dtype=torch.int8, device=x.device)
+                x_sc = torch.empty((m,), dtype=torch.float32, device=x.device)
+                total_rows = sum(int(s["rows"]) for s in segments)
+                y = torch.empty((m, total_rows), dtype=torch.float16, device=x.device)
+                col_off = 0
+                for seg in segments:
+                    if seg.get("needs_transform", True):
+                        ops.hi2v5_transform_i8_rdna2(
+                            x16,
+                            seg["inv_col_scale"],
+                            self.col_seed,
+                            seg["col_off"],
+                            self.rot_in,
+                            x_i8,
+                            x_sc,
+                        )
+                    if self.use_prequant_w8a8 and seg.get("is_plain8", False):
+                        ops.gemm_w8a8_i8_prequant_rdna2(
+                            x_i8,
+                            x_sc,
+                            seg["w_i8"],
+                            seg["row_scale"],
+                            y,
+                            col_off,
+                            -1,
+                        )
+                    else:
+                        ops.hi2v5_dense_gemm_a8_rdna2(
+                            x_i8,
+                            x_sc,
+                            seg["codes"],
+                            seg["block_off"],
+                            seg["block_nbits"],
+                            seg["row_scale"],
+                            seg["cb2_i8"],
+                            seg["cb3_i8"],
+                            seg["cb4_i8"],
+                            y,
+                            col_off,
+                        )
+                    col_off += int(seg["rows"])
+            else:
+                x_i8 = torch.empty((m, k), dtype=torch.int8, device=x.device)
+                x_sc = torch.empty((m,), dtype=torch.float32, device=x.device)
+                outs: list[torch.Tensor] = []
+                for seg in segments:
+                    if seg.get("needs_transform", True):
+                        ops.hi2v5_transform_i8_rdna2(
+                            x16,
+                            seg["inv_col_scale"],
+                            self.col_seed,
+                            seg["col_off"],
+                            self.rot_in,
+                            x_i8,
+                            x_sc,
+                        )
+                    seg_out = torch.empty(
+                        (m, seg["rows"]), dtype=torch.float16, device=x.device
                     )
-                seg_out = torch.empty(
-                    (m, seg["rows"]), dtype=torch.float16, device=x.device
-                )
-                ops.hi2v5_dense_gemm_a8_rdna2(
-                    x_i8,
-                    x_sc,
-                    seg["codes"],
-                    seg["block_off"],
-                    seg["block_nbits"],
-                    seg["row_scale"],
-                    seg["cb2_i8"],
-                    seg["cb3_i8"],
-                    seg["cb4_i8"],
-                    seg_out,
-                )
-                if self.rot_out > 1:
+                    if self.use_prequant_w8a8 and seg.get("is_plain8", False):
+                        ops.gemm_w8a8_i8_prequant_rdna2(
+                            x_i8,
+                            x_sc,
+                            seg["w_i8"],
+                            seg["row_scale"],
+                            seg_out,
+                            0,
+                            -1,
+                        )
+                    else:
+                        ops.hi2v5_dense_gemm_a8_rdna2(
+                            x_i8,
+                            x_sc,
+                            seg["codes"],
+                            seg["block_off"],
+                            seg["block_nbits"],
+                            seg["row_scale"],
+                            seg["cb2_i8"],
+                            seg["cb3_i8"],
+                            seg["cb4_i8"],
+                            seg_out,
+                        )
                     seg_out = hv5.unrot_output_1d_v5(
                         seg_out,
                         rot_out=self.rot_out,
                         row_seed=self.row_seed,
                         row_off=seg["row_off"],
                     ).to(torch.float16)
-                outs.append(seg_out)
-            y = outs[0] if len(outs) == 1 else torch.cat(outs, dim=-1)
+                    outs.append(seg_out)
+                y = outs[0] if len(outs) == 1 else torch.cat(outs, dim=-1)
         else:
             outs = []
             for seg in segments:
@@ -471,12 +625,6 @@ class HI2V5LinearMethod(QuantizeMethodBase):
 
         if isinstance(layer, ParallelLMHead) and y.shape[-1] < expected_out:
             y = F.pad(y, (0, expected_out - y.shape[-1]))
-        if (
-            isinstance(layer, RowParallelLinear)
-            and layer.reduce_results
-            and layer.tp_size > 1
-        ):
-            y = tensor_model_parallel_all_reduce(y)
         y = y.to(orig_dtype := layer.hi2v5_params_dtype)
         if bias is not None:
             y = y + bias.to(orig_dtype)
