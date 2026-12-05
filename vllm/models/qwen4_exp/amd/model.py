@@ -506,10 +506,19 @@ class Qwen4ExpModel(nn.Module):
             if layer_type in _QSA_LAYER_TYPES
             and getattr(config, "indexer_n_heads", None) is not None
         )
+        embed_quant = (
+            vllm_config.quant_config
+            if vllm_config.quant_config is not None
+            and vllm_config.quant_config.get_name() == "hi2"
+            else None
+        )
         self.embed_tokens: VocabParallelEmbedding | PPMissingLayer
         if get_pp_group().is_first_rank:
             self.embed_tokens = VocabParallelEmbedding(
-                self.vocab_size, config.hidden_size
+                self.vocab_size,
+                config.hidden_size,
+                quant_config=embed_quant,
+                prefix=maybe_prefix(prefix, "embed_tokens"),
             )
         else:
             self.embed_tokens = PPMissingLayer()
