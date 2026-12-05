@@ -15,6 +15,9 @@ import torch.nn.functional as F
 from safetensors.torch import save_file
 
 from vllm import _custom_ops as ops
+from vllm.model_executor.layers.linear import (
+    MergedColumnParallelLinear,
+)
 from vllm.model_executor.layers.quantization.hi2 import HI2Config
 from vllm.model_executor.layers.quantization.hi2_v5_embedding import (
     HI2V5Int8RowEmbeddingMethod,
@@ -706,3 +709,451 @@ def test_hi2v5_moe_per_slice_cb4_i8_gpu_parity():
     cos = F.cosine_similarity(out.float().reshape(-1), ref.float().reshape(-1), dim=0)
     assert float(cos) > 0.9995
     torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.skipif(
+    not hi2v5_kernels_available()
+    or not hasattr(torch.ops._rocm_C, "gemm_w8a8_i8_prequant_rdna2"),
+    reason="requires gfx1030 gemm_w8a8_i8_prequant_rdna2 kernel",
+)
+@pytest.mark.parametrize("m", [9, 12, 24, 64, 512])
+def test_hi2v5_plain8_prequant_w8a8_and_col_off_gpu(m: int):
+    device = torch.device("cuda:0")
+    g = torch.Generator(device="cpu").manual_seed(101 + m)
+    k = 256
+    r0, r1 = 128, 192
+    t0 = _make_synthetic_linear_v5(
+        r0, k, [8, 8], seed=11 + m, with_col_scale=False, with_cb_tables=False
+    )
+    t1 = _make_synthetic_linear_v5(
+        r1, k, [8, 8, 8], seed=29 + m, with_col_scale=True, with_cb_tables=False
+    )
+    t0["row_scale"] *= 0.05
+    t1["row_scale"] *= 0.05
+
+    method = HI2V5LinearMethod(
+        optional_fields=frozenset({"col_scale"}), rot_in=128, use_kernels=True
+    )
+    layer: Any = object.__new__(MergedColumnParallelLinear)
+    torch.nn.Module.__init__(layer)
+    layer.tp_rank = 0
+    layer.tp_size = 1
+    layer.output_sizes = [r0, r1]
+    layer.prefix = "test.plain8_merged"
+    method.create_weights(layer, k, [r0, r1], k, r0 + r1, torch.float16)
+    for sid, part in ((0, t0), (1, t1)):
+        for fld, val in part.items():
+            param = getattr(layer, f"hi2v5_{fld}")
+            param.weight_loader(param, val, shard_id=sid)
+    layer.to(device)
+    method.process_weights_after_loading(layer)
+
+    assert len(layer._hi2v5_segments) == 2
+    assert all(s["is_plain8"] for s in layer._hi2v5_segments)
+
+    x = torch.randn((m, k), generator=g, dtype=torch.float16).to(device)
+    out = method.apply(layer, x)
+    ref0 = hv5.reference_linear_v5(x.cpu(), t0, rot_in=128).to(device)
+    ref1 = hv5.reference_linear_v5(x.cpu(), t1, rot_in=128).to(device)
+    ref = torch.cat([ref0, ref1], dim=-1)
+    cos = F.cosine_similarity(out.float().reshape(-1), ref.float().reshape(-1), dim=0)
+    assert float(cos) > 0.999
+    torch.testing.assert_close(out, ref, atol=3e-2, rtol=2e-2)
+
+
+@pytest.mark.skipif(
+    not hi2v5_moe_kernels_available(), reason="requires gfx1030 HI2 A8 MoE HIP kernels"
+)
+@pytest.mark.parametrize("tokens", [1, 8, 24, 32, 64])
+def test_hi2v5_moe_ep4_direct_and_prefill_gpu(tokens: int):
+    device = torch.device("cuda:0")
+    g = torch.Generator(device="cpu").manual_seed(211 + tokens)
+    global_experts, ep_size, top_k = 16, 4, 4
+    local_experts = global_experts // ep_size
+    hidden, inter = 256, 128
+    w13 = _make_synthetic_stack_v5(global_experts, 2, inter, hidden, [4], seed=61)
+    w2 = _make_synthetic_stack_v5(
+        global_experts, 1, hidden, inter, [4], seed=62, with_col_scale=True
+    )
+    w13["row_scale"] *= 0.05
+    w2["row_scale"] *= 0.05
+
+    x = torch.randn((tokens, hidden), generator=g, dtype=torch.float16).to(device)
+    # Include both active and remote-only tokens for EP ranks.
+    if tokens == 1:
+        topk_ids = torch.tensor([[0, 4, 8, 12]], dtype=torch.int32, device=device)
+    else:
+        topk_ids = torch.stack(
+            [torch.randperm(global_experts, generator=g)[:top_k] for _ in range(tokens)]
+        ).to(device=device, dtype=torch.int32)
+        topk_ids[0] = torch.tensor([0, 1, 2, 3], dtype=torch.int32, device=device)
+    topk_w = torch.softmax(torch.randn((tokens, top_k), generator=g), dim=-1).to(
+        device=device, dtype=torch.float32
+    )
+
+    class _DummyRouted:
+        activation = "silu"
+        swiglu_limit = None
+
+    out_total = torch.zeros((tokens, hidden), dtype=torch.float16, device=device)
+    for ep_rank in range(ep_size):
+        emap = torch.full((global_experts,), -1, dtype=torch.int32)
+        lo_e = ep_rank * local_experts
+        emap[lo_e : lo_e + local_experts] = torch.arange(
+            local_experts, dtype=torch.int32
+        )
+        dummy_moe_cfg = SimpleNamespace(
+            moe_parallel_config=SimpleNamespace(use_ep=True),
+            tp_rank=0,
+            tp_size=1,
+            ep_rank=ep_rank,
+            ep_size=ep_size,
+            swiglu_limit=None,
+        )
+        method = HI2V5MoEMethod(dummy_moe_cfg, codebook="gauss_lm_i8", rot_in=128)
+        layer: Any = _DummyRouted()
+        layer.layer_name = f"test.ep_rank{ep_rank}"
+        layer.global_num_experts = global_experts
+        layer.expert_map = emap.to(device)
+        layer._hi2v5_staging = {
+            "gate_up": {k: v.clone() for k, v in w13.items()},
+            "down": {k: v.clone() for k, v in w2.items()},
+        }
+        layer._hi2v5_weights = {}
+        layer._hi2v5_col_off = {}
+        layer._hi2v5_act_offset = {}
+        layer._hi2v5_k = {}
+        layer._hi2v5_max_tiles64 = {}
+        layer._hi2v5_max_tiles128 = {}
+        layer._hi2v5_max_tiles512 = {}
+        layer._hi2v5_hidden_size = hidden
+        layer._hi2v5_inter_per_part = inter
+        layer._hi2v5_num_experts = local_experts
+        layer._hi2v5_processed = False
+        layer.w13_weight = torch.empty(1, device=device)
+        layer.register_buffer = lambda name, tensor, persistent=False, _l=layer: (
+            setattr(_l, name, tensor)
+        )
+
+        method.process_weights_after_loading(layer)
+        out_total = out_total + method.apply(layer, x, topk_w, topk_ids, None, None)
+
+    ref = hv5.reference_moe_v5(
+        x.cpu(),
+        w13,
+        w2,
+        topk_w.cpu(),
+        topk_ids.cpu(),
+        codebook="gauss_lm_i8",
+        rot_in=128,
+    ).to(device)
+    cos = F.cosine_similarity(
+        out_total.float().reshape(-1), ref.float().reshape(-1), dim=0
+    )
+    assert float(cos) > 0.9995
+    torch.testing.assert_close(out_total, ref, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or not hasattr(torch.ops._rocm_C, "hi2v5_int8row_lookup_rdna2"),
+    reason="requires gfx1030 hi2v5_int8row_lookup_rdna2 kernel",
+)
+@pytest.mark.parametrize("use_pinned", [False, True])
+@pytest.mark.parametrize("id_dtype", [torch.int32, torch.int64])
+def test_hi2v5_int8row_lookup_cuda_and_pinned_gpu(
+    use_pinned: bool, id_dtype: torch.dtype
+):
+    device = torch.device("cuda:0")
+    g = torch.Generator(device="cpu").manual_seed(303)
+    v_local, width = 120, 256
+    start, end = 50, 170
+    w_i8_cpu = torch.randint(-127, 128, (v_local, width), generator=g, dtype=torch.int8)
+    sc_cpu = (0.01 + 0.05 * torch.rand(v_local, generator=g)).to(torch.float16)
+
+    if use_pinned:
+        w_src = torch.empty(
+            w_i8_cpu.shape, dtype=torch.int8, device="cpu", pin_memory=True
+        )
+        w_src.copy_(w_i8_cpu)
+        s_src = torch.empty(
+            sc_cpu.shape, dtype=torch.float16, device="cpu", pin_memory=True
+        )
+        s_src.copy_(sc_cpu)
+    else:
+        w_src = w_i8_cpu.to(device)
+        s_src = sc_cpu.to(device)
+
+    ids_cpu = torch.tensor([50, 77, 169, 10, 170, -1, 100], dtype=id_dtype)
+    ids_dev = ids_cpu.to(device)
+    out = torch.empty((ids_cpu.numel(), width), dtype=torch.float16, device=device)
+    ops.hi2v5_int8row_lookup_rdna2(w_src, s_src, ids_dev, out, start, end)
+
+    expected = torch.zeros((ids_cpu.numel(), width), dtype=torch.float16)
+    for idx, tok in enumerate(ids_cpu.tolist()):
+        if start <= tok < end:
+            loc = tok - start
+            expected[idx] = (w_i8_cpu[loc].float() * sc_cpu[loc].float()).to(
+                torch.float16
+            )
+    torch.testing.assert_close(out, expected.to(device), atol=1e-3, rtol=1e-3)
+
+
+def test_hi2v5_ple_disk_table_and_worker_regex(tmp_path):
+    import numpy as np
+
+    from vllm.models.qwen4_exp.common.hi2v5_ple_embedding import (
+        Hi2v5NgramTable,
+    )
+    from vllm.v1.ple_offload.worker import _ple_disk_shard_of
+
+    pfx = "language_model.model.layers.1.ple.ple_embedding.ngram_embedding"
+    assert _ple_disk_shard_of(f"{pfx}.shard_0.weight") == pfx
+    assert _ple_disk_shard_of(f"{pfx}.shard_3.hi2v5_row_i8") == pfx
+    assert _ple_disk_shard_of(f"{pfx}.shard_3.hi2v5_row_scale") == pfx
+    assert _ple_disk_shard_of(f"{pfx}.layer_multipliers") is None
+
+    g = torch.Generator(device="cpu").manual_seed(404)
+    sh0_i8 = torch.randint(-127, 128, (64, 160), generator=g, dtype=torch.int8)
+    sh0_sc = (0.01 + 0.03 * torch.rand(64, generator=g)).to(torch.float16)
+    sh1_i8 = torch.randint(-127, 128, (40, 160), generator=g, dtype=torch.int8)
+    sh1_sc = (0.01 + 0.03 * torch.rand(40, generator=g)).to(torch.float16)
+
+    f0 = str(tmp_path / "ple0.safetensors")
+    f1 = str(tmp_path / "ple1.safetensors")
+    save_file(
+        {
+            f"{pfx}.shard_0.hi2v5_row_i8": sh0_i8,
+            f"{pfx}.shard_0.hi2v5_row_scale": sh0_sc,
+        },
+        f0,
+    )
+    save_file(
+        {
+            f"{pfx}.shard_1.hi2v5_row_i8": sh1_i8,
+            f"{pfx}.shard_1.hi2v5_row_scale": sh1_sc,
+        },
+        f1,
+    )
+    payload = {
+        "prefix": pfx,
+        "rows": 104,
+        "width": 160,
+        "shards": [
+            {
+                "start": 0,
+                "rows": 64,
+                "i8_file": f0,
+                "i8_key": f"{pfx}.shard_0.hi2v5_row_i8",
+                "scale_file": f0,
+                "scale_key": f"{pfx}.shard_0.hi2v5_row_scale",
+            },
+            {
+                "start": 64,
+                "rows": 40,
+                "i8_file": f1,
+                "i8_key": f"{pfx}.shard_1.hi2v5_row_i8",
+                "scale_file": f1,
+                "scale_key": f"{pfx}.shard_1.hi2v5_row_scale",
+            },
+        ],
+    }
+    tbl = Hi2v5NgramTable(payload)
+    tbl.populate_page_tables()
+    ids = torch.tensor([0, 63, 64, 103, 12, 103], dtype=torch.int64)
+    full_i8 = torch.cat([sh0_i8, sh1_i8], dim=0)
+    full_sc = torch.cat([sh0_sc, sh1_sc], dim=0)
+    expected = full_i8[ids].float() * full_sc[ids].float().unsqueeze(-1)
+
+    out_np = np.empty((ids.numel(), 160), dtype=np.float32)
+    tbl.gather_rows_small(ids.numpy(), out_np)
+    torch.testing.assert_close(torch.from_numpy(out_np), expected, atol=1e-4, rtol=1e-4)
+
+    out_t = torch.empty((ids.numel(), 160), dtype=torch.float16)
+    tbl.gather_into(ids, out_t)
+    torch.testing.assert_close(out_t, expected.to(torch.float16), atol=1e-3, rtol=1e-3)
+
+    # Exercise large gather_into branch (> 1024 ids) as well
+    many_ids = torch.randint(0, 104, (1200,), generator=g, dtype=torch.int64)
+    out_many = torch.empty((1200, 160), dtype=torch.float16)
+    tbl.gather_into(many_ids, out_many)
+    expected_many = (
+        full_i8[many_ids].float() * full_sc[many_ids].float().unsqueeze(-1)
+    ).to(torch.float16)
+    torch.testing.assert_close(out_many, expected_many, atol=1e-3, rtol=1e-3)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU/ROCm device")
+def test_hi2v5_ple_disk_offload_embedding_stage_gpu(tmp_path):
+    from vllm.models.qwen4_exp.common.hi2v5_ple_embedding import (
+        Hi2v5NgramTable,
+        Qwen4ExpPLEHI2V5DiskOffloadEmbedding,
+    )
+
+    device = torch.device("cuda:0")
+    pfx = "language_model.model.layers.1.ple.ple_embedding.ngram_embedding"
+    g = torch.Generator(device="cpu").manual_seed(505)
+    w_i8 = torch.randint(-127, 128, (80, 160), generator=g, dtype=torch.int8)
+    w_sc = (0.01 + 0.03 * torch.rand(80, generator=g)).to(torch.float16)
+    f0 = str(tmp_path / "ple_disk.safetensors")
+    save_file(
+        {f"{pfx}.shard_0.hi2v5_row_i8": w_i8, f"{pfx}.shard_0.hi2v5_row_scale": w_sc},
+        f0,
+    )
+    payload = {
+        "prefix": pfx,
+        "rows": 80,
+        "width": 160,
+        "shards": [
+            {
+                "start": 0,
+                "rows": 80,
+                "i8_file": f0,
+                "i8_key": f"{pfx}.shard_0.hi2v5_row_i8",
+                "scale_file": f0,
+                "scale_key": f"{pfx}.shard_0.hi2v5_row_scale",
+            }
+        ],
+    }
+    emb: Any = object.__new__(Qwen4ExpPLEHI2V5DiskOffloadEmbedding)
+    torch.nn.Module.__init__(emb)
+    emb._table = Hi2v5NgramTable(payload)
+    emb._num_ngram_heads = 4
+    emb.embedding_dim = 160
+    emb._output_dim = 4 * 160
+    emb._host_ids = torch.empty(
+        (16, 4), dtype=torch.int64, device="cpu", pin_memory=True
+    )
+    emb._host_rows = torch.empty(
+        (16, 4, 160), dtype=torch.float16, device="cpu", pin_memory=True
+    )
+    emb._gpu_rows = torch.zeros((16, 4, 160), dtype=torch.float16, device=device)
+
+    for ids in (
+        torch.tensor([[1, 2, 3, 4], [79, 0, 5, 6]], dtype=torch.int64, device=device),
+        torch.randint(0, 80, (12, 4), generator=g, dtype=torch.int64).to(device),
+    ):
+        ntok = ids.shape[0]
+        emb.stage_ids(ids, ntok)
+        out = emb.staged_rows(ntok)
+        exp = (
+            (w_i8[ids.cpu()].float() * w_sc[ids.cpu()].float().unsqueeze(-1))
+            .to(torch.float16)
+            .reshape(ntok, 4 * 160)
+        )
+        torch.testing.assert_close(out, exp.to(device), atol=1e-3, rtol=1e-3)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or not hasattr(torch.ops._rocm_C, "gemm_w8a8_i8_prequant_rdna2"),
+    reason="requires gfx1030 gemm_w8a8_i8_prequant_rdna2 kernel",
+)
+@pytest.mark.parametrize("m", [1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 13, 16, 23, 24, 64])
+@pytest.mark.parametrize("n", [128, 512, 1024, 2048])
+def test_gemm_w8a8_i8_prequant_gemv_and_gemm_gpu(m: int, n: int):
+    device = torch.device("cuda:0")
+    g = torch.Generator(device="cpu").manual_seed(404 + m * 17 + n)
+    k = 1024
+    col_off = 64
+    x_i8 = torch.randint(-127, 128, (m, k), generator=g, dtype=torch.int8).to(device)
+    x_sc = (0.01 + 0.05 * torch.rand(m, generator=g)).to(dtype=torch.float32).to(device)
+    w_i8 = torch.randint(-127, 128, (n, k), generator=g, dtype=torch.int8).to(device)
+    w_sc = (
+        (0.005 + 0.02 * torch.rand(n, generator=g)).to(dtype=torch.float32).to(device)
+    )
+
+    out = torch.full((m, n + col_off), -9.0, dtype=torch.float16, device=device)
+    ops.gemm_w8a8_i8_prequant_rdna2(x_i8, x_sc, w_i8, w_sc, out, col_off, -1)
+
+    ref = (
+        (x_i8.float() @ w_i8.float().t()) * (x_sc.unsqueeze(1) * w_sc.unsqueeze(0))
+    ).to(torch.float16)
+    torch.testing.assert_close(out[:, col_off:], ref, atol=2e-2, rtol=1e-2)
+    assert torch.all(out[:, :col_off] == -9.0)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or not hasattr(torch.ops._rocm_C, "hi2v5_transform_i8_batched_rdna2")
+    or not hasattr(torch.ops._rocm_C, "gemm_w8a8_i8_prequant_multiseg_rdna2"),
+    reason="requires gfx1030 batched transform and multiseg W8A8 kernels",
+)
+@pytest.mark.parametrize("seg_rows", [(512, 512), (2048, 128, 128)])
+@pytest.mark.parametrize("m", [1, 3, 8, 9, 12, 13, 16, 23, 24, 64])
+def test_hi2v5_multiseg_batched_transform_and_gemm_gpu(
+    seg_rows: tuple[int, ...], m: int
+):
+    device = torch.device("cuda:0")
+    g = torch.Generator(device="cpu").manual_seed(505 + len(seg_rows) * 19 + m)
+    k = 2048
+    s_cnt = len(seg_rows)
+    col_seed = 305419896
+    col_off = 0
+    rot_in = 128
+
+    x = (0.2 * torch.randn((m, k), generator=g)).to(dtype=torch.float16).to(device)
+    inv_cs = (
+        (0.5 + torch.rand((s_cnt, k), generator=g)).to(dtype=torch.float16).to(device)
+    )
+    n_tot = sum(seg_rows)
+    w_i8 = torch.randint(-127, 128, (n_tot, k), generator=g, dtype=torch.int8).to(
+        device
+    )
+    w_sc = (
+        (0.005 + 0.02 * torch.rand(n_tot, generator=g))
+        .to(dtype=torch.float32)
+        .to(device)
+    )
+
+    x_i8_all = torch.empty((s_cnt, m, k), dtype=torch.int8, device=device)
+    x_sc_all = torch.empty((s_cnt, m), dtype=torch.float32, device=device)
+    out = torch.empty((m, n_tot), dtype=torch.float16, device=device)
+    end0 = seg_rows[0]
+    end1 = seg_rows[0] + seg_rows[1]
+    ops.hi2v5_transform_i8_batched_rdna2(
+        x, inv_cs, col_seed, col_off, rot_in, x_i8_all, x_sc_all
+    )
+    ops.gemm_w8a8_i8_prequant_multiseg_rdna2(
+        x_i8_all, x_sc_all, w_i8, w_sc, out, end0, end1
+    )
+
+    ref_parts = []
+    r0 = 0
+    for s, rn in enumerate(seg_rows):
+        xi8 = torch.empty((m, k), dtype=torch.int8, device=device)
+        xsc = torch.empty((m,), dtype=torch.float32, device=device)
+        ops.hi2v5_transform_i8_rdna2(x, inv_cs[s], col_seed, col_off, rot_in, xi8, xsc)
+        torch.testing.assert_close(x_i8_all[s], xi8)
+        torch.testing.assert_close(x_sc_all[s], xsc)
+        yo = torch.empty((m, rn), dtype=torch.float16, device=device)
+        ops.gemm_w8a8_i8_prequant_rdna2(
+            xi8, xsc, w_i8[r0 : r0 + rn], w_sc[r0 : r0 + rn], yo, 0, -1
+        )
+        ref_parts.append(yo)
+        r0 += rn
+    ref = torch.cat(ref_parts, dim=-1)
+    torch.testing.assert_close(out, ref, atol=2e-2, rtol=1e-2)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or not hasattr(torch.ops._rocm_C, "hi2v5_gate_sigmoid_mul_rdna2"),
+    reason="requires gfx1030 hi2v5_gate_sigmoid_mul_rdna2 kernel",
+)
+@pytest.mark.parametrize("m", [1, 3, 8, 24, 64])
+def test_hi2v5_gate_sigmoid_mul_gpu(m: int):
+    import torch.nn.functional as F
+
+    device = torch.device("cuda:0")
+    g = torch.Generator(device="cpu").manual_seed(606 + m)
+    h = 2048
+    x = (0.25 * torch.randn((m, h), generator=g)).to(dtype=torch.float16, device=device)
+    w = (0.1 * torch.randn((1, h), generator=g)).to(dtype=torch.float16, device=device)
+    out = (0.5 * torch.randn((m, h), generator=g)).to(
+        dtype=torch.float16, device=device
+    )
+    expected = (F.sigmoid(x.float() @ w.float().t()) * out.float()).to(torch.float16)
+
+    ops.hi2v5_gate_sigmoid_mul_rdna2(x, w, out)
+    torch.testing.assert_close(out, expected, atol=2e-3, rtol=2e-3)

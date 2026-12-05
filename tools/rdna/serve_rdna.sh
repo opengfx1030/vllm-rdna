@@ -265,6 +265,7 @@ fi
 # cannot reach a sibling server of this tree on other cards. An explicit one is kept.
 rdna_default_cache_root
 
+ple_engram_disk=0
 case $PLE in
     bf16)
         unset VLLM_PLE_QUANT_DIR VLLM_PLE_CPU_OFFLOAD
@@ -281,15 +282,20 @@ case $PLE in
             unset VLLM_PLE_CPU_OFFLOAD
         fi
         ;;
-    exl3)
-        # exllamav3 checkpoints ship the table as ngram_embedding.safetensors;
-        # the CPU sidecar mmaps and decodes it (no PLE_QUANT_DIR).
+    exl3 | hi2-disk)
+        # exllamav3 / hi2v5 checkpoints ship the table as ngram_embedding
+        # safetensors; the CPU sidecar mmaps and decodes it (no PLE_QUANT_DIR).
         unset VLLM_PLE_QUANT_DIR
         PLE_QUANT_DIR=
         export VLLM_PLE_CPU_OFFLOAD=1
         export VLLM_PLE_OFFLOAD_READY_TIMEOUT=${VLLM_PLE_OFFLOAD_READY_TIMEOUT:-3600}
         ;;
-    *) rdna_die "PLE must be bf16, int4, int4-disk or exl3 (got '$PLE')." ;;
+    engram-disk)
+        unset VLLM_PLE_QUANT_DIR VLLM_PLE_CPU_OFFLOAD
+        PLE_QUANT_DIR=
+        ple_engram_disk=1
+        ;;
+    *) rdna_die "PLE must be bf16, int4, int4-disk, exl3, hi2-disk or engram-disk (got '$PLE')." ;;
 esac
 
 if [[ $TUNED_CONFIG == 1 ]]; then
@@ -476,6 +482,10 @@ for feat in $FEATURES; do
         *) rdna_die "unknown FEATURES token '$feat' in recipe '$rdse_recipe'." ;;
     esac
 done
+
+if ((ple_engram_disk)); then
+    cmd+=(--engram-config '{"disk_offload":true}')
+fi
 
 if [[ -n ${EXTRA_ARGS:-} ]]; then
     read -r -a rdse_extra <<<"$EXTRA_ARGS"

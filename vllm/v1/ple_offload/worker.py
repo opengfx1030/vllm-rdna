@@ -351,7 +351,10 @@ def _ple_disk_shard_of(mapped_name: str) -> str | None:
     """Map "<layer>.a.b.shard_3.weight" to the parameter it fills, "<layer>.a.b"."""
     import regex as re
 
-    m = re.match(r"^(.*)\.shard_\d+\.weight$", mapped_name)
+    m = re.match(
+        r"^(.*)\.shard_\d+\.(?:weight|hi2v5_row_i8|hi2v5_row_scale)$",
+        mapped_name,
+    )
     return m.group(1) if m else None
 
 
@@ -605,7 +608,11 @@ def _fused_decode_lookup(
     if (
         quant is None
         or ngram_context is None
-        or not ("int4" in quant.layout or getattr(quant, "is_fp8", False))
+        or not (
+            "int4" in quant.layout
+            or getattr(quant, "is_fp8", False)
+            or getattr(quant, "is_int8row", False)
+        )
     ):
         return None
     qsl = query_start_loc.numpy()
@@ -854,7 +861,11 @@ def _fused_decode_lookup_ref(
     if (
         quant is None
         or ngram_context is None
-        or not ("int4" in quant.layout or getattr(quant, "is_fp8", False))
+        or not (
+            "int4" in quant.layout
+            or getattr(quant, "is_fp8", False)
+            or getattr(quant, "is_int8row", False)
+        )
     ):
         return None
     qsl = query_start_loc.numpy()
@@ -959,12 +970,20 @@ def _prefault_sidecar_async(layers) -> None:
                 time.perf_counter() - t0,
             )
             return
-        for n in range(quant.n_shards):
-            path = os.path.join(quant.quant_dir, f"shard_{n}.safetensors")
+        shard_files = getattr(quant, "shard_files", None)
+        if shard_files is None:
+            shard_files = [
+                os.path.join(quant.quant_dir, f"shard_{n}.safetensors")
+                for n in range(quant.n_shards)
+            ]
+        fadvise = getattr(os, "posix_fadvise", None)
+        willneed = getattr(os, "POSIX_FADV_WILLNEED", 0)
+        for path in shard_files:
             try:
                 with open(path, "rb", buffering=0) as f:
-                    with contextlib.suppress(OSError):
-                        os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_WILLNEED)
+                    if fadvise is not None:
+                        with contextlib.suppress(OSError):
+                            fadvise(f.fileno(), 0, 0, willneed)
                     while True:
                         b = f.read(64 << 20)
                         if not b:
@@ -1004,11 +1023,31 @@ def _ple_exl3_table_path(vllm_config: VllmConfig) -> str | None:
     )
 
 
+def _ple_hi2v5_payload(vllm_config: VllmConfig) -> dict[str, Any] | None:
+    """Return HI2 v5 ``int8row`` PLE payload if configured on the checkpoint."""
+    qc = vllm_config.quant_config
+    payload = getattr(qc, "hi2v5_ple_payload", None)
+    if (
+        payload is None
+        and qc is not None
+        and getattr(qc, "format_version", None) == "5.0"
+        and hasattr(qc, "maybe_update_config")
+    ):
+        qc.maybe_update_config(
+            vllm_config.model_config.model,
+            hf_config=vllm_config.model_config.hf_config,
+            revision=vllm_config.model_config.revision,
+        )
+        payload = getattr(qc, "hi2v5_ple_payload", None)
+    return payload if isinstance(payload, dict) else None
+
+
 def _ple_quant_attach(
     layer_name: str,
     layer: torch.nn.Module,
     quant_dir: str,
     exl3_path: str | None = None,
+    hi2v5_payload: dict[str, Any] | None = None,
 ) -> str | None:
     """Swap the layer's table for a sidecar-backed quant store.
 
@@ -1024,7 +1063,13 @@ def _ple_quant_attach(
     parts = pname.split(".")
     for p in parts[:-1]:
         owner = getattr(owner, p)
-    if exl3_path is not None:
+    if hi2v5_payload is not None:
+        from vllm.models.qwen4_exp.common.hi2v5_ple_embedding import (
+            Hi2v5NgramTable,
+        )
+
+        owner._ple_quant = Hi2v5NgramTable(hi2v5_payload)
+    elif exl3_path is not None:
         from vllm.model_executor.layers.quantization.exl3_ple import (
             Exl3NgramRingTable,
         )
@@ -1245,13 +1290,22 @@ class PleOffloadRunner:
         exl3_path = (
             _ple_exl3_table_path(self.vllm_config) if quant_dir is None else None
         )
+        hi2v5_payload = (
+            _ple_hi2v5_payload(self.vllm_config)
+            if quant_dir is None and exl3_path is None
+            else None
+        )
         # A quantized sidecar replaces the checkpoint table outright, so the
         # bf16 disk-paging path is not used when one is configured.
-        disk_dir = _ple_disk_dir() if quant_dir is None and exl3_path is None else None
+        disk_dir = (
+            _ple_disk_dir()
+            if quant_dir is None and exl3_path is None and hi2v5_payload is None
+            else None
+        )
         disk_attached: dict[str, str] = {}
         disk_complete_params: set[str] = set()
         disk_complete_tables: tuple[str, ...] = ()
-        if quant_dir is not None or exl3_path is not None:
+        if quant_dir is not None or exl3_path is not None or hi2v5_payload is not None:
             # The sidecar supplies the table, so its parameter must be marked
             # already-complete: the checkpoint no longer carries it (we do not
             # even download that shard) and the post-load completeness check
@@ -1260,7 +1314,9 @@ class PleOffloadRunner:
             # disk path does for a finished file.
             table_prefixes = []
             for layer_name, layer in offload_layers.items():
-                pname = _ple_quant_attach(layer_name, layer, quant_dir or "", exl3_path)
+                pname = _ple_quant_attach(
+                    layer_name, layer, quant_dir or "", exl3_path, hi2v5_payload
+                )
                 if pname is None:
                     continue
                 full = f"{layer_name}.{pname}"

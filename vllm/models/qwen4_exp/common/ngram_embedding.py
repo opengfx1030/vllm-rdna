@@ -249,10 +249,9 @@ class Qwen4ExpPLEEmbeddingMethod(QuantizeMethodBase):
             if envs.VLLM_PLE_QUANT_DIR:
                 raise ValueError("HI2 v5 int8row PLE conflicts with VLLM_PLE_QUANT_DIR")
             if envs.VLLM_PLE_CPU_OFFLOAD:
-                raise ValueError(
-                    "HI2 v5 int8row PLE uses pinned-host UVA and conflicts with "
-                    "VLLM_PLE_CPU_OFFLOAD"
-                )
+                # The CPU PLE sidecar owns and mmapped-reads the hi2v5 shards via
+                # Hi2v5NgramTable, while GPU workers skip allocating PLE storage.
+                return Qwen4ExpPLEUnquantizedEmbeddingMethod()
             if quant_config.get_name() != "hi2":
                 raise ValueError("hi2v5_ple_payload requires HI2 quantization")
             from .hi2v5_ple_embedding import Qwen4ExpPLEHI2V5Int8RowEmbeddingMethod

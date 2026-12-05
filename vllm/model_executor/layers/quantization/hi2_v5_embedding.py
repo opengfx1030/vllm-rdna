@@ -9,8 +9,22 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+from vllm import _custom_ops as ops
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.platforms import current_platform
+
+
+def _int8row_lookup_available() -> bool:
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx10x
+
+    return (
+        on_gfx10x()
+        and hasattr(torch.ops, "_rocm_C")
+        and hasattr(torch.ops._rocm_C, "hi2v5_int8row_lookup_rdna2")
+    )
 
 
 class HI2V5Int8RowEmbeddingMethod(QuantizeMethodBase):
@@ -85,11 +99,35 @@ class HI2V5Int8RowEmbeddingMethod(QuantizeMethodBase):
         return loader
 
     def embedding(self, layer: torch.nn.Module, input_: torch.Tensor) -> torch.Tensor:
-        flat_ids = input_.reshape(-1).long()
-        rows = F.embedding(flat_ids, layer.hi2v5_row_i8)
-        scales = layer.hi2v5_row_scale.index_select(0, flat_ids).unsqueeze(-1)
+        flat_ids = input_.reshape(-1).contiguous()
+        emb_dim = int(layer.embedding_dim)
+        if (
+            _int8row_lookup_available()
+            and layer.params_dtype == torch.float16
+            and input_.is_cuda
+            and layer.hi2v5_row_i8.is_cuda
+            and flat_ids.dtype in (torch.int32, torch.int64)
+        ):
+            out = torch.empty(
+                (flat_ids.numel(), emb_dim),
+                dtype=torch.float16,
+                device=input_.device,
+            )
+            ops.hi2v5_int8row_lookup_rdna2(
+                layer.hi2v5_row_i8,
+                layer.hi2v5_row_scale,
+                flat_ids,
+                out,
+                0,
+                -1,
+            )
+            return out.view(*input_.shape, emb_dim)
+
+        flat_ids_l = flat_ids.long()
+        rows = F.embedding(flat_ids_l, layer.hi2v5_row_i8)
+        scales = layer.hi2v5_row_scale.index_select(0, flat_ids_l).unsqueeze(-1)
         out = (rows.to(torch.float32) * scales.to(torch.float32)).to(layer.params_dtype)
-        return out.view(*input_.shape, int(layer.embedding_dim))
+        return out.view(*input_.shape, emb_dim)
 
     def tie_weights(
         self, lm_head: torch.nn.Module, embed_tokens: torch.nn.Module
