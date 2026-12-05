@@ -516,11 +516,35 @@ class Qwen4ExpMTP(
             weights, exl3_side_weights("mtp_hyper_connection_mixer_patch.safetensors")
         )
 
+        # embed_tokens / lm_head on the standalone draft are unquantized
+        # placeholders later replaced by eagle's share_target_* hooks.
+        # Quantized checkpoints (e.g. HI2 int8row / plain8) emit non-weight
+        # buffers for them that do not belong on the unquantized placeholders.
+        embed_params = {
+            f"model.embed_tokens.{k}" for k in self.model.embed_tokens.state_dict()
+        }
+        head_params = (
+            set()
+            if isinstance(self.lm_head, PPMissingLayer)
+            else {f"lm_head.{k}" for k in self.lm_head.state_dict()}
+        )
+
         def remap_weight_names():
             for name, weight in weights:
                 remapped_name = _remap_mtp_weight_name(name)
-                if remapped_name is not None:
-                    yield remapped_name, weight
+                if remapped_name is None:
+                    continue
+                if (
+                    remapped_name.startswith("model.embed_tokens.")
+                    and remapped_name not in embed_params
+                ):
+                    continue
+                if (
+                    remapped_name.startswith("lm_head.")
+                    and remapped_name not in head_params
+                ):
+                    continue
+                yield remapped_name, weight
 
         mapper = WeightsMapper(
             orig_to_new_substr={"hyper_connection_mixer.block_inject_weight": None}

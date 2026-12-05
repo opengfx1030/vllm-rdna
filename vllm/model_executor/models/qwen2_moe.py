@@ -35,6 +35,7 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import Qwen2MoeConfig
 
+from vllm import _custom_ops as ops
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
 from vllm.distributed import (
@@ -64,6 +65,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
 from .interfaces import SupportsLoRA, SupportsPP
@@ -191,7 +193,25 @@ class Qwen2MoeMLP(nn.Module):
         out, _ = self.down_proj(out)
 
         if self.expert_gate is not None:
-            out = F.sigmoid(self.expert_gate(x)[0]) * out
+            if (
+                current_platform.is_rocm()
+                and out.is_cuda
+                and x.dtype == torch.float16
+                and out.dtype == torch.float16
+                and x.dim() == 2
+                and out.dim() == 2
+                and getattr(self.expert_gate, "bias", None) is None
+                and getattr(self.expert_gate, "weight", None) is not None
+                and self.expert_gate.weight.dtype == torch.float16
+                and hasattr(torch.ops._rocm_C, "hi2v5_gate_sigmoid_mul_rdna2")
+            ):
+                out_c = out.contiguous()
+                ops.hi2v5_gate_sigmoid_mul_rdna2(
+                    x.contiguous(), self.expert_gate.weight.contiguous(), out_c
+                )
+                out = out_c
+            else:
+                out = F.sigmoid(self.expert_gate(x)[0]) * out
 
         return out
 

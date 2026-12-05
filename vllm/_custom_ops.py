@@ -2294,12 +2294,97 @@ if hasattr(torch.ops, "_rocm_C") and hasattr(
         "hi2_moe_swiglu_transform_i8_rdna2",
         "hi2_moe_gemm_a8_rdna2",
         "hi2_moe_prefill_a8_rdna2",
+        "hi2_moe_forward_a8_rdna2",
+        "hi2v5_transform_i8_rdna2",
+        "hi2v5_transform_i8_batched_rdna2",
+        "hi2v5_dense_gemm_a8_rdna2",
+        "hi2v5_int8row_lookup_rdna2",
+        "hi2v5_gate_sigmoid_mul_rdna2",
+        "gemm_w8a8_i8_prequant_rdna2",
+        "gemm_w8a8_i8_prequant_multiseg_rdna2",
     ):
         if hasattr(torch.ops._rocm_C, _hi2_a8_op):
 
             @register_fake(f"_rocm_C::{_hi2_a8_op}")
             def _hi2_a8_fake(*args) -> None:
                 return
+
+
+def hi2v5_transform_i8_rdna2(
+    x: torch.Tensor,
+    inv_col_scale: torch.Tensor,
+    col_seed: int,
+    col_off: int,
+    rot_in: int,
+    out_i8: torch.Tensor,
+    out_sc: torch.Tensor,
+) -> None:
+    torch.ops._rocm_C.hi2v5_transform_i8_rdna2(
+        x, inv_col_scale, col_seed, col_off, rot_in, out_i8, out_sc
+    )
+
+
+def hi2v5_transform_i8_batched_rdna2(
+    x: torch.Tensor,
+    inv_col_scales: torch.Tensor,
+    col_seed: int,
+    col_off: int,
+    rot_in: int,
+    out_i8: torch.Tensor,
+    out_sc: torch.Tensor,
+) -> None:
+    torch.ops._rocm_C.hi2v5_transform_i8_batched_rdna2(
+        x, inv_col_scales, col_seed, col_off, rot_in, out_i8, out_sc
+    )
+
+
+def hi2v5_gate_sigmoid_mul_rdna2(
+    x: torch.Tensor,
+    gate_weight: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    torch.ops._rocm_C.hi2v5_gate_sigmoid_mul_rdna2(x, gate_weight, out)
+
+
+def hi2v5_dense_gemm_a8_rdna2(
+    x_i8: torch.Tensor,
+    x_sc: torch.Tensor,
+    codes: torch.Tensor,
+    block_off: torch.Tensor,
+    block_nbits: torch.Tensor,
+    row_scale: torch.Tensor,
+    cb2_i8: torch.Tensor,
+    cb3_i8: torch.Tensor,
+    cb4_i8: torch.Tensor,
+    out: torch.Tensor,
+    out_col_off: int = 0,
+) -> None:
+    torch.ops._rocm_C.hi2v5_dense_gemm_a8_rdna2(
+        x_i8,
+        x_sc,
+        codes,
+        block_off,
+        block_nbits,
+        row_scale,
+        cb2_i8,
+        cb3_i8,
+        cb4_i8,
+        out,
+        out_col_off,
+    )
+
+
+def hi2v5_int8row_lookup_rdna2(
+    weight_i8: torch.Tensor,
+    scale_f16: torch.Tensor,
+    ids: torch.Tensor,
+    out: torch.Tensor,
+    start: int = 0,
+    end: int = -1,
+) -> None:
+    torch.ops._rocm_C.hi2v5_int8row_lookup_rdna2(
+        weight_i8, scale_f16, ids, out, start, end
+    )
 
 
 def fitq_decode_tiles_rdna2(
@@ -6051,6 +6136,36 @@ def gemm_w8a8_i8_rdna2(
     """gfx1030 native W8A8 sdot4 dense prefill GEMM (per-channel int8 w)."""
     return torch.ops._rocm_C.gemm_w8a8_i8_rdna2(
         x, w_i8, w_scale, bias, design, w_colsum, asym, shift
+    )
+
+
+def gemm_w8a8_i8_prequant_rdna2(
+    x_i8: torch.Tensor,
+    x_sc: torch.Tensor,
+    w_i8: torch.Tensor,
+    w_scale_f32: torch.Tensor,
+    out: torch.Tensor,
+    out_col_off: int = 0,
+    design: int = -1,
+) -> None:
+    """gfx1030 W8A8 prefill/GEMV GEMM writing into pre-allocated out[:, off:]."""
+    torch.ops._rocm_C.gemm_w8a8_i8_prequant_rdna2(
+        x_i8, x_sc, w_i8, w_scale_f32, out, out_col_off, design
+    )
+
+
+def gemm_w8a8_i8_prequant_multiseg_rdna2(
+    x_i8_all: torch.Tensor,
+    x_sc_all: torch.Tensor,
+    w_i8: torch.Tensor,
+    w_scale_f32: torch.Tensor,
+    out: torch.Tensor,
+    end0: int,
+    end1: int,
+) -> None:
+    """gfx1030 multi-segment W8A8 prequant GEMV/GEMM writing into out."""
+    torch.ops._rocm_C.gemm_w8a8_i8_prequant_multiseg_rdna2(
+        x_i8_all, x_sc_all, w_i8, w_scale_f32, out, end0, end1
     )
 
 
