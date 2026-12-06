@@ -2672,6 +2672,46 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     ########### EPLB methods end ###########
 
+    def _get_forward_hot_reloader(self):
+        reloader = getattr(self, "_forward_hot_reloader", None)
+        if reloader is None:
+            from vllm.v1.worker.gpu.forward_hot_reload import ForwardHotReloader
+
+            reloader = ForwardHotReloader()
+            self._forward_hot_reloader = reloader
+        return reloader
+
+    def hot_reload_forward(
+        self,
+        module_path: str,
+        sha256: str,
+        recapture_graphs: bool | str = True,
+    ) -> dict[str, Any]:
+        from vllm.v1.worker.gpu.forward_hot_reload import parse_bool_flag
+
+        return self._get_forward_hot_reloader().hot_reload_forward(
+            self.get_model(),
+            self,
+            module_path,
+            sha256,
+            recapture_graphs=parse_bool_flag(recapture_graphs, default=True),
+        )
+
+    def restore_forward(
+        self,
+        recapture_graphs: bool | str = True,
+    ) -> dict[str, Any]:
+        from vllm.v1.worker.gpu.forward_hot_reload import parse_bool_flag
+
+        return self._get_forward_hot_reloader().restore_forward(
+            self.get_model(),
+            self,
+            recapture_graphs=parse_bool_flag(recapture_graphs, default=True),
+        )
+
+    def forward_hot_reload_status(self) -> dict[str, Any]:
+        return self._get_forward_hot_reloader().status()
+
     # Out-of-tree hardware runners can select a PCP manager class.
     @property
     def pcp_manager_cls(self) -> type[pcp.PCPManager]:
