@@ -544,6 +544,13 @@ def _rdna_shared_expert(
             )
         else:
             out = F.linear(act, weight_for_gemm(w2, w2_i8, s2))
+        if (
+            x2.size(-1) % 8 == 0
+            and w_gate.dtype == torch.float16
+            and hasattr(torch.ops._rocm_C, "se_gate_mul_f16_rdna2")
+        ):
+            ops.se_gate_mul_f16_rdna2(x2, w_gate.reshape(-1).contiguous(), out)
+            return out.reshape(*x.shape[:-1], out.shape[-1])
         out = out.reshape(*x.shape[:-1], out.shape[-1])
         return torch.sigmoid(F.linear(x, w_gate.reshape(1, -1))) * out
     from vllm.model_executor.layers.rdna_dense_int8 import weight_for_gemm
@@ -553,6 +560,22 @@ def _rdna_shared_expert(
     half = gu.shape[-1] // 2
     act = F.silu(gu[..., :half]) * gu[..., half:]
     out = F.linear(act, weight_for_gemm(w2, w2_i8, s2))
+    if (
+        _w8a8_op_available()
+        and x.dtype == torch.float16
+        and out.dtype == torch.float16
+        and w_gate.dtype == torch.float16
+        and x.size(-1) % 8 == 0
+        and out.size(-1) == x.size(-1)
+        and w_gate.numel() == x.size(-1)
+        and hasattr(torch.ops._rocm_C, "se_gate_mul_f16_rdna2")
+    ):
+        from vllm import _custom_ops as ops
+
+        x2 = x.reshape(-1, x.size(-1)).contiguous()
+        out2 = out.reshape(-1, out.size(-1)).contiguous()
+        ops.se_gate_mul_f16_rdna2(x2, w_gate.reshape(-1).contiguous(), out2)
+        return out2.reshape(*x.shape[:-1], out.shape[-1])
     return torch.sigmoid(F.linear(x, w_gate.reshape(1, -1))) * out
 
 
@@ -574,6 +597,191 @@ def _rdna_shared_expert_fake(
     return x.new_empty((*x.shape[:-1], n_out))
 
 
+_HC_COMBINE_QUANT_EN = os.environ.get("VLLM_RDNA_HC_COMBINE_QUANT", "1") != "0"
+_HC_QUANT_SCRATCH: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+
+
+def _get_hc_quant_scratch(
+    device: torch.device, m: int, dim: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    idx = device.index or 0
+    buf = _HC_QUANT_SCRATCH.get(idx)
+    if buf is None or buf[0].shape[0] < m or buf[0].shape[1] != dim:
+        y_i8 = torch.empty((m, dim), dtype=torch.int8, device=device)
+        y_sc = torch.empty((m,), dtype=torch.float32, device=device)
+        y_base = torch.empty((m,), dtype=torch.float32, device=device)
+        _HC_QUANT_SCRATCH[idx] = (y_i8, y_sc, y_base)
+        return y_i8, y_sc, y_base
+    return buf[0][:m], buf[1][:m], buf[2][:m]
+
+
+def _rdna_hc_combine_mix(
+    residual: torch.Tensor,
+    prev_block_output: torch.Tensor,
+    prev_injection: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+    w_down: torch.Tensor,
+    w_down_i8: torch.Tensor | None,
+    s_down: torch.Tensor | None,
+    w_up: torch.Tensor,
+    w_up_i8: torch.Tensor | None,
+    s_up: torch.Tensor | None,
+    lora_rank: int,
+    hc_count: int,
+    w_down_colsum: torch.Tensor | None = None,
+    w_up_colsum: torch.Tensor | None = None,
+    down_key: str = "",
+    up_key: str = "",
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    n = _ntok(residual)
+    if (
+        _HC_COMBINE_QUANT_EN
+        and _HC_W8A8_DOWN_EN
+        and not calib.capture()
+        and w_down_i8 is not None
+        and s_down is not None
+        and _w8a8_op_available()
+        and hasattr(torch.ops._rocm_C, "hc_combine_norm_quant_rdna2")
+        and hasattr(torch.ops._rocm_C, "gemm_w8a8_i8_prequant_act_rdna2")
+        and residual.dtype == torch.float16
+        and residual.is_contiguous()
+        and prev_block_output.is_contiguous()
+        and prev_injection.dim() == 2
+        and prev_injection.stride(1) == 1
+        and norm_weight.is_contiguous()
+        and hc_count == 4
+        and residual.size(-1) == 10240
+        and n >= _W8A8_PREFILL_MIN
+        and w_down_i8.dtype == torch.int8
+    ):
+        from vllm import _custom_ops as ops
+
+        down_key = rdna_rot.key_for(w_down_i8, down_key)
+        asym_down = _W8A8_ASYM and w_down_colsum is not None
+        zd = calib.shift_for(down_key, w_down_i8.device)
+        bd = calib.bias_for(down_key, w_down_i8, s_down, None, torch.float16)
+
+        out = torch.empty_like(residual)
+        xn = torch.empty_like(residual)
+        y_i8, y_sc, y_base = _get_hc_quant_scratch(residual.device, n, 10240)
+        ops.hc_combine_norm_quant_rdna2(
+            residual,
+            prev_block_output,
+            prev_injection,
+            norm_weight,
+            zd,
+            out,
+            xn,
+            y_i8,
+            y_sc,
+            y_base,
+            hc_count,
+            eps,
+            asym_down,
+        )
+        dai = ops.gemm_w8a8_i8_prequant_act_rdna2(
+            y_i8,
+            y_sc,
+            y_base,
+            w_down_i8,
+            s_down,
+            bd,
+            w_colsum=w_down_colsum,
+            asym=asym_down,
+        )
+        inj_cols = _hc_inj_cols(w_down_i8, lora_rank, hc_count)
+        if (
+            _HC_W8A8_UP_EN
+            and w_up_i8 is not None
+            and s_up is not None
+            and hasattr(torch.ops._rocm_C, "rdna_hc_up_gate_mix_prefill_i8")
+            and lora_rank % 64 == 0
+            and w_up_i8.shape[1] == lora_rank
+            and w_up_i8.shape[0] == xn.shape[1]
+            and dai.stride(0) % 8 == 0
+        ):
+            wu, su, cu, up_rot = rdna_rot.select(up_key, w_up_i8, s_up, w_up_colsum)
+            assert wu is not None and su is not None
+            inj = torch.empty((n, inj_cols), dtype=dai.dtype, device=dai.device)
+            block_input = ops.rdna_hc_up_gate_mix_prefill_i8(
+                dai,
+                wu,
+                su,
+                xn,
+                lora_rank,
+                hc_count,
+                w_colsum=cu,
+                asym=_HC_UP_ASYM and cu is not None,
+                shift=calib.shift_for(up_key, wu.device),
+                bias=calib.bias_for(up_key, wu, su, None, torch.float32, up_rot),
+                rot=up_rot,
+                inj_out=inj,
+            )
+            return out, block_input, inj
+        else:
+            from vllm.model_executor.layers.rdna_dense_int8 import weight_for_gemm
+            from vllm.models.qwen4_exp.amd.ops.hc import hc_gate_mix, hc_silu
+
+            w_up_fp16 = weight_for_gemm(w_up, w_up_i8, s_up)
+            lora = hc_silu(dai[:, :lora_rank].contiguous(), hc_count)
+            gate = _linear_padded_m(lora, w_up_fp16)
+            block_input = hc_gate_mix(xn, gate, hc_count)
+            inj = dai[:, lora_rank : lora_rank + inj_cols].contiguous()
+            return out, block_input, inj
+
+    from vllm.models.qwen4_exp.amd.ops.hc import hc_combine_norm
+
+    out, xn = hc_combine_norm(
+        residual, prev_block_output, prev_injection, norm_weight, eps, hc_count
+    )
+    block_input, inj = _rdna_hc_mix(
+        xn,
+        w_down,
+        w_down_i8,
+        s_down,
+        w_up,
+        w_up_i8,
+        s_up,
+        lora_rank,
+        hc_count,
+        w_down_colsum,
+        w_up_colsum,
+        down_key,
+        up_key,
+    )
+    return out, block_input, inj
+
+
+def _rdna_hc_combine_mix_fake(
+    residual,
+    prev_block_output,
+    prev_injection,
+    norm_weight,
+    eps,
+    w_down,
+    w_down_i8,
+    s_down,
+    w_up,
+    w_up_i8,
+    s_up,
+    lora_rank,
+    hc_count,
+    w_down_colsum=None,
+    w_up_colsum=None,
+    down_key="",
+    up_key="",
+):
+    h = residual.shape[-1] // hc_count
+    wd = w_down_i8 if w_down_i8 is not None else w_down
+    n_inj = _hc_inj_cols(wd, lora_rank, hc_count)
+    return (
+        residual.new_empty(residual.shape),
+        residual.new_empty((*residual.shape[:-1], h)),
+        residual.new_empty((*residual.shape[:-1], n_inj)),
+    )
+
+
 direct_register_custom_op(
     op_name="rdna_dense_gemm",
     op_func=_rdna_dense_gemm,
@@ -585,6 +793,12 @@ direct_register_custom_op(
     op_func=_rdna_hc_mix,
     mutates_args=[],
     fake_impl=_rdna_hc_mix_fake,
+)
+direct_register_custom_op(
+    op_name="rdna_hc_combine_mix",
+    op_func=_rdna_hc_combine_mix,
+    mutates_args=[],
+    fake_impl=_rdna_hc_combine_mix_fake,
 )
 direct_register_custom_op(
     op_name="rdna_shared_expert",

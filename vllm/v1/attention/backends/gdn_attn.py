@@ -546,10 +546,12 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         return (
             async_tensor_h2d(
                 prepare_chunk_indices(prefill_query_start_loc_cpu, FLA_CHUNK_SIZE),
+                dtype=torch.int32,
                 device=device,
             ),
             async_tensor_h2d(
                 prepare_chunk_offsets(prefill_query_start_loc_cpu, FLA_CHUNK_SIZE),
+                dtype=torch.int32,
                 device=device,
             ),
         )

@@ -149,7 +149,7 @@ __device__ __forceinline__ void gdn_mm16(float* Z, int ldz, const float* X,
 
 template <bool IS_VARLEN>
 __global__ void __launch_bounds__(GDN_THREADS)
-    __attribute__((amdgpu_waves_per_eu(2, 4)))
+    __attribute__((amdgpu_waves_per_eu(4, 8)))
     gdn_prefill_solve_wy_rdna2_kernel(
         const float* __restrict__ A,            // [B, T, H, BT] fp32 (from kkt)
         const __half* __restrict__ k,           // [B, T, Hg, K] fp16
@@ -187,21 +187,8 @@ __global__ void __launch_bounds__(GDN_THREADS)
   const int hg = i_h / (int)(H / Hg);        // k-head index
 
   const int tid = threadIdx.x;
-
-  // The Phase-2 rhs operands are read once, column-strided (thread tid owns
-  // column tid&127 at rows (tid>>7) + 2i). Issue those loads now so their
-  // global latency overlaps the whole Phase-1 Schur chain instead of the
-  // barrier immediately before the dot.
   const int rhs_c = tid & (GDN_RHS_C - 1);
   const int rhs_r0 = tid >> 7;
-  __half pv[GDN_BT / 2], pk[GDN_BT / 2];
-#pragma unroll
-  for (int m = 0; m < GDN_BT / 2; ++m) {
-    const int r = rhs_r0 + 2 * m;
-    const bool ok = r < rows;
-    pv[m] = ok ? v[((t0 + r) * H + i_h) * GDN_V + rhs_c] : __float2half_rn(0.0f);
-    pk[m] = ok ? k[((t0 + r) * Hg + hg) * GDN_K + rhs_c] : __float2half_rn(0.0f);
-  }
 
   // --------------------------------------------------------------------------
   // LDS layout
@@ -211,12 +198,12 @@ __global__ void __launch_bounds__(GDN_THREADS)
   // storage and the workgroup total stays under 32 KB (two per CU).
   union GdnLds {
     struct {
-      float A[GDN_BT * GDN_BT];                        // raw A (fp32)
+      float A[GDN_BT * GDN_BT];                                 // raw A (fp32)
       float Ai[GDN_AI_BLOCKS * GDN_AI_STRIDE * GDN_AI_STRIDE];  // packed
-      float tmp[GDN_BLOCK * GDN_BLOCK];                // Schur intermediate
+      float tmp[GDN_BLOCK * GDN_BLOCK];  // Schur intermediate
     } p1;
     struct {
-      __half Aih[GDN_BT * GDN_BT];                     // fp16 cast (rtne)
+      __half Aih[GDN_BT * GDN_BT];  // fp16 cast (rtne)
       __half rhsT[GDN_RHS_C * (GDN_BT + GDN_RHS_R_PAD)];
     } p2;
   };
@@ -255,8 +242,7 @@ __global__ void __launch_bounds__(GDN_THREADS)
     const int lc = c & 15;
     if (bc <= br) {
       s_Ai[gdn_ai_id(br, bc) * (GDN_AI_STRIDE * GDN_AI_STRIDE) +
-           lr * GDN_AI_STRIDE + lc] =
-          (br == bc && lr > lc) ? -s_A[idx] : 0.0f;
+           lr * GDN_AI_STRIDE + lc] = (br == bc && lr > lc) ? -s_A[idx] : 0.0f;
     }
   }
 
@@ -278,15 +264,14 @@ __global__ void __launch_bounds__(GDN_THREADS)
   // warps are joined by the single barrier below).
   // --------------------------------------------------------------------------
   {
-    const int wb = tid >> 5;   // warp id -> diagonal block
+    const int wb = tid >> 5;  // warp id -> diagonal block
     const int lane = tid & 31;
     if (wb < 4) {
       const int lj = lane >> 1;  // 0..15 output column
       const int lk = lane & 1;   // 0..1: half of the k range
       const int row_end = min(GDN_BLOCK, rows - wb * GDN_BLOCK);  // <= 16
       const int base = wb * GDN_BLOCK;
-      const int ai_base =
-          (wb * (wb + 3) / 2) * (GDN_AI_STRIDE * GDN_AI_STRIDE);
+      const int ai_base = (wb * (wb + 3) / 2) * (GDN_AI_STRIDE * GDN_AI_STRIDE);
 
       for (int i = 2; i < row_end; ++i) {
         const float* arow = s_A + (base + i) * GDN_BT + base;
@@ -294,8 +279,7 @@ __global__ void __launch_bounds__(GDN_THREADS)
 #pragma unroll
         for (int m = 0; m < GDN_BLOCK / 2; ++m) {
           const int k = lk + 2 * m;
-          partial +=
-              (-arow[k]) * s_Ai[ai_base + k * GDN_AI_STRIDE + lj];
+          partial += (-arow[k]) * s_Ai[ai_base + k * GDN_AI_STRIDE + lj];
         }
         partial += __shfl_xor_sync(0xffffffffffffffffULL, partial, 1);
         if (lk == 0) {
@@ -413,12 +397,14 @@ __global__ void __launch_bounds__(GDN_THREADS)
   const int t_rhs = GDN_BT * GDN_RHS_C / GDN_THREADS;  // = 32 for V=128
   for (int pass = 0; pass < 2; ++pass) {
     // Stage rhs[r][c] -> s_rhsT[c][r] (transposed, row-stride 66 halves).
-#pragma unroll
+#pragma unroll 4
     for (int it = 0; it < t_rhs; ++it) {
       const int r = rhs_r0 + 2 * it;
       __half val = __float2half_rn(0.0f);
       if (r < rows) {
-        float x = __half2float(pass == 0 ? pv[it] : pk[it]) * s_beta[r];
+        const __half rv = (pass == 0) ? v[((t0 + r) * H + i_h) * GDN_V + rhs_c]
+                                      : k[((t0 + r) * Hg + hg) * GDN_K + rhs_c];
+        float x = __half2float(rv) * s_beta[r];
         if (pass == 1) x *= s_eg[r];
         val = __float2half_rn(x);
       }
@@ -428,20 +414,24 @@ __global__ void __launch_bounds__(GDN_THREADS)
 
     // Dot: each thread owns two output columns (c0, c0+64) over a strip
     // of 16 contiguous rows. rg = tid / 64, c0 = tid % 64. Inner loop
-    // pairs over k (m = 0..31) using V_DOT2_F32_F16 on __half2 operands.
+    // pairs over k using V_DOT2_F32_F16 on __half2 operands.
+    // s_Aih is strictly block-lower-triangular (zero for bc > br, i.e.
+    // c >= (rg + 1) * 16), so pairs with 2*m >= (rg + 1) * 16 are always 0.
+    // m_end is constant across the whole i-loop and warp-uniform.
     const int c0 = tid & 63;
     const int rg = tid >> 6;
+    const int m_end = (rg + 1) * (GDN_BLOCK / 2);
     const int rhs_stride = GDN_BT + GDN_RHS_R_PAD;
-#pragma unroll
+    const int s_c0 = c0 * rhs_stride;
+    const int s_c1 = (c0 + 64) * rhs_stride;
+#pragma unroll 1
     for (int i = 0; i < GDN_BLOCK; ++i) {
       const int r = rg * GDN_BLOCK + i;
       const int s_r0 = r * GDN_BT;
-      const int s_c0 = c0 * rhs_stride;
-      const int s_c1 = (c0 + 64) * rhs_stride;
       float acc0 = 0.0f;
       float acc1 = 0.0f;
-#pragma unroll
-      for (int m = 0; m < GDN_BT / 2; ++m) {
+#pragma unroll 4
+      for (int m = 0; m < m_end; ++m) {
         const __half2 a2 =
             *reinterpret_cast<const __half2*>(&s_Aih[s_r0 + 2 * m]);
         const __half2 b20 =

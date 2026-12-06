@@ -3,6 +3,7 @@
 #include <torch/all.h>
 
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
 
 namespace vllm {
@@ -56,11 +57,12 @@ __device__ __forceinline__ void rotate_pair_heads(__half* __restrict__ p,
 __global__ void mrope_forward_rdna2_kernel(
     __half* __restrict__ q,          // [num_tokens, n_qh * hd]
     __half* __restrict__ k,          // [num_tokens, n_kh * hd]
-    const __half* __restrict__ cos,  // [3, num_tokens, rd/2]
-    const __half* __restrict__ sin,  // [3, num_tokens, rd/2]
-    const int num_tokens, const int n_qh, const int n_kh, const int hd,
-    const int rd, const int sec_t, const int sec_h, const int sec_w,
-    const bool is_interleaved, const bool is_neox_style) {
+    const __half* __restrict__ cos,  // [3, num_tokens, rd/2] (stride2 == 1)
+    const __half* __restrict__ sin,  // [3, num_tokens, rd/2] (stride2 == 1)
+    const int64_t cos_s0, const int64_t cos_s1, const int64_t sin_s0,
+    const int64_t sin_s1, const int num_tokens, const int n_qh, const int n_kh,
+    const int hd, const int rd, const int sec_t, const int sec_h,
+    const int sec_w, const bool is_interleaved, const bool is_neox_style) {
   const int pid = blockIdx.x;
   if (pid >= num_tokens) return;
   const int half_rd = rd >> 1;
@@ -68,12 +70,12 @@ __global__ void mrope_forward_rdna2_kernel(
   __half* q_ptr = q + (long)pid * n_qh * hd;
   __half* k_ptr = k + (long)pid * n_kh * hd;
 
-  const __half* t_cos = cos + (long)pid * half_rd;
-  const __half* h_cos = t_cos + (long)num_tokens * half_rd;
-  const __half* w_cos = h_cos + (long)num_tokens * half_rd;
-  const __half* t_sin = sin + (long)pid * half_rd;
-  const __half* h_sin = t_sin + (long)num_tokens * half_rd;
-  const __half* w_sin = h_sin + (long)num_tokens * half_rd;
+  const __half* t_cos = cos + (long)pid * cos_s1;
+  const __half* h_cos = t_cos + cos_s0;
+  const __half* w_cos = h_cos + cos_s0;
+  const __half* t_sin = sin + (long)pid * sin_s1;
+  const __half* h_sin = t_sin + sin_s0;
+  const __half* w_sin = h_sin + sin_s0;
 
   const int t_end = sec_t;
   const int h_end = t_end + sec_h;
@@ -131,12 +133,14 @@ void mrope_forward_rdna2(torch::Tensor q, torch::Tensor k, torch::Tensor cos,
   const int rd_i = (int)rd;
   const int half_rd = rd_i >> 1;
   TORCH_CHECK(rd_i % 2 == 0, "mrope_forward_rdna2: rotary_dim must be even");
-  TORCH_CHECK(
-      cos.size(0) == 3 && cos.size(1) == num_tokens_i && cos.size(2) == half_rd,
-      "cos must be [3, num_tokens, rd/2]");
-  TORCH_CHECK(
-      sin.size(0) == 3 && sin.size(1) == num_tokens_i && sin.size(2) == half_rd,
-      "sin must be [3, num_tokens, rd/2]");
+  TORCH_CHECK(cos.dim() == 3 && cos.size(0) == 3 &&
+                  cos.size(1) == num_tokens_i && cos.size(2) == half_rd &&
+                  cos.stride(2) == 1,
+              "cos must be [3, num_tokens, rd/2] with stride(2) == 1");
+  TORCH_CHECK(sin.dim() == 3 && sin.size(0) == 3 &&
+                  sin.size(1) == num_tokens_i && sin.size(2) == half_rd &&
+                  sin.stride(2) == 1,
+              "sin must be [3, num_tokens, rd/2] with stride(2) == 1");
 
   const at::cuda::OptionalCUDAGuard guard(device_of(q));
   auto stream = at::cuda::getCurrentCUDAStream();
@@ -159,7 +163,9 @@ void mrope_forward_rdna2(torch::Tensor q, torch::Tensor k, torch::Tensor cos,
       reinterpret_cast<__half*>(q.data_ptr()),
       reinterpret_cast<__half*>(k.data_ptr()),
       reinterpret_cast<const __half*>(cos.data_ptr()),
-      reinterpret_cast<const __half*>(sin.data_ptr()), num_tokens_i, n_qh_i,
-      n_kh_i, hd_i, rd_i, (int)sec_t, (int)sec_h, (int)sec_w, is_interleaved,
+      reinterpret_cast<const __half*>(sin.data_ptr()), cos.stride(0),
+      cos.stride(1), sin.stride(0), sin.stride(1), num_tokens_i, n_qh_i, n_kh_i,
+      hd_i, rd_i, (int)sec_t, (int)sec_h, (int)sec_w, is_interleaved,
       is_neox_style);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
