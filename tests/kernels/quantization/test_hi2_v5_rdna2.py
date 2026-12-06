@@ -151,6 +151,40 @@ def test_hi2v5_pack_unpack_and_plain8_rejects_minus128():
         hv5.pack_codes_v5(bad8, 8)
 
 
+def test_hi2v5_default_gauss_lm_i8_matches_normative_spec():
+    expected_cb2 = [-127, -38, 38, 127]
+    expected_cb3 = [-127, -79, -45, -14, 14, 45, 79, 127]
+    expected_cb4 = [
+        -127,
+        -96,
+        -75,
+        -58,
+        -44,
+        -31,
+        -18,
+        -6,
+        6,
+        18,
+        31,
+        44,
+        58,
+        75,
+        96,
+        127,
+    ]
+    assert hv5.codebook_i8_v5(2, "gauss_lm_i8").tolist() == expected_cb2
+    assert hv5.codebook_i8_v5(3, "gauss_lm_i8").tolist() == expected_cb3
+    assert hv5.codebook_i8_v5(4, "gauss_lm_i8").tolist() == expected_cb4
+
+    packed = hv5.pack_codebooks_i8_v5(None, None, None, "cpu", codebook="gauss_lm_i8")
+    assert int(packed["cb2_i8"][0].item()) & 0xFFFFFFFF == 0x7F26DA81
+    assert [int(w) & 0xFFFFFFFF for w in packed["cb3_i8"].tolist()] == [
+        0x7F4F2D0E,
+        0x81B1D3F2,
+    ]
+    assert packed["cb4_i8"].view(torch.int8).tolist() == expected_cb4
+
+
 def test_hi2v5_config_discovery_and_ple_payload(tmp_path):
     q_pfx = "model.language_model.layers.0.self_attn.q_proj"
     n_pfx = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
@@ -303,6 +337,72 @@ def test_hi2v5_dense_gemm_gpu_parity(m: int, block_nbits: list[int]):
     )
     cos = F.cosine_similarity(out.float().reshape(-1), ref.float().reshape(-1), dim=0)
     assert float(cos) > 0.9995
+
+
+@pytest.mark.skipif(
+    not hi2v5_kernels_available(), reason="requires gfx1030 HI2 v5 HIP kernels"
+)
+def test_hi2v5_dense_default_gauss_lm_i8_gpu_parity():
+    device = torch.device("cuda:0")
+    torch.manual_seed(99)
+    m, r, k = 4, 192, 512
+    t = _make_synthetic_linear_v5(
+        r, k, [2, 3, 4], seed=99, with_col_scale=True, with_cb_tables=False
+    )
+    dev_t = {
+        kk: vv.to(device)
+        for kk, vv in hv5.to_a8_blane_dense(t, codebook="gauss_lm_i8").items()
+    }
+    x = torch.randn((m, k), dtype=torch.float16, device=device)
+
+    x_i8 = torch.empty((m, k), dtype=torch.int8, device=device)
+    x_sc = torch.empty((m,), dtype=torch.float32, device=device)
+    inv_cs = (1.0 / dev_t["col_scale"].float()).to(torch.float16).contiguous()
+    ops.hi2v5_transform_i8_rdna2(x, inv_cs, hv5.SEED_COL, 0, 128, x_i8, x_sc)
+
+    out = torch.empty((m, r), dtype=torch.float16, device=device)
+    ops.hi2v5_dense_gemm_a8_rdna2(
+        x_i8,
+        x_sc,
+        dev_t["codes"],
+        dev_t["block_off"],
+        dev_t["block_nbits"],
+        dev_t["row_scale"],
+        dev_t["cb2_i8"],
+        dev_t["cb3_i8"],
+        dev_t["cb4_i8"],
+        out,
+    )
+
+    t_explicit = dict(t)
+    t_explicit["cb2"] = torch.tensor([-127, -38, 38, 127], dtype=torch.int8)
+    t_explicit["cb3"] = torch.tensor(
+        [-127, -79, -45, -14, 14, 45, 79, 127], dtype=torch.int8
+    )
+    t_explicit["cb4"] = torch.tensor(
+        [
+            -127,
+            -96,
+            -75,
+            -58,
+            -44,
+            -31,
+            -18,
+            -6,
+            6,
+            18,
+            31,
+            44,
+            58,
+            75,
+            96,
+            127,
+        ],
+        dtype=torch.int8,
+    )
+    w_ref = hv5.dequantize_linear_v5(t_explicit, codebook="gauss_lm_i8").to(device)
+    exact = F.linear(x_i8.float() * x_sc.unsqueeze(-1), w_ref).half()
+    torch.testing.assert_close(out, exact, atol=2e-2, rtol=1e-2)
 
 
 @pytest.mark.skipif(
