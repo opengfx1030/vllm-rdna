@@ -75,10 +75,12 @@ struct DesignI8 {
 using D1_I8 = DesignI8<128, 128, 64, 8, 16, 8, 1>;  // 128 thr, 32 KiB LDS
 using D4_I8 = DesignI8<256, 128, 64, 8, 16, 4, 1>;  // 256 thr, 48 KiB LDS
 using D6_I8 = DesignI8<64, 128, 64, 8, 8, 0, 1>;    // 128 thr, 24 KiB LDS
-using D7_I8 = DesignI8<64, 64, 64, 8, 8, 4, 1>;     //  64 thr, 16 KiB LDS (skinny N)
+using D7_I8 =
+    DesignI8<64, 64, 64, 8, 8, 4, 1>;  //  64 thr, 16 KiB LDS (skinny N)
 using D8_I8 =
     DesignI8<32, 64, 64, 4, 8, 4, 1>;  //  64 thr, 12 KiB LDS (small M <= 32)
-using D9_I8 = DesignI8<64, 128, 32, 8, 8, 0, 1>;    // 128 thr, 12 KiB LDS (K%32==0)
+using D9_I8 =
+    DesignI8<64, 128, 32, 8, 8, 0, 1>;  // 128 thr, 12 KiB LDS (K%32==0)
 
 #if defined(__HIP__RDNA2_W8A8__) || !defined(__HIP_DEVICE_COMPILE__)
 
@@ -663,8 +665,8 @@ template <typename WScaleT = _Float16>
 __global__ void __launch_bounds__(256)
     gemm_w8a8_i8_splitk_reduce_k(const int32_t*, const float*, const float*,
                                  const int32_t*, const WScaleT*,
-                                 const _Float16*, _Float16*, int, int, int,
-                                 int, int) {}
+                                 const _Float16*, _Float16*, int, int, int, int,
+                                 int) {}
 
 template <int WAVES, int MT, bool GUARD = false, bool MULTI_SEG = false>
 __global__ void __launch_bounds__(WAVES * 32)
@@ -738,15 +740,13 @@ void launch_i8(const int8_t* A, const int8_t* W, const float* a_scale,
   const int64_t ntn = (N + P::BN - 1) / P::BN;
   if (k_splits > 1) {
     int32_t* part = get_splitk_part(dev, (int64_t)k_splits * M * N, device);
-    gemm_w8a8_i8_kernel<P, WScaleT, true>
-        <<<dim3(static_cast<unsigned>(ntm * ntn),
-                static_cast<unsigned>(k_splits)),
-           dim3(P::T), 0, stream>>>(
-            reinterpret_cast<const char*>(A), reinterpret_cast<const char*>(W),
-            a_scale, a_base, w_colsum, w_scale, bias, C, part,
-            static_cast<int>(M), static_cast<int>(N), static_cast<int>(K),
-            static_cast<int>(out_stride), static_cast<int>(out_col_off),
-            k_splits);
+    gemm_w8a8_i8_kernel<P, WScaleT, true><<<
+        dim3(static_cast<unsigned>(ntm * ntn), static_cast<unsigned>(k_splits)),
+        dim3(P::T), 0, stream>>>(
+        reinterpret_cast<const char*>(A), reinterpret_cast<const char*>(W),
+        a_scale, a_base, w_colsum, w_scale, bias, C, part, static_cast<int>(M),
+        static_cast<int>(N), static_cast<int>(K), static_cast<int>(out_stride),
+        static_cast<int>(out_col_off), k_splits);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     const int64_t total = M * N;
     gemm_w8a8_i8_splitk_reduce_k<WScaleT>
@@ -1206,8 +1206,7 @@ at::Tensor gemm_w8a8_i8_prequant_act_rdna2(
   const int64_t N = w_i8.size(0);
   TORCH_CHECK(w_i8.size(1) == K && w_scale.size(0) == N,
               "gemm_w8a8_i8_prequant_act_rdna2: shape mismatch");
-  TORCH_CHECK(K % 32 == 0,
-              "gemm_w8a8_i8_prequant_act_rdna2: K must be % 32");
+  TORCH_CHECK(K % 32 == 0, "gemm_w8a8_i8_prequant_act_rdna2: K must be % 32");
 
   const at::Tensor a_c = a_i8.contiguous();
   const at::Tensor asc_c = a_scale.contiguous();
@@ -1338,13 +1337,17 @@ __device__ __forceinline__ void h64_rotate(float y[8], int lane8) {
 // Fused silu(dai / HC) + per-token symmetric int8 quantization.
 // 1 block of 128 threads per row m. R must be a multiple of 64.
 // Fast single-pass path when R <= 1024 (<= 1 uint4/thread kept in regs).
-// rot_mode: 0=none, 1=plain H64, 2=sign-flipped D*H64 + cross-block Householder.
+// rot_mode: 0=none, 1=plain H64, 2=sign-flipped D*H64 + cross-block
+// Householder.
 template <int NTHR>
-__global__ void __launch_bounds__(NTHR) hc_silu_quant_k(
-    const _Float16* __restrict__ dai, int ld_dai, int8_t* __restrict__ lora_i8,
-    float* __restrict__ lora_scale, float* __restrict__ lora_base,
-    const float* __restrict__ chan_shift, _Float16* __restrict__ inj_out,
-    int inj_cols, int M, int R, bool asym, int rot_mode) {
+__global__ void __launch_bounds__(NTHR)
+    hc_silu_quant_k(const _Float16* __restrict__ dai, int ld_dai,
+                    int8_t* __restrict__ lora_i8,
+                    float* __restrict__ lora_scale,
+                    float* __restrict__ lora_base,
+                    const float* __restrict__ chan_shift,
+                    _Float16* __restrict__ inj_out, int inj_cols, int M, int R,
+                    bool asym, int rot_mode) {
   constexpr int kMaxBlk = NTHR / 8;
   constexpr int kWaves = NTHR / 32;
   const int m = blockIdx.x;
@@ -1535,12 +1538,16 @@ __global__ void __launch_bounds__(NTHR) hc_silu_quant_k(
 // (8 dwords/slab, 16.8 KiB LDS, A_LD=1, B_LD=1, 1 barrier/slab).
 // waves_per_eu(4, 8) + unroll 1 on kp keeps VGPRs <= 128 (2 WGs/CU vs 216).
 __global__ void __launch_bounds__(256)
-    __attribute__((amdgpu_waves_per_eu(4, 8))) hc_up_mix_prefill_i8_k(
-    const int8_t* __restrict__ lora_i8, const float* __restrict__ lora_scale,
-    const float* __restrict__ lora_base, const int8_t* __restrict__ w_up_i8,
-    const int32_t* __restrict__ w_colsum,
-    const _Float16* __restrict__ w_up_scale, const float* __restrict__ bias,
-    const half* __restrict__ xn, half* __restrict__ out, int M, int H, int R) {
+    __attribute__((amdgpu_waves_per_eu(4, 8)))
+    hc_up_mix_prefill_i8_k(const int8_t* __restrict__ lora_i8,
+                           const float* __restrict__ lora_scale,
+                           const float* __restrict__ lora_base,
+                           const int8_t* __restrict__ w_up_i8,
+                           const int32_t* __restrict__ w_colsum,
+                           const _Float16* __restrict__ w_up_scale,
+                           const float* __restrict__ bias,
+                           const half* __restrict__ xn, half* __restrict__ out,
+                           int M, int H, int R) {
   constexpr int kHC = 4;
   constexpr int TY = 16, TM = 8, HH = 2;
   constexpr int BM = TY * TM;   // 128
@@ -1563,7 +1570,8 @@ __global__ void __launch_bounds__(256)
   const int a_m = t >> 1;  // 0..127
   const int a_j = t & 1;   // 0..1 (16 bytes each -> 32 bytes/row)
   const bool a_ok = (m0 + a_m) < M;
-  const int8_t* a_src = lora_i8 + (size_t)(a_ok ? (m0 + a_m) : 0) * R + a_j * 16;
+  const int8_t* a_src =
+      lora_i8 + (size_t)(a_ok ? (m0 + a_m) : 0) * R + a_j * 16;
 
   const int b_n = t >> 1;  // 0..127
   const int b_j = t & 1;   // 0..1
@@ -1809,9 +1817,10 @@ __device__ __forceinline__ float fdot2_rdna2(f16x2 a, f16x2 b, float c) {
 
 // In-place out[m, :] *= sigmoid(dot(x[m, :], w_gate[:])).
 // 1 block of 256 threads per row m; K % 8 == 0.
-__global__ void __launch_bounds__(256) se_gate_mul_f16_k(
-    const _Float16* __restrict__ x, const _Float16* __restrict__ w_gate,
-    _Float16* __restrict__ out, int M, int K) {
+__global__ void __launch_bounds__(256)
+    se_gate_mul_f16_k(const _Float16* __restrict__ x,
+                      const _Float16* __restrict__ w_gate,
+                      _Float16* __restrict__ out, int M, int K) {
   const int m = blockIdx.x;
   if (m >= M) return;
   const int tid = threadIdx.x;
@@ -1861,14 +1870,16 @@ __global__ void __launch_bounds__(256) se_gate_mul_f16_k(
 // Exact FP16 v_dot2 GEMM for skinny N (1 <= N <= 32, K % 64 == 0).
 // BM=16, BN=32, BK=64 fp16; 256 threads (8 warps, 2 rows/warp, 1 col/lane).
 // Double-buffered LDS: sX[2][16][64] (4 KiB) + sW[2][32][66] (8.45 KiB).
-__global__ void __launch_bounds__(256) gemm_skinny_n_f16_k(
-    const _Float16* __restrict__ X, const _Float16* __restrict__ W,
-    const _Float16* __restrict__ bias, _Float16* __restrict__ C, int M, int N,
-    int K) {
+__global__ void __launch_bounds__(256)
+    gemm_skinny_n_f16_k(const _Float16* __restrict__ X,
+                        const _Float16* __restrict__ W,
+                        const _Float16* __restrict__ bias,
+                        _Float16* __restrict__ C, int M, int N, int K) {
   constexpr int BM = 16;
   constexpr int BN = 32;
   constexpr int BK = 64;
-  constexpr int W_STRIDE = BK + 2;  // 66 halves -> conflict-free half2 across 32 lanes
+  constexpr int W_STRIDE =
+      BK + 2;  // 66 halves -> conflict-free half2 across 32 lanes
 
   __shared__ __attribute__((aligned(16))) _Float16 sX[2][BM][BK];
   __shared__ __attribute__((aligned(16))) _Float16 sW[2][BN][W_STRIDE];
@@ -1878,20 +1889,21 @@ __global__ void __launch_bounds__(256) gemm_skinny_n_f16_k(
   const int wave = tid >> 5;  // 0..7 -> owns rows 2*wave, 2*wave+1
   const int m0 = blockIdx.x * BM;
 
-  // Global load indices: 256 threads load 32x8=256 uint4 for W, first 128 load 16x8=128 uint4 for X.
-  const int w_row = tid >> 3;         // 0..31
-  const int w_vec = tid & 7;          // 0..7 (each uint4 = 8 fp16)
-  const int x_row = tid >> 3;         // 0..15 for tid < 128
-  const int x_vec = tid & 7;          // 0..7
+  // Global load indices: 256 threads load 32x8=256 uint4 for W, first 128 load
+  // 16x8=128 uint4 for X.
+  const int w_row = tid >> 3;  // 0..31
+  const int w_vec = tid & 7;   // 0..7 (each uint4 = 8 fp16)
+  const int x_row = tid >> 3;  // 0..15 for tid < 128
+  const int x_vec = tid & 7;   // 0..7
   const bool w_ok = (w_row < N);
   const bool x_ok = (tid < 128) && (m0 + x_row < M);
 
   const uint4* w_base =
       reinterpret_cast<const uint4*>(W + (int64_t)(w_ok ? w_row : 0) * K) +
       w_vec;
-  const uint4* x_base =
-      reinterpret_cast<const uint4*>(X + (int64_t)(x_ok ? (m0 + x_row) : 0) * K) +
-      x_vec;
+  const uint4* x_base = reinterpret_cast<const uint4*>(
+                            X + (int64_t)(x_ok ? (m0 + x_row) : 0) * K) +
+                        x_vec;
 
   const int nk = K / BK;
   uint4 rx = make_uint4(0, 0, 0, 0);
@@ -1908,8 +1920,7 @@ __global__ void __launch_bounds__(256) gemm_skinny_n_f16_k(
     }
     // W_STRIDE=66 is 4-byte aligned, not 16-byte; store 4 uint32 dwords.
     const uint32_t* rw32 = reinterpret_cast<const uint32_t*>(&rw);
-    uint32_t* dst =
-        reinterpret_cast<uint32_t*>(&sW[buf][w_row][w_vec * 8]);
+    uint32_t* dst = reinterpret_cast<uint32_t*>(&sW[buf][w_row][w_vec * 8]);
   #pragma unroll
     for (int q = 0; q < 4; ++q) dst[q] = rw32[q];
   };
@@ -1992,8 +2003,8 @@ void se_gate_mul_f16_rdna2(const at::Tensor& x, const at::Tensor& w_gate,
   if (M == 0) return;
   c10::cuda::CUDAGuard device_guard(x.device());
   hipStream_t stream = at::cuda::getCurrentCUDAStream().stream();
-  vllm::gemm_w8a8_i8_rdna2::se_gate_mul_f16_k<<<
-      dim3(static_cast<unsigned>(M)), dim3(256), 0, stream>>>(
+  vllm::gemm_w8a8_i8_rdna2::se_gate_mul_f16_k<<<dim3(static_cast<unsigned>(M)),
+                                                dim3(256), 0, stream>>>(
       reinterpret_cast<const _Float16*>(x.data_ptr()),
       reinterpret_cast<const _Float16*>(w_gate.data_ptr()),
       reinterpret_cast<_Float16*>(out.data_ptr()), static_cast<int>(M),

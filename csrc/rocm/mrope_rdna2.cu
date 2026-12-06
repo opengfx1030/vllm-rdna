@@ -133,14 +133,14 @@ void mrope_forward_rdna2(torch::Tensor q, torch::Tensor k, torch::Tensor cos,
   const int rd_i = (int)rd;
   const int half_rd = rd_i >> 1;
   TORCH_CHECK(rd_i % 2 == 0, "mrope_forward_rdna2: rotary_dim must be even");
-  TORCH_CHECK(
-      cos.dim() == 3 && cos.size(0) == 3 && cos.size(1) == num_tokens_i &&
-          cos.size(2) == half_rd && cos.stride(2) == 1,
-      "cos must be [3, num_tokens, rd/2] with stride(2) == 1");
-  TORCH_CHECK(
-      sin.dim() == 3 && sin.size(0) == 3 && sin.size(1) == num_tokens_i &&
-          sin.size(2) == half_rd && sin.stride(2) == 1,
-      "sin must be [3, num_tokens, rd/2] with stride(2) == 1");
+  TORCH_CHECK(cos.dim() == 3 && cos.size(0) == 3 &&
+                  cos.size(1) == num_tokens_i && cos.size(2) == half_rd &&
+                  cos.stride(2) == 1,
+              "cos must be [3, num_tokens, rd/2] with stride(2) == 1");
+  TORCH_CHECK(sin.dim() == 3 && sin.size(0) == 3 &&
+                  sin.size(1) == num_tokens_i && sin.size(2) == half_rd &&
+                  sin.stride(2) == 1,
+              "sin must be [3, num_tokens, rd/2] with stride(2) == 1");
 
   const at::cuda::OptionalCUDAGuard guard(device_of(q));
   auto stream = at::cuda::getCurrentCUDAStream();

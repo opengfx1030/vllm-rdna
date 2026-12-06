@@ -479,13 +479,14 @@ __global__ __launch_bounds__(THREADS) void w4a8_act_quant_kernel(
         if (valid) {
   #pragma unroll
           for (int i = 0; i < 4; ++i) {
-            rbuf[i] = *reinterpret_cast<const u32x4_t*>(
-                xr + 8 * (g * 4 + i));
+            rbuf[i] = *reinterpret_cast<const u32x4_t*>(xr + 8 * (g * 4 + i));
             const f16x2_t* h = reinterpret_cast<const f16x2_t*>(&rbuf[i]);
   #pragma unroll
             for (int p = 0; p < 4; ++p) {
-              gmax = __builtin_fmaxf(gmax, __builtin_fabsf(static_cast<float>(h[p][0])));
-              gmax = __builtin_fmaxf(gmax, __builtin_fabsf(static_cast<float>(h[p][1])));
+              gmax = __builtin_fmaxf(
+                  gmax, __builtin_fabsf(static_cast<float>(h[p][0])));
+              gmax = __builtin_fmaxf(
+                  gmax, __builtin_fabsf(static_cast<float>(h[p][1])));
             }
           }
         }

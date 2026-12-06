@@ -326,6 +326,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             not layer.use_sequence_parallel
             and getattr(layer, "self_attn", None) is not None
             and hasattr(layer.self_attn, "forward_prefill_pruned")
+            and getattr(layer.self_attn, "kv_stream_state", None) is None
             and getattr(layer.self_attn.impl, "octave_fmt", None) is None
         )
 

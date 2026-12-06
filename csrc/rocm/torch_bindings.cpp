@@ -129,7 +129,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "-> ()");
   rocm_ops.impl("dequant_i8_f16_rdna2", torch::kCUDA, &dequant_i8_f16_rdna2);
   rocm_ops.def(
-      "gemm_w8a8_i8_prequant_act_rdna2(Tensor a_i8, Tensor a_scale, Tensor a_base, "
+      "gemm_w8a8_i8_prequant_act_rdna2(Tensor a_i8, Tensor a_scale, Tensor "
+      "a_base, "
       "Tensor w_i8, Tensor w_scale, Tensor? bias, int design=-1, "
       "Tensor? w_colsum=None, bool asym=False) -> Tensor");
   rocm_ops.impl("gemm_w8a8_i8_prequant_act_rdna2", torch::kCUDA,
@@ -141,10 +142,12 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "Tensor? bias=None, int rot=0, Tensor(a!)? inj_out=None) -> Tensor");
   rocm_ops.impl("rdna_hc_up_gate_mix_prefill_i8", torch::kCUDA,
                 &rdna_hc_up_gate_mix_prefill_i8);
-  rocm_ops.def("se_gate_mul_f16_rdna2(Tensor x, Tensor w_gate, Tensor(a!) out) -> ()");
+  rocm_ops.def(
+      "se_gate_mul_f16_rdna2(Tensor x, Tensor w_gate, Tensor(a!) out) -> ()");
   rocm_ops.impl("se_gate_mul_f16_rdna2", torch::kCUDA, &se_gate_mul_f16_rdna2);
   rocm_ops.def(
-      "gemm_skinny_n_f16_rdna2(Tensor x, Tensor w, Tensor? bias=None) -> Tensor");
+      "gemm_skinny_n_f16_rdna2(Tensor x, Tensor w, Tensor? bias=None) -> "
+      "Tensor");
   rocm_ops.impl("gemm_skinny_n_f16_rdna2", torch::kCUDA,
                 &gemm_skinny_n_f16_rdna2);
   // HC prefill (M > 8): fused silu/up/sigmoid/mix, optional split-K down.

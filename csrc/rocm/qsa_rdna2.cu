@@ -1831,24 +1831,21 @@ __global__ void __launch_bounds__(QSA_MAX_THREADS)
 // 24 Q-vectors per KV tile load (24x KV reuse), 4 Q-rows/warp register-tiled
 // (4x LDS reuse), pipelined global prefetch, ~110 VGPRs, 29 KiB LDS (2 WG/WGP).
 template <int NWARPS>
-__global__ void __launch_bounds__(NWARPS * 32)
-    qsa_dense_causal_gqa_kernel(
-        const half* __restrict__ q, const half* __restrict__ k_cache,
-        const half* __restrict__ v_cache,
-        const int32_t* __restrict__ block_table,
-        const int32_t* __restrict__ query_start_loc,
-        const int32_t* __restrict__ logical_positions,
-        half* __restrict__ output, int64_t stride_q_row, int64_t stride_q_head,
-        int64_t stride_cache_block, int64_t stride_cache_token,
-        int64_t stride_cache_head, int64_t stride_table_req,
-        int64_t stride_output_row, int64_t stride_output_head, int page_size,
-        int page_table_width, int64_t num_cache_blocks, int group_size,
-        int num_query_heads) {
+__global__ void __launch_bounds__(NWARPS * 32) qsa_dense_causal_gqa_kernel(
+    const half* __restrict__ q, const half* __restrict__ k_cache,
+    const half* __restrict__ v_cache, const int32_t* __restrict__ block_table,
+    const int32_t* __restrict__ query_start_loc,
+    const int32_t* __restrict__ logical_positions, half* __restrict__ output,
+    int64_t stride_q_row, int64_t stride_q_head, int64_t stride_cache_block,
+    int64_t stride_cache_token, int64_t stride_cache_head,
+    int64_t stride_table_req, int64_t stride_output_row,
+    int64_t stride_output_head, int page_size, int page_table_width,
+    int64_t num_cache_blocks, int group_size, int num_query_heads) {
   constexpr int BQ = 4;
   constexpr int BN = 16;
-  constexpr int PAIRS = BN / 2;               // 8
-  constexpr int NT = NWARPS * 32;             // 192 for NWARPS=6
-  constexpr int ITEMS = PAIRS * QSA_PIPE_N8;  // 256
+  constexpr int PAIRS = BN / 2;                  // 8
+  constexpr int NT = NWARPS * 32;                // 192 for NWARPS=6
+  constexpr int ITEMS = PAIRS * QSA_PIPE_N8;     // 256
   constexpr int ROUNDS = (ITEMS + NT - 1) / NT;  // 2 for NT=192
   constexpr int LDS_DIM = QSA_LDS_DIM_256;
   constexpr float scale_log2 = (float)(1.4426950408889634 / 16.0);
@@ -1895,9 +1892,9 @@ __global__ void __launch_bounds__(NWARPS * 32)
     const int gr = row_base + r;
     uint4 v = make_uint4(0u, 0u, 0u, 0u);
     if (ok[r]) {
-      v = *reinterpret_cast<const uint4*>(
-          q + (int64_t)gr * stride_q_row + (int64_t)head * stride_q_head +
-          8 * lane);
+      v = *reinterpret_cast<const uint4*>(q + (int64_t)gr * stride_q_row +
+                                          (int64_t)head * stride_q_head +
+                                          8 * lane);
     }
     *reinterpret_cast<uint4*>(&s_q[warp][r][8 * lane]) = v;
   }
@@ -1913,8 +1910,8 @@ __global__ void __launch_bounds__(NWARPS * 32)
     const int32_t pp = block_table[table_row + lp];
     if (pp < 0 || pp >= num_cache_blocks) return -1;
     const int po = kpos - lp * page_size;
-    return (int64_t)pp * stride_cache_block +
-           (int64_t)po * stride_cache_token + kv_head_off;
+    return (int64_t)pp * stride_cache_block + (int64_t)po * stride_cache_token +
+           kv_head_off;
   };
 
   float rmax[BQ], rsum[BQ];
@@ -1927,8 +1924,9 @@ __global__ void __launch_bounds__(NWARPS * 32)
     for (int i = 0; i < 8; ++i) acc[r][i] = 0.0f;
   }
 
-  const int k_col = lane & 7;    // 0..7 (each lane scores k_col AND k_col+8 -> 2x s_q reuse!)
-  const int d_qtr = lane >> 3;   // 0..3 (64 dims = 8 uint4 per lane)
+  const int k_col =
+      lane & 7;  // 0..7 (each lane scores k_col AND k_col+8 -> 2x s_q reuse!)
+  const int d_qtr = lane >> 3;  // 0..3 (64 dims = 8 uint4 per lane)
 
   for (int t = 0; t < n_tiles; ++t) {
     const int k_base = t * BN;
@@ -1978,8 +1976,7 @@ __global__ void __launch_bounds__(NWARPS * 32)
     const int kpos1 = kpos0 + 8;
     float da[BQ] = {0.0f, 0.0f, 0.0f, 0.0f};
     float db[BQ] = {0.0f, 0.0f, 0.0f, 0.0f};
-    const uint4* k4a =
-        reinterpret_cast<const uint4*>(&s_k[k_col][d_qtr * 64]);
+    const uint4* k4a = reinterpret_cast<const uint4*>(&s_k[k_col][d_qtr * 64]);
     const uint4* k4b =
         reinterpret_cast<const uint4*>(&s_k[k_col + 8][d_qtr * 64]);
     const uint4* q40 =
@@ -2023,8 +2020,10 @@ __global__ void __launch_bounds__(NWARPS * 32)
       da[r] += __shfl_xor(da[r], 16);
       db[r] += __shfl_xor(db[r], 8);
       db[r] += __shfl_xor(db[r], 16);
-      const float sca = (ok[r] && kpos0 <= pos[r]) ? (da[r] * scale_log2) : -INFINITY;
-      const float scb = (ok[r] && kpos1 <= pos[r]) ? (db[r] * scale_log2) : -INFINITY;
+      const float sca =
+          (ok[r] && kpos0 <= pos[r]) ? (da[r] * scale_log2) : -INFINITY;
+      const float scb =
+          (ok[r] && kpos1 <= pos[r]) ? (db[r] * scale_log2) : -INFINITY;
       float mx = fmaxf(-1.0e20f, fmaxf(sca, scb));
       mx = fmaxf(mx, __shfl_xor(mx, 1));
       mx = fmaxf(mx, __shfl_xor(mx, 2));
@@ -2609,9 +2608,10 @@ torch::Tensor qsa_dense_causal_paged_attention_rdna2(
                   k_cache.scalar_type() == at::kHalf &&
                   v_cache.scalar_type() == at::kHalf,
               "qsa_dense_causal_paged_attention_rdna2: fp16 required");
-  TORCH_CHECK(q.dim() == 3 && k_cache.dim() == 4 &&
-                  k_cache.sizes() == v_cache.sizes() && q.size(2) == 256,
-              "qsa_dense_causal_paged_attention_rdna2: D=256 and 4D KV cache required");
+  TORCH_CHECK(
+      q.dim() == 3 && k_cache.dim() == 4 &&
+          k_cache.sizes() == v_cache.sizes() && q.size(2) == 256,
+      "qsa_dense_causal_paged_attention_rdna2: D=256 and 4D KV cache required");
   const int64_t rows = q.size(0);
   const int64_t num_query_heads = q.size(1);
   const int64_t num_cache_blocks = k_cache.size(0);
@@ -2621,26 +2621,25 @@ torch::Tensor qsa_dense_causal_paged_attention_rdna2(
   const int64_t num_reqs = query_start_loc.size(0) - 1;
   const int64_t page_table_width = block_table.size(1);
 
-  at::Tensor result =
-      out.has_value() ? *out : at::empty_like(q);
+  at::Tensor result = out.has_value() ? *out : at::empty_like(q);
   if (rows == 0 || num_reqs == 0 || max_query_len <= 0) return result;
 
   const at::cuda::OptionalCUDAGuard guard(q.device());
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  const dim3 grid((unsigned)((max_query_len + 3) / 4),
-                  (unsigned)num_kv_heads, (unsigned)num_reqs);
-#define QSA_DENSE_LAUNCH(NW)                                                 \
-  qsa_dense_causal_gqa_kernel<NW><<<grid, NW * 32, 0, stream>>>(             \
-      reinterpret_cast<const half*>(q.const_data_ptr()),                     \
-      reinterpret_cast<const half*>(k_cache.const_data_ptr()),               \
-      reinterpret_cast<const half*>(v_cache.const_data_ptr()),               \
-      block_table.const_data_ptr<int32_t>(),                                 \
-      query_start_loc.const_data_ptr<int32_t>(),                             \
-      logical_positions.const_data_ptr<int32_t>(),                           \
-      reinterpret_cast<half*>(result.mutable_data_ptr()), q.stride(0),       \
-      q.stride(1), k_cache.stride(0), k_cache.stride(1), k_cache.stride(2),  \
-      block_table.stride(0), result.stride(0), result.stride(1),             \
-      (int)page_size, (int)page_table_width, num_cache_blocks,               \
+  const dim3 grid((unsigned)((max_query_len + 3) / 4), (unsigned)num_kv_heads,
+                  (unsigned)num_reqs);
+#define QSA_DENSE_LAUNCH(NW)                                                \
+  qsa_dense_causal_gqa_kernel<NW><<<grid, NW * 32, 0, stream>>>(            \
+      reinterpret_cast<const half*>(q.const_data_ptr()),                    \
+      reinterpret_cast<const half*>(k_cache.const_data_ptr()),              \
+      reinterpret_cast<const half*>(v_cache.const_data_ptr()),              \
+      block_table.const_data_ptr<int32_t>(),                                \
+      query_start_loc.const_data_ptr<int32_t>(),                            \
+      logical_positions.const_data_ptr<int32_t>(),                          \
+      reinterpret_cast<half*>(result.mutable_data_ptr()), q.stride(0),      \
+      q.stride(1), k_cache.stride(0), k_cache.stride(1), k_cache.stride(2), \
+      block_table.stride(0), result.stride(0), result.stride(1),            \
+      (int)page_size, (int)page_table_width, num_cache_blocks,              \
       (int)group_size, (int)num_query_heads)
   if (group_size == 4) {
     QSA_DENSE_LAUNCH(4);
@@ -2648,7 +2647,8 @@ torch::Tensor qsa_dense_causal_paged_attention_rdna2(
     QSA_DENSE_LAUNCH(6);
   } else {
     TORCH_CHECK(group_size == 8,
-                "qsa_dense_causal_paged_attention_rdna2: group_size must be 4, 6, or 8");
+                "qsa_dense_causal_paged_attention_rdna2: group_size must be 4, "
+                "6, or 8");
     QSA_DENSE_LAUNCH(8);
   }
 #undef QSA_DENSE_LAUNCH

@@ -79,15 +79,19 @@ constexpr int GDN_QS = GDN_KH + 2;  // 66: s_q / s_k / s_h row stride (halves)
 constexpr int GDN_VS = GDN_BT + 2;  // 66: s_v row stride (halves)
 
 // LDS byte sizes (fp16 = 2 bytes, fp32 = 4 bytes).
-// Phase A (Dots 1+2, tiled in 2 K-halves): s_q + s_k + s_h = 3 * 8448 = 25344 B.
-// Phase B (Dot 3): s_bA (8192 B) + s_v (8448 B) = 16640 B, reusing Phase A's slot.
-// s_bg (256 B) sits at the end and stays live across both phases.
-// Total = 25600 B < 32 KiB -> 2 WGs/CU (4 WGs/WGP) on gfx1030!
-constexpr int GDN_LDS_Q_BYTES = GDN_BT * GDN_QS * 2;  //  8448 (s_q [BT,KH] fp16)
-constexpr int GDN_LDS_K_BYTES = GDN_BT * GDN_QS * 2;  //  8448 (s_k [BT,KH] fp16)
-constexpr int GDN_LDS_H_BYTES = GDN_BV * GDN_QS * 2;  //  8448 (s_h [BV,KH] fp16)
-constexpr int GDN_LDS_V_BYTES = GDN_BV * GDN_VS * 2;  //  8448 (s_v_T [BV,BT] fp16)
-constexpr int GDN_LDS_G_FLOATS = GDN_BT;              //    64 * 4 = 256 bytes
+// Phase A (Dots 1+2, tiled in 2 K-halves): s_q + s_k + s_h = 3 * 8448 = 25344
+// B. Phase B (Dot 3): s_bA (8192 B) + s_v (8448 B) = 16640 B, reusing Phase A's
+// slot. s_bg (256 B) sits at the end and stays live across both phases. Total =
+// 25600 B < 32 KiB -> 2 WGs/CU (4 WGs/WGP) on gfx1030!
+constexpr int GDN_LDS_Q_BYTES =
+    GDN_BT * GDN_QS * 2;  //  8448 (s_q [BT,KH] fp16)
+constexpr int GDN_LDS_K_BYTES =
+    GDN_BT * GDN_QS * 2;  //  8448 (s_k [BT,KH] fp16)
+constexpr int GDN_LDS_H_BYTES =
+    GDN_BV * GDN_QS * 2;  //  8448 (s_h [BV,KH] fp16)
+constexpr int GDN_LDS_V_BYTES =
+    GDN_BV * GDN_VS * 2;                  //  8448 (s_v_T [BV,BT] fp16)
+constexpr int GDN_LDS_G_FLOATS = GDN_BT;  //    64 * 4 = 256 bytes
 constexpr int GDN_LDS_BA_BYTES = GDN_BT * GDN_BT * 2;  // 8192 (s_bA fp16)
 constexpr int GDN_LDS_PHASE_A_BYTES =
     GDN_LDS_Q_BYTES + GDN_LDS_K_BYTES + GDN_LDS_H_BYTES;
@@ -611,8 +615,8 @@ void gdn_prefill_o_rdna2(
 // in explicitly. Mirrors the pattern in fa_rdna2.cu.
 #define GDN_O_LAUNCH(HT)                                                     \
   hipFuncSetAttribute(                                                       \
-      reinterpret_cast<const void*>(gdn_prefill_o_rdna2_kernel<HT>),          \
-      hipFuncAttributeMaxDynamicSharedMemorySize, (int)smem_bytes);           \
+      reinterpret_cast<const void*>(gdn_prefill_o_rdna2_kernel<HT>),         \
+      hipFuncAttributeMaxDynamicSharedMemorySize, (int)smem_bytes);          \
   gdn_prefill_o_rdna2_kernel<HT><<<grid, GDN_THREADS, smem_bytes, stream>>>( \
       reinterpret_cast<const __half*>(q.data_ptr()),                         \
       reinterpret_cast<const __half*>(k.data_ptr()),                         \

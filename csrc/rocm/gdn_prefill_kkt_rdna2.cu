@@ -44,11 +44,11 @@
 
 namespace {
 
-constexpr int KKT_BT = 64;        // chunk size (FLA_CHUNK_SIZE)
-constexpr int KKT_K = 128;        // head_k_dim
-constexpr int KKT_KH = 64;        // half-K LDS slab (s_k+s_kb = 16.5 KiB -> 3 WG/CU)
+constexpr int KKT_BT = 64;  // chunk size (FLA_CHUNK_SIZE)
+constexpr int KKT_K = 128;  // head_k_dim
+constexpr int KKT_KH = 64;  // half-K LDS slab (s_k+s_kb = 16.5 KiB -> 3 WG/CU)
 constexpr int KKT_KP = KKT_KH + 2;  // 66 halves -> 8 distinct banks (2-way)
-constexpr int KKT_THREADS = 160;  // 5 warps: 136 lower-tri+diag 4x4 tiles
+constexpr int KKT_THREADS = 160;    // 5 warps: 136 lower-tri+diag 4x4 tiles
 
 // Two adjacent halves of one row. KKT_KP is even, so a 4-byte LDS read at an
 // even column is aligned.
@@ -60,9 +60,9 @@ __device__ __forceinline__ unsigned kkt_ld2(const __half* p) {
 // v_fma_mixlo_f16 / v_fma_mixhi_f16 write the two halves without a repack.
 __device__ __forceinline__ unsigned kkt_scale2(float beta, unsigned raw) {
   const __half2 h = *reinterpret_cast<const __half2*>(&raw);
-  const __half2 out = __halves2half2(
-      __float2half_rn(beta * __half2float(__low2half(h))),
-      __float2half_rn(beta * __half2float(__high2half(h))));
+  const __half2 out =
+      __halves2half2(__float2half_rn(beta * __half2float(__low2half(h))),
+                     __float2half_rn(beta * __half2float(__high2half(h))));
   return *reinterpret_cast<const unsigned*>(&out);
 }
 
@@ -126,7 +126,8 @@ __global__ void __launch_bounds__(KKT_THREADS)
   }
   __syncthreads();
 
-  // Map tid in [0, 136) -> lower-triangular + diagonal 4x4 tile (row_tile >= col_tile).
+  // Map tid in [0, 136) -> lower-triangular + diagonal 4x4 tile (row_tile >=
+  // col_tile).
   const bool active = (tid < 136);
   int row_tile = 0, col_tile = 0;
   if (active) {
@@ -192,7 +193,8 @@ __global__ void __launch_bounds__(KKT_THREADS)
     if (kh + KKT_KH < KKT_K) __syncthreads();
   }
 
-  // Write the 136 lower-triangular + diagonal 4x4 tiles (expf only on valid i > j).
+  // Write the 136 lower-triangular + diagonal 4x4 tiles (expf only on valid i >
+  // j).
   if (active) {
     float g_r[4], g_c[4];
 #pragma unroll
@@ -206,7 +208,8 @@ __global__ void __launch_bounds__(KKT_THREADS)
     for (int l = 0; l < 4; ++l) {
       const int i = i0 + l;
       if (i < t_chunk) {
-        float* dst = A + (t_row_base + i) * H * KKT_BT + (long)i_h * KKT_BT + j0;
+        float* dst =
+            A + (t_row_base + i) * H * KKT_BT + (long)i_h * KKT_BT + j0;
         float4 out4;
         float* op = reinterpret_cast<float*>(&out4);
 #pragma unroll
@@ -219,7 +222,8 @@ __global__ void __launch_bounds__(KKT_THREADS)
       }
     }
   }
-  // Zero-fill the 120 strictly-upper-triangular 4x4 tiles (col_tile > row_tile).
+  // Zero-fill the 120 strictly-upper-triangular 4x4 tiles (col_tile >
+  // row_tile).
   if (tid < 120) {
     int ur = (int)((sqrtf(8.0f * (float)tid + 1.0f) - 1.0f) * 0.5f);
     while ((ur + 1) * (ur + 2) / 2 <= tid) ++ur;
@@ -232,8 +236,8 @@ __global__ void __launch_bounds__(KKT_THREADS)
     for (int l = 0; l < 4; ++l) {
       const int i = ui0 + l;
       if (i < t_chunk) {
-        *reinterpret_cast<float4*>(
-            A + (t_row_base + i) * H * KKT_BT + (long)i_h * KKT_BT + uj0) = z4;
+        *reinterpret_cast<float4*>(A + (t_row_base + i) * H * KKT_BT +
+                                   (long)i_h * KKT_BT + uj0) = z4;
       }
     }
   }

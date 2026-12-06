@@ -1041,8 +1041,8 @@ __global__ void __launch_bounds__(256)
       // Load 64 compressed key rows [c0 .. c0+63] x 128 halves once into LDS.
       // 64 rows * 16 uint4 = 1024 uint4 across 256 threads = 4 loads/thread.
       for (int idx = tid; idx < BN * (kHD / 8); idx += 256) {
-        const int cl = idx >> 4;          // 0..63
-        const int d8 = (idx & 15) << 3;   // 0, 8, .., 120
+        const int cl = idx >> 4;         // 0..63
+        const int d8 = (idx & 15) << 3;  // 0, 8, .., 120
         const int col = c0 + cl;
         const int lp = col / a.page_size;
         bool ok = (col < live_end) && (lp < a.table_width);
@@ -1221,7 +1221,8 @@ void mono_qsa_mqa_rdna2(const torch::Tensor& q, const torch::Tensor& k_cache,
   {
     const char* env_pf = std::getenv("VLLM_RDNA_QSA_MQA_PREFILL");
     const bool use_prefill =
-        rows >= 64 && !(env_pf != nullptr && env_pf[0] == '0' && env_pf[1] == '\0');
+        rows >= 64 &&
+        !(env_pf != nullptr && env_pf[0] == '0' && env_pf[1] == '\0');
     if (use_prefill) {
       const dim3 pf_grid((unsigned)((rows + 63) / 64),
                          (unsigned)((columns + 63) / 64));

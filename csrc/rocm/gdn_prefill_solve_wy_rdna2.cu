@@ -198,12 +198,12 @@ __global__ void __launch_bounds__(GDN_THREADS)
   // storage and the workgroup total stays under 32 KB (two per CU).
   union GdnLds {
     struct {
-      float A[GDN_BT * GDN_BT];                        // raw A (fp32)
+      float A[GDN_BT * GDN_BT];                                 // raw A (fp32)
       float Ai[GDN_AI_BLOCKS * GDN_AI_STRIDE * GDN_AI_STRIDE];  // packed
-      float tmp[GDN_BLOCK * GDN_BLOCK];                // Schur intermediate
+      float tmp[GDN_BLOCK * GDN_BLOCK];  // Schur intermediate
     } p1;
     struct {
-      __half Aih[GDN_BT * GDN_BT];                     // fp16 cast (rtne)
+      __half Aih[GDN_BT * GDN_BT];  // fp16 cast (rtne)
       __half rhsT[GDN_RHS_C * (GDN_BT + GDN_RHS_R_PAD)];
     } p2;
   };
@@ -242,8 +242,7 @@ __global__ void __launch_bounds__(GDN_THREADS)
     const int lc = c & 15;
     if (bc <= br) {
       s_Ai[gdn_ai_id(br, bc) * (GDN_AI_STRIDE * GDN_AI_STRIDE) +
-           lr * GDN_AI_STRIDE + lc] =
-          (br == bc && lr > lc) ? -s_A[idx] : 0.0f;
+           lr * GDN_AI_STRIDE + lc] = (br == bc && lr > lc) ? -s_A[idx] : 0.0f;
     }
   }
 
@@ -265,15 +264,14 @@ __global__ void __launch_bounds__(GDN_THREADS)
   // warps are joined by the single barrier below).
   // --------------------------------------------------------------------------
   {
-    const int wb = tid >> 5;   // warp id -> diagonal block
+    const int wb = tid >> 5;  // warp id -> diagonal block
     const int lane = tid & 31;
     if (wb < 4) {
       const int lj = lane >> 1;  // 0..15 output column
       const int lk = lane & 1;   // 0..1: half of the k range
       const int row_end = min(GDN_BLOCK, rows - wb * GDN_BLOCK);  // <= 16
       const int base = wb * GDN_BLOCK;
-      const int ai_base =
-          (wb * (wb + 3) / 2) * (GDN_AI_STRIDE * GDN_AI_STRIDE);
+      const int ai_base = (wb * (wb + 3) / 2) * (GDN_AI_STRIDE * GDN_AI_STRIDE);
 
       for (int i = 2; i < row_end; ++i) {
         const float* arow = s_A + (base + i) * GDN_BT + base;
@@ -281,8 +279,7 @@ __global__ void __launch_bounds__(GDN_THREADS)
 #pragma unroll
         for (int m = 0; m < GDN_BLOCK / 2; ++m) {
           const int k = lk + 2 * m;
-          partial +=
-              (-arow[k]) * s_Ai[ai_base + k * GDN_AI_STRIDE + lj];
+          partial += (-arow[k]) * s_Ai[ai_base + k * GDN_AI_STRIDE + lj];
         }
         partial += __shfl_xor_sync(0xffffffffffffffffULL, partial, 1);
         if (lk == 0) {
@@ -405,9 +402,8 @@ __global__ void __launch_bounds__(GDN_THREADS)
       const int r = rhs_r0 + 2 * it;
       __half val = __float2half_rn(0.0f);
       if (r < rows) {
-        const __half rv =
-            (pass == 0) ? v[((t0 + r) * H + i_h) * GDN_V + rhs_c]
-                        : k[((t0 + r) * Hg + hg) * GDN_K + rhs_c];
+        const __half rv = (pass == 0) ? v[((t0 + r) * H + i_h) * GDN_V + rhs_c]
+                                      : k[((t0 + r) * Hg + hg) * GDN_K + rhs_c];
         float x = __half2float(rv) * s_beta[r];
         if (pass == 1) x *= s_eg[r];
         val = __float2half_rn(x);

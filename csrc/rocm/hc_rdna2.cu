@@ -153,10 +153,12 @@ __global__ void grouped_gemma_rmsnorm_kernel(const half* __restrict__ x,
 // second read.  K = 2 halves the number of warps in the reduction, which is
 // what the wider rows are actually limited by.
 template <int K>
-__global__ void __launch_bounds__(1024, 1) grouped_gemma_rmsnorm_onepass_kernel(
-    const half* __restrict__ x, const half* __restrict__ w,
-    half* __restrict__ y, int DIM, int NUM_GROUPS, int GROUP_DIM, int W_SHARED,
-    float EPS) {
+__global__ void __launch_bounds__(1024, 1)
+    grouped_gemma_rmsnorm_onepass_kernel(const half* __restrict__ x,
+                                         const half* __restrict__ w,
+                                         half* __restrict__ y, int DIM,
+                                         int NUM_GROUPS, int GROUP_DIM,
+                                         int W_SHARED, float EPS) {
   const int pid = blockIdx.x;
   const int group_id = pid % NUM_GROUPS;
   const int row = pid / NUM_GROUPS;
@@ -233,13 +235,15 @@ void grouped_gemma_rmsnorm(const at::Tensor& x, const at::Tensor& weight,
   const int threads = slots / k;
   if (vec && slots % 32 == 0 && threads >= 32 && threads <= 1024) {
     if (k == 2) {
-      grouped_gemma_rmsnorm_onepass_kernel<2><<<grid, (unsigned)threads, 0,
-                                                stream>>>(
-          xp, wp, yp, DIM, (int)num_groups, GROUP_DIM, W_SHARED, (float)eps);
+      grouped_gemma_rmsnorm_onepass_kernel<2>
+          <<<grid, (unsigned)threads, 0, stream>>>(xp, wp, yp, DIM,
+                                                   (int)num_groups, GROUP_DIM,
+                                                   W_SHARED, (float)eps);
     } else {
-      grouped_gemma_rmsnorm_onepass_kernel<1><<<grid, (unsigned)threads, 0,
-                                                stream>>>(
-          xp, wp, yp, DIM, (int)num_groups, GROUP_DIM, W_SHARED, (float)eps);
+      grouped_gemma_rmsnorm_onepass_kernel<1>
+          <<<grid, (unsigned)threads, 0, stream>>>(xp, wp, yp, DIM,
+                                                   (int)num_groups, GROUP_DIM,
+                                                   W_SHARED, (float)eps);
     }
   } else if (vec) {
     grouped_gemma_rmsnorm_kernel<true><<<grid, kThreads, 0, stream>>>(
@@ -373,8 +377,8 @@ void hc_gate_mix(const at::Tensor& x, const at::Tensor& gate, at::Tensor& y,
   const half* xp = reinterpret_cast<const half*>(x.const_data_ptr());
   const half* gp = reinterpret_cast<const half*>(gate.const_data_ptr());
   half* yp = reinterpret_cast<half*>(y.mutable_data_ptr());
-  const bool vec = aligned16(xp) && aligned16(gp) && aligned16(yp) &&
-                   (HC_DIM % 8 == 0);
+  const bool vec =
+      aligned16(xp) && aligned16(gp) && aligned16(yp) && (HC_DIM % 8 == 0);
   const dim3 grid((unsigned)((HC_DIM + kThreads * 8 - 1) / (kThreads * 8)),
                   (unsigned)N);
   const float inv_hc = 1.f / float(hc_count);
@@ -427,8 +431,8 @@ __global__ void hc_combine_kernel(const half* __restrict__ block_in,
 #pragma unroll
       for (int u = 0; u < 4; u++) {
         float2 rf = __half22float2(rh[u]);
-        oh[u] = __floats2half2_rn(rf.x + bf[2 * u] * s,
-                                  rf.y + bf[2 * u + 1] * s);
+        oh[u] =
+            __floats2half2_rn(rf.x + bf[2 * u] * s, rf.y + bf[2 * u + 1] * s);
       }
       st_u4(orow + off, ov);
     }
@@ -534,8 +538,8 @@ __global__ void hc_combine_norm_kernel(const half* __restrict__ block_in,
       st_u4(orow + b, ov);
     } else {
       for (int i = b; i < HC_DIM && i < b + 8; i++) {
-        half o = __float2half(__half2float(rr[i]) +
-                              __half2float(br[i]) * scale);
+        half o =
+            __float2half(__half2float(rr[i]) + __half2float(br[i]) * scale);
         orow[i] = o;
         float of = __half2float(o);
         ss += of * of;
@@ -580,11 +584,14 @@ __global__ void hc_combine_norm_kernel(const half* __restrict__ block_in,
 // of warps in the reduction (80 threads is not a multiple of 32, so K = 4 is
 // not used).
 template <int K>
-__global__ void __launch_bounds__(1024, 1) hc_combine_norm_onepass_kernel(
-    const half* __restrict__ block_in, const half* __restrict__ res_in,
-    const half* __restrict__ inj_in, const half* __restrict__ w_in,
-    half* __restrict__ out, half* __restrict__ y, int HC_DIM, int HC,
-    int W_SHARED, float EPS) {
+__global__ void __launch_bounds__(1024, 1)
+    hc_combine_norm_onepass_kernel(const half* __restrict__ block_in,
+                                   const half* __restrict__ res_in,
+                                   const half* __restrict__ inj_in,
+                                   const half* __restrict__ w_in,
+                                   half* __restrict__ out, half* __restrict__ y,
+                                   int HC_DIM, int HC, int W_SHARED,
+                                   float EPS) {
   const long row = blockIdx.x;
   const int stream = blockIdx.y;
 
@@ -711,9 +718,9 @@ __global__ void __launch_bounds__(256) hc_combine_norm_quant_4x2560_kernel(
     const half* __restrict__ block_in, const half* __restrict__ res_in,
     const half* __restrict__ inj_in, const half* __restrict__ w_in,
     const float* __restrict__ chan_shift, half* __restrict__ out,
-    half* __restrict__ y, int8_t* __restrict__ y_i8, float* __restrict__ y_scale,
-    float* __restrict__ y_base, int inj_stride, int W_SHARED, float EPS,
-    bool asym) {
+    half* __restrict__ y, int8_t* __restrict__ y_i8,
+    float* __restrict__ y_scale, float* __restrict__ y_base, int inj_stride,
+    int W_SHARED, float EPS, bool asym) {
   constexpr int HC = 4;
   constexpr int HC_DIM = 2560;
   constexpr int DIM = HC * HC_DIM;  // 10240
@@ -912,9 +919,9 @@ void hc_combine_norm_quant(const at::Tensor& residual,
   const float* shift_ptr = nullptr;
   at::Tensor shift_c;
   if (chan_shift.has_value() && chan_shift->defined()) {
-    TORCH_CHECK(chan_shift->scalar_type() == at::kFloat &&
-                    chan_shift->numel() == DIM,
-                "chan_shift must be fp32 [DIM]");
+    TORCH_CHECK(
+        chan_shift->scalar_type() == at::kFloat && chan_shift->numel() == DIM,
+        "chan_shift must be fp32 [DIM]");
     shift_c = chan_shift->contiguous();
     shift_ptr = shift_c.data_ptr<float>();
   }

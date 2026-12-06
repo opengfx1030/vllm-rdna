@@ -502,7 +502,8 @@ __global__ __launch_bounds__(kThreads) void moe_w4a8_gemm_kernel_v2(
 // Fused active-only SiLU-and-mul + per-(token, group=32) INT8 activation quant
 // for MoE W2 on EP: reads only active local rows in sorted_token_ids (skipping
 // 75% unmapped EP rows on EP=4) and eliminates the intermediate fp16 act_out
-// tensor. Matches act_and_mul_kernel (fp16) + w4a8_act_quant_kernel bit-for-bit.
+// tensor. Matches act_and_mul_kernel (fp16) + w4a8_act_quant_kernel
+// bit-for-bit.
 template <int BLOCK_M>
 __global__ __launch_bounds__(256) void moe_w4a8_silu_quant_active_kernel(
     const ex::f16_t* __restrict__ w1_out, int64_t ld_in,
@@ -543,20 +544,24 @@ __global__ __launch_bounds__(256) void moe_w4a8_silu_quant_active_kernel(
   #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const int col = 8 * (g * 4 + i);
-      const ex::u32x4_t vg = *reinterpret_cast<const ex::u32x4_t*>(row_gate + col);
-      const ex::u32x4_t vu = *reinterpret_cast<const ex::u32x4_t*>(row_up + col);
+      const ex::u32x4_t vg =
+          *reinterpret_cast<const ex::u32x4_t*>(row_gate + col);
+      const ex::u32x4_t vu =
+          *reinterpret_cast<const ex::u32x4_t*>(row_up + col);
       const ex::f16x2_t* hg = reinterpret_cast<const ex::f16x2_t*>(&vg);
       const ex::f16x2_t* hu = reinterpret_cast<const ex::f16x2_t*>(&vu);
   #pragma unroll
       for (int p = 0; p < 4; ++p) {
         const float g0 = static_cast<float>(hg[p][0]);
         const float g1 = static_cast<float>(hg[p][1]);
-        const float s0 = static_cast<float>(
-            static_cast<ex::f16_t>(g0 / (1.0f + expf(-g0))));
-        const float s1 = static_cast<float>(
-            static_cast<ex::f16_t>(g1 / (1.0f + expf(-g1))));
-        const ex::f16_t y0 = static_cast<ex::f16_t>(s0 * static_cast<float>(hu[p][0]));
-        const ex::f16_t y1 = static_cast<ex::f16_t>(s1 * static_cast<float>(hu[p][1]));
+        const float s0 =
+            static_cast<float>(static_cast<ex::f16_t>(g0 / (1.0f + expf(-g0))));
+        const float s1 =
+            static_cast<float>(static_cast<ex::f16_t>(g1 / (1.0f + expf(-g1))));
+        const ex::f16_t y0 =
+            static_cast<ex::f16_t>(s0 * static_cast<float>(hu[p][0]));
+        const ex::f16_t y1 =
+            static_cast<ex::f16_t>(s1 * static_cast<float>(hu[p][1]));
         act[i][p] = ex::f16x2_t{y0, y1};
         gmax = __builtin_fmaxf(gmax, __builtin_fabsf(static_cast<float>(y0)));
         gmax = __builtin_fmaxf(gmax, __builtin_fabsf(static_cast<float>(y1)));

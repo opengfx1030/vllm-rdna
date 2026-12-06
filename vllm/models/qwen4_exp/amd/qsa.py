@@ -808,6 +808,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             and self.head_dim == 256
             and indexer_metadata.max_seq_len <= self.indexer.token_topk
             and not getattr(self, "is_draft_layer", False)
+            and self.kv_stream_state is None
             and self.impl.octave_fmt is None
             and self.kv_cache_dtype in ("auto", "float16", "fp16")
             and _qsa_rdna2.qsa_use_rdna2(hidden_states.dtype)

@@ -407,16 +407,12 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
                     assert self.inputs_embeds is not None
                     mm_embeds, is_mm_embed = mm_inputs or (None, None)
                     num_input_tokens = (
-                        is_mm_embed.shape[0]
-                        if is_mm_embed is not None
-                        else num_tokens
+                        is_mm_embed.shape[0] if is_mm_embed is not None else num_tokens
                     )
-                    self.inputs_embeds[:num_input_tokens] = (
-                        self.model.embed_input_ids(
-                            self.input_buffers.input_ids[:num_input_tokens],
-                            multimodal_embeddings=mm_embeds,
-                            is_multimodal=is_mm_embed,
-                        )
+                    self.inputs_embeds[:num_input_tokens] = self.model.embed_input_ids(
+                        self.input_buffers.input_ids[:num_input_tokens],
+                        multimodal_embeddings=mm_embeds,
+                        is_multimodal=is_mm_embed,
                     )
                     inputs_embeds = self.inputs_embeds[:num_tokens]
                 sample_hidden_states, multi_hidden_states = (
