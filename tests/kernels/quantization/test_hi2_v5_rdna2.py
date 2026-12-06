@@ -151,6 +151,40 @@ def test_hi2v5_pack_unpack_and_plain8_rejects_minus128():
         hv5.pack_codes_v5(bad8, 8)
 
 
+def test_hi2v5_default_gauss_lm_i8_matches_normative_spec():
+    expected_cb2 = [-127, -38, 38, 127]
+    expected_cb3 = [-127, -79, -45, -14, 14, 45, 79, 127]
+    expected_cb4 = [
+        -127,
+        -96,
+        -75,
+        -58,
+        -44,
+        -31,
+        -18,
+        -6,
+        6,
+        18,
+        31,
+        44,
+        58,
+        75,
+        96,
+        127,
+    ]
+    assert hv5.codebook_i8_v5(2, "gauss_lm_i8").tolist() == expected_cb2
+    assert hv5.codebook_i8_v5(3, "gauss_lm_i8").tolist() == expected_cb3
+    assert hv5.codebook_i8_v5(4, "gauss_lm_i8").tolist() == expected_cb4
+
+    packed = hv5.pack_codebooks_i8_v5(None, None, None, "cpu", codebook="gauss_lm_i8")
+    assert int(packed["cb2_i8"][0].item()) & 0xFFFFFFFF == 0x7F26DA81
+    assert [int(w) & 0xFFFFFFFF for w in packed["cb3_i8"].tolist()] == [
+        0x7F4F2D0E,
+        0x81B1D3F2,
+    ]
+    assert packed["cb4_i8"].view(torch.int8).tolist() == expected_cb4
+
+
 def test_hi2v5_config_discovery_and_ple_payload(tmp_path):
     q_pfx = "model.language_model.layers.0.self_attn.q_proj"
     n_pfx = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
