@@ -345,8 +345,8 @@ class Rdna2UnquantizedExperts(mk.FusedMoEExpertsModular):
             # workspace13 holds w1_out for large batches and aliases output;
             # workspace2 holds the SwiGLU activation so it stays disjoint from
             # both w1_out and output.
-            workspace1 = (M * topk, N)
-            workspace2 = (M * topk, activation_out_dim)
+            workspace1: tuple[int, ...] = (M * topk, N)
+            workspace2: tuple[int, ...] = (M * topk, activation_out_dim)
             output = (M, K)
             return (workspace1, workspace2, output)
         # Identical to TritonExperts: workspace13 holds the activation cache,

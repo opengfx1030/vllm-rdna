@@ -846,6 +846,7 @@ def test_qsa_fused_qk_norm_rope_gate_supports_interleaved_mrope(
         scheduler_config=SimpleNamespace(max_num_batched_tokens=64),
         compilation_config=SimpleNamespace(static_forward_context={}),
         speculative_config=None,
+        additional_config=None,
     )
     text_cfg = SimpleNamespace(
         hidden_size=2560,

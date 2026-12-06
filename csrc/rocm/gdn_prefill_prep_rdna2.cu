@@ -52,12 +52,12 @@
 
 namespace {
 
-constexpr int PREP_BT = 64;            // FLA_CHUNK_SIZE
-constexpr int PREP_THREADS = 128;      // 4 warps (wave32) x 32 lanes
+constexpr int PREP_BT = 64;        // FLA_CHUNK_SIZE
+constexpr int PREP_THREADS = 128;  // 4 warps (wave32) x 32 lanes
 // One MV=128 head row is 256 bytes = 16 uint4 columns.
 constexpr int PREP_U4_PER_TOK = 16;
-constexpr int PREP_TILE_U4 = PREP_BT * PREP_U4_PER_TOK;        // 1024
-constexpr int PREP_U4_PER_LANE = PREP_TILE_U4 / PREP_THREADS;  // 8
+constexpr int PREP_TILE_U4 = PREP_BT * PREP_U4_PER_TOK;              // 1024
+constexpr int PREP_U4_PER_LANE = PREP_TILE_U4 / PREP_THREADS;        // 8
 constexpr int PREP_TOK_PER_U4_ROW = PREP_THREADS / PREP_U4_PER_TOK;  // 8
 constexpr float PREP_SOFTPLUS_THRESHOLD = 20.0f;
 constexpr float PREP_L2NORM_EPS = 1e-6f;
@@ -134,30 +134,29 @@ __device__ __forceinline__ float warp_inclusive_scan(float x) {
 }
 
 template <bool IS_VARLEN, typename AT, typename DT>
-__global__ void __launch_bounds__(PREP_THREADS)
-    gdn_prefill_prep_rdna2_kernel(
-        const __half* __restrict__ mixed_qkv,  // [L, qkv_dim]
-        const __half* __restrict__ a,          // [L, HV]
-        const __half* __restrict__ b,          // [L, HV]
-        const AT* __restrict__ A_log,          // [HV]
-        const DT* __restrict__ dt_bias,        // [HV]
-        __half* __restrict__ q,                // [L, H, K]
-        __half* __restrict__ k_out,            // [L, H, K]
-        __half* __restrict__ v,                // [L, HV, V]
-        float* __restrict__ g_cumsum,          // [L, HV]
-        float* __restrict__ beta,              // [L, HV]
-        long stride_x_tok,                     // = qkv_dim
-        long stride_a_tok,                     // = HV
-        long stride_b_tok,                     // = HV
-        long stride_q_tok,                     // = H * K
-        long stride_k_tok,                     // = H * K
-        long stride_v_tok,                     // = HV * V
-        long L, long H, long HV,
-        const int* __restrict__ cu_seqlens,     // [N+1] or null
-        const int* __restrict__ chunk_indices,  // [NT, 2] or null
-        long NT                                 // = chunk_indices.size(0)
-                                                //   or ceil(L, PREP_BT)
-    ) {
+__global__ void __launch_bounds__(PREP_THREADS) gdn_prefill_prep_rdna2_kernel(
+    const __half* __restrict__ mixed_qkv,  // [L, qkv_dim]
+    const __half* __restrict__ a,          // [L, HV]
+    const __half* __restrict__ b,          // [L, HV]
+    const AT* __restrict__ A_log,          // [HV]
+    const DT* __restrict__ dt_bias,        // [HV]
+    __half* __restrict__ q,                // [L, H, K]
+    __half* __restrict__ k_out,            // [L, H, K]
+    __half* __restrict__ v,                // [L, HV, V]
+    float* __restrict__ g_cumsum,          // [L, HV]
+    float* __restrict__ beta,              // [L, HV]
+    long stride_x_tok,                     // = qkv_dim
+    long stride_a_tok,                     // = HV
+    long stride_b_tok,                     // = HV
+    long stride_q_tok,                     // = H * K
+    long stride_k_tok,                     // = H * K
+    long stride_v_tok,                     // = HV * V
+    long L, long H, long HV,
+    const int* __restrict__ cu_seqlens,     // [N+1] or null
+    const int* __restrict__ chunk_indices,  // [NT, 2] or null
+    long NT                                 // = chunk_indices.size(0)
+                                            //   or ceil(L, PREP_BT)
+) {
   // 1-element LDS carry for the cross-warp portion of the 64-wide cumsum.
   // Used in the V-head path only; harmless in the Q/K path.
   __shared__ float s_scan_carry;

@@ -83,15 +83,30 @@ __device__ __forceinline__ void row_each_vec(const float* __restrict__ row,
     const int j1 = 4 * (i + kThreads);
     const int j2 = 4 * (i + 2 * kThreads);
     const int j3 = 4 * (i + 3 * kThreads);
-    f(a.x, j0); f(a.y, j0 + 1); f(a.z, j0 + 2); f(a.w, j0 + 3);
-    f(b.x, j1); f(b.y, j1 + 1); f(b.z, j1 + 2); f(b.w, j1 + 3);
-    f(c.x, j2); f(c.y, j2 + 1); f(c.z, j2 + 2); f(c.w, j2 + 3);
-    f(d.x, j3); f(d.y, j3 + 1); f(d.z, j3 + 2); f(d.w, j3 + 3);
+    f(a.x, j0);
+    f(a.y, j0 + 1);
+    f(a.z, j0 + 2);
+    f(a.w, j0 + 3);
+    f(b.x, j1);
+    f(b.y, j1 + 1);
+    f(b.z, j1 + 2);
+    f(b.w, j1 + 3);
+    f(c.x, j2);
+    f(c.y, j2 + 1);
+    f(c.z, j2 + 2);
+    f(c.w, j2 + 3);
+    f(d.x, j3);
+    f(d.y, j3 + 1);
+    f(d.z, j3 + 2);
+    f(d.w, j3 + 3);
   }
   for (; i < n4; i += kThreads) {
     const float4 a = r4[i];
     const int j = 4 * i;
-    f(a.x, j); f(a.y, j + 1); f(a.z, j + 2); f(a.w, j + 3);
+    f(a.x, j);
+    f(a.y, j + 1);
+    f(a.z, j + 2);
+    f(a.w, j + 3);
   }
   for (int j = (vocab & ~3) + tid; j < vocab; j += kThreads) f(row[j], j);
 }
@@ -131,9 +146,9 @@ __device__ __forceinline__ float block_reduce(float v, float* __restrict__ s,
 }
 
 struct Crossing {
-  uint32_t idx;   // histogram index (0 = highest key prefix)
-  float above;    // cumulative weight strictly above that index
-  float total;    // total weight in the histogram
+  uint32_t idx;  // histogram index (0 = highest key prefix)
+  float above;   // cumulative weight strictly above that index
+  float total;   // total weight in the histogram
   int found;
 };
 
@@ -480,7 +495,8 @@ __global__ void __launch_bounds__(kThreads, 1)
         if (x < surv_min) return;
         const uint32_t key = key_of(x);
         if ((key >> 20) != p1) return;
-        atomicAdd(&fhist[(kNBuckets - 1) - ((key >> 8) & 0xFFFu)], tl_exp(x - maxv));
+        atomicAdd(&fhist[(kNBuckets - 1) - ((key >> 8) & 0xFFFu)],
+                  tl_exp(x - maxv));
       });
       c2 = crossing(fhist, scan, tid, target - c1.above);
       if (c2.found) {
@@ -585,9 +601,8 @@ void topk_topp_rdna2(torch::Tensor logits, int64_t logits_stride,
                    kCandCap * (int)sizeof(Cand) + (int)sizeof(unsigned);
   static bool configured = false;
   if (!configured) {
-    hipFuncSetAttribute(
-        reinterpret_cast<const void*>(topk_topp_kernel),
-        hipFuncAttributeMaxDynamicSharedMemorySize, smem);
+    hipFuncSetAttribute(reinterpret_cast<const void*>(topk_topp_kernel),
+                        hipFuncAttributeMaxDynamicSharedMemorySize, smem);
     configured = true;
   }
   topk_topp_kernel<<<(unsigned)batch, kThreads, smem, stream.stream()>>>(
