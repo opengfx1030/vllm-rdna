@@ -63,15 +63,25 @@ void gemm_w8a8_i8_prequant_multiseg_rdna2(const at::Tensor& x_i8_all,
                                           const at::Tensor& w_scale_f32,
                                           at::Tensor& out, int64_t end0,
                                           int64_t end1);
+at::Tensor gemm_w8a8_i8_prequant_act_rdna2(
+    const at::Tensor& a_i8, const at::Tensor& a_scale, const at::Tensor& a_base,
+    const at::Tensor& w_i8, const at::Tensor& w_scale,
+    const std::optional<at::Tensor>& bias, int64_t design,
+    const std::optional<at::Tensor>& w_colsum, bool asym);
 at::Tensor rdna_hc_up_gate_mix_prefill_i8(
     const at::Tensor& dai, const at::Tensor& w_up_i8,
     const at::Tensor& w_up_scale, const at::Tensor& xn, int64_t lora_rank,
     int64_t hc_count, const std::optional<at::Tensor>& w_colsum, bool asym,
     const std::optional<at::Tensor>& shift,
-    const std::optional<at::Tensor>& bias, int64_t rot);
+    const std::optional<at::Tensor>& bias, int64_t rot,
+    const std::optional<at::Tensor>& inj_out = std::nullopt);
 // int8 shadow -> fp16 weight, bit-identical to torch.mul(w, scale[:, None]).
 void dequant_i8_f16_rdna2(const at::Tensor& weight_i8, const at::Tensor& scale,
                           at::Tensor& out);
+void se_gate_mul_f16_rdna2(const at::Tensor& x, const at::Tensor& w_gate,
+                           at::Tensor& out);
+at::Tensor gemm_skinny_n_f16_rdna2(const at::Tensor& x, const at::Tensor& w,
+                                   const std::optional<at::Tensor>& bias);
 std::tuple<at::Tensor, at::Tensor> rdna_gemv_act(
     const at::Tensor& x, const at::Tensor& w,
     const std::optional<at::Tensor>& scale, int64_t act_cols, double act_scale,
@@ -414,7 +424,7 @@ void moe_w4a8_gemm_rdna2(torch::Tensor a, torch::Tensor c,
                          torch::Tensor num_tokens_post_padded, int64_t top_k,
                          int64_t block_size_m, bool mul_topk_weight,
                          int64_t output_topk, bool use_v2_format,
-                         bool fp32_accum);
+                         bool fp32_accum, bool fused_silu_mul = false);
 
 // W8A16-FP8 dense linear kernel for AMD RDNA2 (gfx1030).
 // Per-tile FP8 (E4M3) -> fp16 dequant via 256-entry LUT, then v_dot2_f32_f16.
@@ -1254,6 +1264,13 @@ void hc_combine_norm_rdna2(torch::Tensor residual,          // [N, DIM] fp16
                            torch::Tensor y,    // [N, DIM] fp16 (post-norm)
                            int64_t hc_count, double eps);
 
+void hc_combine_norm_quant_rdna2(
+    torch::Tensor residual, torch::Tensor block_output,
+    torch::Tensor injection_logits, torch::Tensor norm_weight,
+    std::optional<torch::Tensor> chan_shift, torch::Tensor out, torch::Tensor y,
+    torch::Tensor y_i8, torch::Tensor y_scale, torch::Tensor y_base,
+    int64_t hc_count, double eps, bool asym);
+
 // ---------------------------------------------------------------------------
 // QSA decode HIP kernels for Qwen4Exp / Qwen3.8-Flash-Next on gfx1030.
 // Opt-in via VLLM_RDNA_QSA_HIP=1.
@@ -1279,6 +1296,11 @@ torch::Tensor qsa_sparse_paged_attention_rdna2(
     const at::Tensor& q, const at::Tensor& k_cache, const at::Tensor& v_cache,
     const at::Tensor& logical_indices, const at::Tensor& block_table,
     const at::Tensor& token_to_req, c10::optional<at::Tensor> out);
+torch::Tensor qsa_dense_causal_paged_attention_rdna2(
+    const at::Tensor& q, const at::Tensor& k_cache, const at::Tensor& v_cache,
+    const at::Tensor& block_table, const at::Tensor& query_start_loc,
+    const at::Tensor& logical_positions, int64_t max_query_len,
+    c10::optional<at::Tensor> out);
 
 // Packed INT4 + FP16 block-scale main KV cache. k_cache/v_cache are the
 // payload views [pages, heads, slots, D/2]; k_scale/v_scale are the scale

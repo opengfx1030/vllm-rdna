@@ -153,10 +153,12 @@ __global__ void grouped_gemma_rmsnorm_kernel(const half* __restrict__ x,
 // second read.  K = 2 halves the number of warps in the reduction, which is
 // what the wider rows are actually limited by.
 template <int K>
-__global__ void __launch_bounds__(1024, 1) grouped_gemma_rmsnorm_onepass_kernel(
-    const half* __restrict__ x, const half* __restrict__ w,
-    half* __restrict__ y, int DIM, int NUM_GROUPS, int GROUP_DIM, int W_SHARED,
-    float EPS) {
+__global__ void __launch_bounds__(1024, 1)
+    grouped_gemma_rmsnorm_onepass_kernel(const half* __restrict__ x,
+                                         const half* __restrict__ w,
+                                         half* __restrict__ y, int DIM,
+                                         int NUM_GROUPS, int GROUP_DIM,
+                                         int W_SHARED, float EPS) {
   const int pid = blockIdx.x;
   const int group_id = pid % NUM_GROUPS;
   const int row = pid / NUM_GROUPS;
@@ -233,13 +235,15 @@ void grouped_gemma_rmsnorm(const at::Tensor& x, const at::Tensor& weight,
   const int threads = slots / k;
   if (vec && slots % 32 == 0 && threads >= 32 && threads <= 1024) {
     if (k == 2) {
-      grouped_gemma_rmsnorm_onepass_kernel<2><<<grid, (unsigned)threads, 0,
-                                                stream>>>(
-          xp, wp, yp, DIM, (int)num_groups, GROUP_DIM, W_SHARED, (float)eps);
+      grouped_gemma_rmsnorm_onepass_kernel<2>
+          <<<grid, (unsigned)threads, 0, stream>>>(xp, wp, yp, DIM,
+                                                   (int)num_groups, GROUP_DIM,
+                                                   W_SHARED, (float)eps);
     } else {
-      grouped_gemma_rmsnorm_onepass_kernel<1><<<grid, (unsigned)threads, 0,
-                                                stream>>>(
-          xp, wp, yp, DIM, (int)num_groups, GROUP_DIM, W_SHARED, (float)eps);
+      grouped_gemma_rmsnorm_onepass_kernel<1>
+          <<<grid, (unsigned)threads, 0, stream>>>(xp, wp, yp, DIM,
+                                                   (int)num_groups, GROUP_DIM,
+                                                   W_SHARED, (float)eps);
     }
   } else if (vec) {
     grouped_gemma_rmsnorm_kernel<true><<<grid, kThreads, 0, stream>>>(
@@ -373,8 +377,8 @@ void hc_gate_mix(const at::Tensor& x, const at::Tensor& gate, at::Tensor& y,
   const half* xp = reinterpret_cast<const half*>(x.const_data_ptr());
   const half* gp = reinterpret_cast<const half*>(gate.const_data_ptr());
   half* yp = reinterpret_cast<half*>(y.mutable_data_ptr());
-  const bool vec = aligned16(xp) && aligned16(gp) && aligned16(yp) &&
-                   (HC_DIM % 8 == 0);
+  const bool vec =
+      aligned16(xp) && aligned16(gp) && aligned16(yp) && (HC_DIM % 8 == 0);
   const dim3 grid((unsigned)((HC_DIM + kThreads * 8 - 1) / (kThreads * 8)),
                   (unsigned)N);
   const float inv_hc = 1.f / float(hc_count);
@@ -427,8 +431,8 @@ __global__ void hc_combine_kernel(const half* __restrict__ block_in,
 #pragma unroll
       for (int u = 0; u < 4; u++) {
         float2 rf = __half22float2(rh[u]);
-        oh[u] = __floats2half2_rn(rf.x + bf[2 * u] * s,
-                                  rf.y + bf[2 * u + 1] * s);
+        oh[u] =
+            __floats2half2_rn(rf.x + bf[2 * u] * s, rf.y + bf[2 * u + 1] * s);
       }
       st_u4(orow + off, ov);
     }
@@ -534,8 +538,8 @@ __global__ void hc_combine_norm_kernel(const half* __restrict__ block_in,
       st_u4(orow + b, ov);
     } else {
       for (int i = b; i < HC_DIM && i < b + 8; i++) {
-        half o = __float2half(__half2float(rr[i]) +
-                              __half2float(br[i]) * scale);
+        half o =
+            __float2half(__half2float(rr[i]) + __half2float(br[i]) * scale);
         orow[i] = o;
         float of = __half2float(o);
         ss += of * of;
@@ -580,11 +584,14 @@ __global__ void hc_combine_norm_kernel(const half* __restrict__ block_in,
 // of warps in the reduction (80 threads is not a multiple of 32, so K = 4 is
 // not used).
 template <int K>
-__global__ void __launch_bounds__(1024, 1) hc_combine_norm_onepass_kernel(
-    const half* __restrict__ block_in, const half* __restrict__ res_in,
-    const half* __restrict__ inj_in, const half* __restrict__ w_in,
-    half* __restrict__ out, half* __restrict__ y, int HC_DIM, int HC,
-    int W_SHARED, float EPS) {
+__global__ void __launch_bounds__(1024, 1)
+    hc_combine_norm_onepass_kernel(const half* __restrict__ block_in,
+                                   const half* __restrict__ res_in,
+                                   const half* __restrict__ inj_in,
+                                   const half* __restrict__ w_in,
+                                   half* __restrict__ out, half* __restrict__ y,
+                                   int HC_DIM, int HC, int W_SHARED,
+                                   float EPS) {
   const long row = blockIdx.x;
   const int stream = blockIdx.y;
 
@@ -701,6 +708,238 @@ void hc_combine_norm(const at::Tensor& residual, const at::Tensor& block_output,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+// ---------------------------------------------------------------------------
+// W5-B: Fused hc_combine_norm + per-token INT8 activation quantization.
+// One block of 640 threads (4 streams x 5 warps/stream, 2 uint4/thread ->
+// 160 * 16 = 2560 = HC_DIM) per row. Emits out (fp16), y (fp16), y_i8 (int8),
+// y_scale (fp32), y_base (fp32) in a single pass with zero second read of y.
+// ---------------------------------------------------------------------------
+__global__ void __launch_bounds__(256) hc_combine_norm_quant_4x2560_kernel(
+    const half* __restrict__ block_in, const half* __restrict__ res_in,
+    const half* __restrict__ inj_in, const half* __restrict__ w_in,
+    const float* __restrict__ chan_shift, half* __restrict__ out,
+    half* __restrict__ y, int8_t* __restrict__ y_i8,
+    float* __restrict__ y_scale, float* __restrict__ y_base, int inj_stride,
+    int W_SHARED, float EPS, bool asym) {
+  constexpr int HC = 4;
+  constexpr int HC_DIM = 2560;
+  constexpr int DIM = HC * HC_DIM;  // 10240
+  constexpr int THR_PER_S = 64;     // 2 warps per stream
+
+  const long row = blockIdx.x;
+  const int tid = threadIdx.x;  // 0..255
+  const int s = tid >> 6;       // 0..3
+  const int lt = tid & 63;      // 0..63
+  const int lw = lt >> 5;       // 0..1
+  const int lane = lt & 31;     // 0..31
+  const int warp = tid >> 5;    // 0..7
+
+  const half* br = block_in + row * (long)HC_DIM;
+  const size_t base = (size_t)row * DIM + (size_t)s * HC_DIM;
+  const half* rr = res_in + base;
+  half* orow = out + base;
+  half* yrow = y + base;
+  const half* w_row = W_SHARED ? w_in : (w_in + (size_t)s * HC_DIM);
+  uint2* qrow = reinterpret_cast<uint2*>(y_i8 + base);
+
+  const float iv = __half2float(inj_in[row * (long)inj_stride + s]) * 0.25f;
+  const float inj_scale = 2.f / (1.f + __expf(-iv));
+
+  uint4 reg[5];
+  float ss = 0.f;
+#pragma unroll
+  for (int t = 0; t < 5; t++) {
+    const int b = (lt + t * THR_PER_S) * 8;
+    const uint4 bv = ld_u4(br + b);
+    const uint4 rv = ld_u4(rr + b);
+    const half2* bh = reinterpret_cast<const half2*>(&bv);
+    const half2* rh = reinterpret_cast<const half2*>(&rv);
+    half2* oh = reinterpret_cast<half2*>(&reg[t]);
+#pragma unroll
+    for (int u = 0; u < 4; u++) {
+      const float2 bf = __half22float2(bh[u]);
+      const float2 rf = __half22float2(rh[u]);
+      const half2 o =
+          __floats2half2_rn(rf.x + bf.x * inj_scale, rf.y + bf.y * inj_scale);
+      oh[u] = o;
+      const float2 of = __half22float2(o);
+      ss += of.x * of.x + of.y * of.y;
+    }
+    st_u4(orow + b, reg[t]);
+  }
+
+  // Per-stream 2-warp sum-of-squares reduction.
+  __shared__ float s_ss[HC][2];
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) ss += __shfl_down(ss, o);
+  if (lane == 0) s_ss[s][lw] = ss;
+  __syncthreads();
+
+  const float rrms = rsqrtf((s_ss[s][0] + s_ss[s][1]) / float(HC_DIM) + EPS);
+
+  // Compute y (fp16) in-place in reg[5], store y, and scan [lo, hi].
+  float local_lo = 1e30f;
+  float local_hi = -1e30f;
+#pragma unroll
+  for (int t = 0; t < 5; t++) {
+    const int b = (lt + t * THR_PER_S) * 8;
+    const int kc = s * HC_DIM + b;
+    const uint4 wv = ld_u4(w_row + b);
+    const half2* oh = reinterpret_cast<const half2*>(&reg[t]);
+    const half2* wh = reinterpret_cast<const half2*>(&wv);
+    uint4 yv;
+    half2* yh = reinterpret_cast<half2*>(&yv);
+#pragma unroll
+    for (int u = 0; u < 4; u++) {
+      const float2 of = __half22float2(oh[u]);
+      const float2 wf = __half22float2(wh[u]);
+      const float lo = of.x * rrms;
+      const float hi = of.y * rrms;
+      const half2 y2 = __floats2half2_rn(lo + lo * wf.x, hi + hi * wf.y);
+      yh[u] = y2;
+      float2 yf = __half22float2(y2);
+      if (chan_shift) {
+        yf.x -= chan_shift[kc + 2 * u];
+        yf.y -= chan_shift[kc + 2 * u + 1];
+      }
+      local_lo = fminf(local_lo, fminf(yf.x, yf.y));
+      local_hi = fmaxf(local_hi, fmaxf(yf.x, yf.y));
+    }
+    reg[t] = yv;
+    st_u4(yrow + b, yv);
+  }
+
+  // Cross-stream 8-warp min/max reduction.
+  __shared__ float s_lo[8];
+  __shared__ float s_hi[8];
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    local_lo = fminf(local_lo, __shfl_xor(local_lo, o, 32));
+    local_hi = fmaxf(local_hi, __shfl_xor(local_hi, o, 32));
+  }
+  if (lane == 0) {
+    s_lo[warp] = local_lo;
+    s_hi[warp] = local_hi;
+  }
+  __syncthreads();
+
+  if (warp == 0) {
+    float rlo = (lane < 8) ? s_lo[lane] : 1e30f;
+    float rhi = (lane < 8) ? s_hi[lane] : -1e30f;
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) {
+      rlo = fminf(rlo, __shfl_xor(rlo, o, 32));
+      rhi = fmaxf(rhi, __shfl_xor(rhi, o, 32));
+    }
+    if (lane == 0) {
+      s_lo[0] = rlo;
+      s_hi[0] = rhi;
+    }
+  }
+  __syncthreads();
+
+  const float row_lo = s_lo[0];
+  const float row_hi = s_hi[0];
+  float scale, inv_scale, shift, qbase;
+  if (asym) {
+    const float range = row_hi - row_lo;
+    scale = (range > 0.0f) ? (range * (1.0f / 255.0f)) : 0.0f;
+    inv_scale = (range > 0.0f) ? (255.0f / range) : 0.0f;
+    shift = -row_lo * inv_scale - 128.0f;
+    qbase = scale * 128.0f + row_lo;
+  } else {
+    const float amax = fmaxf(row_hi, -row_lo);
+    scale = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+    inv_scale = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    shift = 0.0f;
+    qbase = 0.0f;
+  }
+  if (tid == 0) {
+    y_scale[row] = scale;
+    y_base[row] = qbase;
+  }
+
+  // Quantize directly from register reg[5] -> y_i8.
+#pragma unroll
+  for (int t = 0; t < 5; t++) {
+    const int idx = lt + t * THR_PER_S;
+    const int kc = s * HC_DIM + (idx << 3);
+    const half2* yh = reinterpret_cast<const half2*>(&reg[t]);
+    uint32_t p[2] = {0u, 0u};
+#pragma unroll
+    for (int u = 0; u < 4; u++) {
+      float2 yf = __half22float2(yh[u]);
+      if (chan_shift) {
+        yf.x -= chan_shift[kc + 2 * u];
+        yf.y -= chan_shift[kc + 2 * u + 1];
+      }
+      uint32_t q0 = static_cast<uint8_t>(static_cast<int8_t>(
+          max(-128, min(127, __float2int_rn(yf.x * inv_scale + shift)))));
+      uint32_t q1 = static_cast<uint8_t>(static_cast<int8_t>(
+          max(-128, min(127, __float2int_rn(yf.y * inv_scale + shift)))));
+      p[u >> 1] |= (q0 | (q1 << 8)) << ((u & 1) * 16);
+    }
+    qrow[idx] = make_uint2(p[0], p[1]);
+  }
+}
+
+void hc_combine_norm_quant(const at::Tensor& residual,
+                           const at::Tensor& block_output,
+                           const at::Tensor& inj, const at::Tensor& norm_weight,
+                           const std::optional<at::Tensor>& chan_shift,
+                           at::Tensor& out, at::Tensor& y, at::Tensor& y_i8,
+                           at::Tensor& y_scale, at::Tensor& y_base,
+                           int64_t hc_count, double eps, bool asym) {
+  const int N = residual.size(0);
+  const int DIM = residual.size(1);
+  TORCH_CHECK(hc_count == 4 && DIM == 10240,
+              "hc_combine_norm_quant_rdna2 requires hc_count=4 and DIM=10240");
+  TORCH_CHECK(residual.scalar_type() == at::kHalf && residual.is_contiguous(),
+              "residual");
+  TORCH_CHECK(
+      block_output.scalar_type() == at::kHalf && block_output.is_contiguous(),
+      "block_output");
+  TORCH_CHECK(
+      inj.scalar_type() == at::kHalf && inj.dim() == 2 && inj.stride(1) == 1,
+      "inj");
+  TORCH_CHECK(
+      norm_weight.scalar_type() == at::kHalf && norm_weight.is_contiguous(),
+      "norm_weight");
+  TORCH_CHECK(out.scalar_type() == at::kHalf && out.is_contiguous(), "out");
+  TORCH_CHECK(y.scalar_type() == at::kHalf && y.is_contiguous(), "y");
+  TORCH_CHECK(y_i8.scalar_type() == at::kChar && y_i8.is_contiguous(), "y_i8");
+  TORCH_CHECK(y_scale.scalar_type() == at::kFloat && y_scale.is_contiguous(),
+              "y_scale");
+  TORCH_CHECK(y_base.scalar_type() == at::kFloat && y_base.is_contiguous(),
+              "y_base");
+  if (N == 0) return;
+
+  const int HC_DIM = DIM / 4;
+  const int W_SHARED = (norm_weight.numel() == HC_DIM) ? 1 : 0;
+  const float* shift_ptr = nullptr;
+  at::Tensor shift_c;
+  if (chan_shift.has_value() && chan_shift->defined()) {
+    TORCH_CHECK(
+        chan_shift->scalar_type() == at::kFloat && chan_shift->numel() == DIM,
+        "chan_shift must be fp32 [DIM]");
+    shift_c = chan_shift->contiguous();
+    shift_ptr = shift_c.data_ptr<float>();
+  }
+
+  const at::cuda::OptionalCUDAGuard guard(residual.device());
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  hc_combine_norm_quant_4x2560_kernel<<<dim3((unsigned)N), 256, 0, stream>>>(
+      reinterpret_cast<const half*>(block_output.const_data_ptr()),
+      reinterpret_cast<const half*>(residual.const_data_ptr()),
+      reinterpret_cast<const half*>(inj.const_data_ptr()),
+      reinterpret_cast<const half*>(norm_weight.const_data_ptr()), shift_ptr,
+      reinterpret_cast<half*>(out.mutable_data_ptr()),
+      reinterpret_cast<half*>(y.mutable_data_ptr()), y_i8.data_ptr<int8_t>(),
+      y_scale.data_ptr<float>(), y_base.data_ptr<float>(), (int)inj.stride(0),
+      W_SHARED, (float)eps, asym);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -746,4 +985,15 @@ void hc_combine_norm_rdna2(torch::Tensor residual,          // [N, DIM] fp16
                            int64_t hc_count, double eps) {
   hc_combine_norm(residual, block_output, injection_logits, norm_weight, out, y,
                   hc_count, eps);
+}
+
+void hc_combine_norm_quant_rdna2(
+    torch::Tensor residual, torch::Tensor block_output,
+    torch::Tensor injection_logits, torch::Tensor norm_weight,
+    std::optional<torch::Tensor> chan_shift, torch::Tensor out, torch::Tensor y,
+    torch::Tensor y_i8, torch::Tensor y_scale, torch::Tensor y_base,
+    int64_t hc_count, double eps, bool asym) {
+  hc_combine_norm_quant(residual, block_output, injection_logits, norm_weight,
+                        chan_shift, out, y, y_i8, y_scale, y_base, hc_count,
+                        eps, asym);
 }

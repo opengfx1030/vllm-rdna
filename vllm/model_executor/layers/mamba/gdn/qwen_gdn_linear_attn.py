@@ -379,17 +379,18 @@ def _gdn_prefill_chain_rdna2(
     chunk_indices: torch.Tensor,  # [NT, 2] int32
     chunk_offsets: torch.Tensor,  # [N+1] int32
     chunk_size: int = FLA_CHUNK_SIZE,
+    out: torch.Tensor | None = None,
 ):
     """Native HIP prefill chain for gfx1030: replicates chunk.py:23-86 using
     torch.ops._rocm_C.gdn_prefill_* ops. Returns (o, final_state) matching
     the Triton `chunk_gated_delta_rule` convention (final_state fp32)."""
-    # The HIP kernels require int32 index tensors. The metadata builder may
-    # hand us int64 (prepare_chunk_offsets' cumsum / async_tensor_h2d with
-    # dtype=None follows the source dtype), so coerce defensively. `.to` is a
-    # no-op when already int32.
-    cu_seqlens = cu_seqlens.to(torch.int32)
-    chunk_indices = chunk_indices.to(torch.int32)
-    chunk_offsets = chunk_offsets.to(torch.int32)
+    # The HIP kernels require int32 index tensors.
+    if cu_seqlens.dtype != torch.int32:
+        cu_seqlens = cu_seqlens.to(torch.int32)
+    if chunk_indices.dtype != torch.int32:
+        chunk_indices = chunk_indices.to(torch.int32)
+    if chunk_offsets.dtype != torch.int32:
+        chunk_offsets = chunk_offsets.to(torch.int32)
 
     B, T, Hg, K = q.shape
     H = g_cumsum.shape[-1]
@@ -405,7 +406,7 @@ def _gdn_prefill_chain_rdna2(
     # [B, NT, H, V, K] (B=1 for the varlen prefill path).
     h = _prefill_scratch("h", (B, NT, H, V, K), q.dtype, q.device)
     v_new = _prefill_scratch("v_new", tuple(v.shape), q.dtype, q.device)
-    final_state = torch.zeros_like(initial_state)
+    final_state = torch.empty_like(initial_state)
 
     ops = torch.ops._rocm_C
     with _GdnPrefillTimer("kkt"):
@@ -428,7 +429,7 @@ def _gdn_prefill_chain_rdna2(
             chunk_offsets,
             chunk_size,
         )
-    o = torch.empty_like(v)
+    o = out if out is not None else torch.empty_like(v)
     with _GdnPrefillTimer("o"):
         ops.gdn_prefill_o_rdna2(
             q, k, v_new, h, g_cumsum, o, scale, cu_seqlens, chunk_offsets
@@ -2025,9 +2026,12 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # In-place decode: gdn_decode_rdna2 writes every row, zeros for NULL
         # slots, so the fill is dead. Every other step keeps it.
         in_place_step = self._decode_step_in_place(num_tokens, hidden_states.dtype)
+        skip_zero = in_place_step or (
+            num_tokens > 64 and not torch.cuda.is_current_stream_capturing()
+        )
         # Note: we should not use torch.empty here like other attention backends,
         # see discussions in https://github.com/vllm-project/vllm/pull/28182
-        core_attn_out = (torch.empty if in_place_step else torch.zeros)(
+        core_attn_out = (torch.empty if skip_zero else torch.zeros)(
             (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
             dtype=hidden_states.dtype,
             device=hidden_states.device,
@@ -2702,6 +2706,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         if isinstance(attn_metadata_raw, dict):
             attn_metadata = attn_metadata_raw.get(self.prefix)
         if attn_metadata is None:
+            core_attn_out.zero_()
             self._warmup_prefill_kernels(mixed_qkv, 0)
             self._warmup_decode_kernels(mixed_qkv)
             return
@@ -2743,6 +2748,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         )
         ssm_state = self_kv_cache[1]
         num_actual_tokens = attn_metadata.num_actual_tokens
+        if num_actual_tokens < core_attn_out.shape[0]:
+            core_attn_out[num_actual_tokens:].zero_()
         paged_conv_state, paged_ssm_state = conv_state, ssm_state
         conv_state, ssm_state = self._bind_decode_state_arenas(
             conv_state, ssm_state, attn_metadata, attn_metadata.num_decodes
@@ -2881,11 +2888,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 conv_output_prefill = mixed_qkv_non_spec
                 a_prefill = a_non_spec
                 b_prefill = b_non_spec
-            # The prep kernels read a/b row-packed; on the strided decode path
-            # they are views into the packed ba projection.
-            a_prefill = a_prefill.contiguous()
-            b_prefill = b_prefill.contiguous()
-
             if _gdn_prefill_dispatch_available():
                 _L = conv_output_prefill.shape[0]
                 _HV = self.num_v_heads // self.tp_size
@@ -2919,6 +2921,10 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                         attn_metadata.chunk_indices,
                     )
             else:
+                # The Triton prep kernel reads a/b row-packed; on the strided
+                # decode path they are views into the packed ba projection.
+                a_prefill = a_prefill.contiguous()
+                b_prefill = b_prefill.contiguous()
                 (
                     query_non_spec,
                     key_non_spec,
@@ -3113,6 +3119,17 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     )
                 with _GdnPrefillTimer("chain"):
                     if _gdn_prefill_dispatch_available():
+                        prefill_out = (
+                            core_attn_out[
+                                num_decode_tokens:num_actual_tokens
+                            ].unsqueeze(0)
+                            if (
+                                spec_sequence_masks is None
+                                and core_attn_out.dtype == value_non_spec.dtype
+                                and core_attn_out.is_contiguous()
+                            )
+                            else None
+                        )
                         (
                             core_attn_out_non_spec,
                             last_recurrent_state,
@@ -3127,7 +3144,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                             cu_seqlens=attn_metadata.prefill_query_start_loc,
                             chunk_indices=attn_metadata.chunk_indices,
                             chunk_offsets=attn_metadata.chunk_offsets,
+                            out=prefill_out,
                         )
+                        prefill_in_place = prefill_out is not None
                     else:
                         (
                             core_attn_out_non_spec,
@@ -3390,6 +3409,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         )
         ssm_state = self_kv_cache[1]
         num_actual_tokens = attn_metadata.num_actual_tokens
+        if num_actual_tokens < core_attn_out.shape[0]:
+            core_attn_out[num_actual_tokens:].zero_()
         paged_conv_state, paged_ssm_state = conv_state, ssm_state
         conv_state, ssm_state = self._bind_decode_state_arenas(
             conv_state, ssm_state, attn_metadata, attn_metadata.num_decodes
@@ -3757,6 +3778,10 @@ def qwen_gdn_full_forward(
     layer_name = _resolve_layer_name(layer_name)
     forward_context: ForwardContext = get_forward_context()
     self = forward_context.no_compile_layers[layer_name]
+    # Prefill (>64 tokens, eager — outside decode piecewise CUDA graphs):
+    # return result directly instead of copying 10.5 MB x 36 layers into `output`.
+    if not torch.cuda.is_current_stream_capturing() and hidden_states.shape[0] > 64:
+        return self._forward_method(hidden_states)
     self._full_forward(hidden_states=hidden_states, output=output)
     return output
 

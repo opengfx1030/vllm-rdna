@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 from typing import Any
 
 import torch
@@ -23,6 +24,9 @@ from vllm.v1.worker.utils import AttentionGroup, get_uniform_decode_token_count
 
 # Read once at import: Dynamo-traced hot paths must not re-evaluate the gate.
 _ON_RDNA2 = on_rdna2_hip()
+_MTP_PREFILL_PRUNE = (
+    _ON_RDNA2 and os.environ.get("VLLM_RDNA_MTP_PREFILL_PRUNE", "1") == "1"
+)
 
 
 class TargetDependentARSpeculator(AutoRegressiveSpeculator):
@@ -372,6 +376,69 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         # position before the sampled token, so the net adjustment is +1.
         sample_src_positions = positions + 1
         idx_mapping = self.idx_mapping[:num_reqs]
+
+        if (
+            _MTP_PREFILL_PRUNE
+            and attn_metadata is not None
+            and cudagraph_runtime_mode != CUDAGraphMode.FULL
+            and self.pcp_manager is None
+            and num_tokens > 32
+            and num_tokens > num_reqs
+            and hasattr(self.model, "supports_prefill_prune")
+            and self.model.supports_prefill_prune()
+        ):
+            keep_indices = (
+                last_token_indices.new_empty((0,))
+                if skip_sample
+                else last_token_indices
+            )
+            batch_descriptor = BatchDescriptor(num_tokens=num_tokens)
+            with set_forward_context(
+                attn_metadata,
+                self.vllm_config,
+                num_tokens=num_tokens,
+                cudagraph_runtime_mode=CUDAGraphMode.NONE,
+                num_tokens_across_dp=num_tokens_across_dp,
+                slot_mapping=slot_mappings,
+                batch_descriptor=batch_descriptor,
+            ):
+                inputs_embeds = None
+                if self.supports_mm_inputs:
+                    assert self.inputs_embeds is not None
+                    mm_embeds, is_mm_embed = mm_inputs or (None, None)
+                    num_input_tokens = (
+                        is_mm_embed.shape[0] if is_mm_embed is not None else num_tokens
+                    )
+                    self.inputs_embeds[:num_input_tokens] = self.model.embed_input_ids(
+                        self.input_buffers.input_ids[:num_input_tokens],
+                        multimodal_embeddings=mm_embeds,
+                        is_multimodal=is_mm_embed,
+                    )
+                    inputs_embeds = self.inputs_embeds[:num_tokens]
+                sample_hidden_states, multi_hidden_states = (
+                    self.model.forward_prefill_pruned(
+                        input_ids=self.input_buffers.input_ids[:num_tokens],
+                        positions=self.input_buffers.positions[:num_tokens],
+                        hidden_states=self.hidden_states[:num_tokens],
+                        keep_indices=keep_indices,
+                        inputs_embeds=inputs_embeds,
+                    )
+                )
+            if skip_sample:
+                return
+            self.draft_tokens[:num_reqs, 0] = self.sample_draft(
+                sample_hidden_states,
+                sample_src_positions,
+                idx_mapping,
+                self.temperature,
+                self.seeds,
+                self.current_draft_step,
+                self.draft_logits,
+            )
+            self.hidden_states[:num_reqs] = multi_hidden_states
+            self.input_buffers.positions[:num_reqs] = positions
+            self.sample_src_positions[:num_reqs] = sample_src_positions
+            return
 
         last_hidden_states, hidden_states = self._run_model(
             num_tokens,

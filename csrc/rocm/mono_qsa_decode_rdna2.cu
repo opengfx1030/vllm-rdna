@@ -976,6 +976,166 @@ __global__ void __launch_bounds__(256) mqa_k(const Args a) {
   }
 }
 
+// 2D register-tiled prefill indexer scoring kernel (BM=64, BN=64, 256 threads).
+// Reuses paged K[64, 128] (16.5 KiB LDS) across all 4 query heads and 64 query
+// rows (256x reuse per K load) with 4.0 v_dot2 per ds_read_b64 and 0 bank
+// conflicts. Handles arbitrary varlen multi-request batches via per-request
+// sub-runs inside a 64-row block.
+__global__ void __launch_bounds__(256)
+    __attribute__((amdgpu_waves_per_eu(4, 8))) mqa_prefill_k(const Args a) {
+  constexpr int BM = 64;
+  constexpr int BN = 64;
+  constexpr int KH = 64;
+  constexpr int KP_K = kHD + 4;  // 132 halves = 264 B (8B aligned, 0 conflicts)
+  constexpr int KP_Q = KH + 4;   //  68 halves = 136 B (8B aligned)
+
+  const int r0 = (int)blockIdx.x * BM;
+  const int c0 = (int)blockIdx.y * BN;
+  const int tid = (int)threadIdx.x;
+
+  __shared__ int32_t s_req[BM];
+  __shared__ int32_t s_vis[BM];
+  __shared__ uint8_t s_kok[BN];
+  __shared__ __align__(16) half s_k[BN * KP_K];
+  __shared__ __align__(16) half s_q[BM * KP_Q];
+
+  if (tid < BM) {
+    const int r = r0 + tid;
+    if (r < a.rows) {
+      const int32_t req = a.t2r[r];
+      s_req[tid] = req;
+      int32_t vis = 0;
+      if (req >= 0 && req < a.requests) {
+        const int64_t seq = load_int(a.seq, req, a.seq_esz);
+        const int64_t p = load_int(a.pos, r, a.pos_esz);
+        vis = (int32_t)min((p + 1) / a.ratio, seq / a.ratio);
+      }
+      s_vis[tid] = vis;
+      if (blockIdx.y == 0) a.vis_out[r] = vis;
+    } else {
+      s_req[tid] = -2;
+      s_vis[tid] = 0;
+    }
+  }
+  __syncthreads();
+
+  const int ty = tid >> 4;  // 0..15 (rows: ty + 16*l)
+  const int tx = tid & 15;  // 0..15 (cols: tx + 16*m)
+  const float neg_inf = __int_as_float(0xff800000);
+
+  // Walk contiguous same-request runs inside [r0, r0+BM). In standard prefill
+  // this loop executes once (sub_r = 0, run_end = BM).
+  int sub_r = 0;
+  while (sub_r < BM && r0 + sub_r < a.rows) {
+    const int32_t req = s_req[sub_r];
+    int run_end = sub_r + 1;
+    int32_t run_maxvis = s_vis[sub_r];
+    while (run_end < BM && r0 + run_end < a.rows && s_req[run_end] == req) {
+      if (s_vis[run_end] > run_maxvis) run_maxvis = s_vis[run_end];
+      ++run_end;
+    }
+
+    const int live_end = min(run_maxvis, a.columns);
+    if (c0 < live_end && req >= 0 && req < a.requests) {
+      const int32_t* trow = a.table + (int64_t)req * a.t_req;
+      // Load 64 compressed key rows [c0 .. c0+63] x 128 halves once into LDS.
+      // 64 rows * 16 uint4 = 1024 uint4 across 256 threads = 4 loads/thread.
+      for (int idx = tid; idx < BN * (kHD / 8); idx += 256) {
+        const int cl = idx >> 4;         // 0..63
+        const int d8 = (idx & 15) << 3;  // 0, 8, .., 120
+        const int col = c0 + cl;
+        const int lp = col / a.page_size;
+        bool ok = (col < live_end) && (lp < a.table_width);
+        int32_t pp = -1;
+        if (ok) {
+          pp = trow[(int64_t)lp * a.t_page];
+          ok = (pp >= 0 && pp < a.pages);
+        }
+        if (d8 == 0) s_kok[cl] = ok ? 1 : 0;
+        uint4 kv = make_uint4(0, 0, 0, 0);
+        if (ok) {
+          kv = *reinterpret_cast<const uint4*>(
+              a.k + (int64_t)pp * a.k_block +
+              (int64_t)(col % a.page_size) * a.k_token + d8);
+        }
+        *reinterpret_cast<uint4*>(s_k + cl * KP_K + d8) = kv;
+      }
+
+      float sum[4][4] = {};
+      for (int h = 0; h < kHeads; ++h) {
+        float acc[4][4] = {};
+        for (int kh = 0; kh < kHD; kh += KH) {
+          // Load 64 query rows x 64 halves for head h into s_q (512 uint4).
+          for (int idx = tid; idx < BM * (KH / 8); idx += 256) {
+            const int rl = idx >> 3;        // 0..63
+            const int d8 = (idx & 7) << 3;  // 0, 8, .., 56
+            uint4 qv = make_uint4(0, 0, 0, 0);
+            if (rl >= sub_r && rl < run_end) {
+              qv = *reinterpret_cast<const uint4*>(
+                  a.q + (int64_t)(r0 + rl) * a.q_row + (int64_t)h * a.q_head +
+                  kh + d8);
+            }
+            *reinterpret_cast<uint4*>(s_q + rl * KP_Q + d8) = qv;
+          }
+          __syncthreads();
+
+#pragma unroll 1
+          for (int kk = 0; kk < KH; kk += 4) {
+            uint2 qf[4], kf[4];
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+              qf[l] = *reinterpret_cast<const uint2*>(
+                  s_q + (ty + 16 * l) * KP_Q + kk);
+            }
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+              kf[m] = *reinterpret_cast<const uint2*>(
+                  s_k + (tx + 16 * m) * KP_K + kh + kk);
+            }
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+              const qsa_h2v q0 = *reinterpret_cast<const qsa_h2v*>(&qf[l].x);
+              const qsa_h2v q1 = *reinterpret_cast<const qsa_h2v*>(&qf[l].y);
+#pragma unroll
+              for (int m = 0; m < 4; ++m) {
+                const qsa_h2v k0 = *reinterpret_cast<const qsa_h2v*>(&kf[m].x);
+                const qsa_h2v k1 = *reinterpret_cast<const qsa_h2v*>(&kf[m].y);
+                acc[l][m] = __builtin_amdgcn_fdot2(q0, k0, acc[l][m], false);
+                acc[l][m] = __builtin_amdgcn_fdot2(q1, k1, acc[l][m], false);
+              }
+            }
+          }
+          __syncthreads();
+        }
+#pragma unroll
+        for (int l = 0; l < 4; ++l)
+#pragma unroll
+          for (int m = 0; m < 4; ++m) sum[l][m] += fmaxf(acc[l][m], 0.0f);
+      }
+
+#pragma unroll
+      for (int l = 0; l < 4; ++l) {
+        const int rl = ty + 16 * l;
+        if (rl < sub_r || rl >= run_end) continue;
+        const int vis = s_vis[rl];
+        if (c0 >= vis) continue;
+        float* dst = a.logits + (int64_t)(r0 + rl) * a.l_row;
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+          const int cl = tx + 16 * m;
+          const int col = c0 + cl;
+          if (col < a.columns) {
+            const bool valid = (s_kok[cl] != 0) && (col < vis);
+            dst[col] = valid ? sum[l][m] * a.inv_div : neg_inf;
+          }
+        }
+      }
+      if (run_end < BM && r0 + run_end < a.rows) __syncthreads();
+    }
+    sub_r = run_end;
+  }
+}
+
 }  // namespace qsa_mqa
 
 void mono_qsa_mqa_rdna2(const torch::Tensor& q, const torch::Tensor& k_cache,
@@ -1057,6 +1217,20 @@ void mono_qsa_mqa_rdna2(const torch::Tensor& q, const torch::Tensor& k_cache,
                   group <= lanes_per_key,
               "mono_qsa_mqa_rdna2: lanes_per_key in {2, 4, 8, 16} (>= group), "
               "unroll in {1, 2, 4, 8}");
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  {
+    const char* env_pf = std::getenv("VLLM_RDNA_QSA_MQA_PREFILL");
+    const bool use_prefill =
+        rows >= 64 &&
+        !(env_pf != nullptr && env_pf[0] == '0' && env_pf[1] == '\0');
+    if (use_prefill) {
+      const dim3 pf_grid((unsigned)((rows + 63) / 64),
+                         (unsigned)((columns + 63) / 64));
+      hipLaunchKernelGGL(mqa_prefill_k, pf_grid, dim3(256), 0, stream, a);
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+      return;
+    }
+  }
   const int block_n = (int)(waves * (32 / lanes_per_key) * unroll);
   // tile slots per row: |tiles| (0 = every tile of the column bound);
   // tiles < 0 walks a contiguous run of tiles per block instead of a stride
@@ -1066,7 +1240,6 @@ void mono_qsa_mqa_rdna2(const torch::Tensor& q, const torch::Tensor& k_cache,
   a.stream_k = stream_k ? 1 : 0;
   const dim3 grid((unsigned)rows, (unsigned)ny);
   const dim3 block((unsigned)(waves * 32));
-  const auto stream = at::cuda::getCurrentCUDAStream();
   bool done = false;
   const auto go = [&](auto kernel) {
     hipLaunchKernelGGL(kernel, grid, block, 0, stream, a);
