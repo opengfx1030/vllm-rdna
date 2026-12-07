@@ -3,10 +3,13 @@
 
 import torch.nn as nn
 
+from vllm.logger import init_logger
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import load_eagle_model
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
     TargetDependentARSpeculator,
 )
+
+logger = init_logger(__name__)
 
 
 class MTPSpeculator(TargetDependentARSpeculator):
@@ -33,6 +36,11 @@ class MTPSpeculator(TargetDependentARSpeculator):
             and hasattr(draft_model.model, "set_skip_topk")
             and hasattr(draft_model.model, "compact_topk_indices")
         )
+        if self.share_mtp_topk_indices:
+            logger.info(
+                "MTP index_share_for_mtp_iteration enabled "
+                "(reusing step-0 QSA top-k indices on draft steps 1+)."
+            )
         return draft_model
 
     def on_prefill_begin(self, num_reqs: int) -> None:

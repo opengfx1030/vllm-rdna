@@ -273,3 +273,140 @@ def test_gdn_finite_core_normalizes_across_fp16_range(gpu_case, core_value):
     if _diagnostics():
         assert args[13][-4:].view(torch.int32).item() == 0
     torch.testing.assert_close(args[12], expected, rtol=1e-3, atol=2**-24)
+
+
+def test_gdn_padded_full_cg_zeros_tail_and_matches_active_rows(gpu_case):
+    """Padded FULL-CG spec verify (qsl[N] < M) writes active rows bit-identically
+    to unpadded execution and deterministically zeroes unmapped tail rows."""
+    torch, _ = gpu_case
+    device = "cuda"
+    h, hv, tmax, slots = 2, 4, 5, 32
+    max_n, max_m = 4, 20
+    qkv_dim = (2 * h + hv) * 128
+    v_dim = hv * 128
+
+    torch.manual_seed(123)
+    qkvz = (
+        torch.randn((max_m, qkv_dim + v_dim), dtype=torch.float16, device=device) * 0.2
+    )
+    ba = torch.randn((max_m, hv * 2), dtype=torch.float16, device=device) * 0.2
+    cw = torch.randn((qkv_dim, 4), dtype=torch.float16, device=device) * 0.25
+    cb = torch.empty(0, dtype=torch.float16, device=device)
+    alog = torch.full((hv,), -1.0, dtype=torch.float32, device=device)
+    dtb = torch.zeros(hv, dtype=torch.float32, device=device)
+    norm = torch.ones(128, dtype=torch.float16, device=device)
+
+    conv_base = (
+        torch.randn((slots, qkv_dim, tmax + 2), dtype=torch.float16, device=device)
+        * 0.1
+    )
+    ssm_base = (
+        torch.randn((slots, hv, 128, 128), dtype=torch.float32, device=device) * 0.05
+    )
+    conv_base[0].zero_()
+    ssm_base[0].zero_()
+
+    sidx = torch.zeros((max_n, tmax), dtype=torch.int32, device=device)
+    nacc = torch.ones(max_n, dtype=torch.int32, device=device)
+    qsl = torch.zeros(max_n + 1, dtype=torch.int32, device=device)
+    out = torch.full((max_m, v_dim), float("nan"), dtype=torch.float16, device=device)
+    scratch = torch.zeros(
+        torch.ops._rocm_C.mono_gdn_rdna2_scratch_bytes(max_m, hv, h),
+        dtype=torch.uint8,
+        device=device,
+    )
+    conv = conv_base.clone()
+    ssm = ssm_base.clone()
+
+    def set_case(active_lens: list[int]):
+        sidx.zero_()
+        nacc.zero_()
+        qsl_host = [0]
+        next_slot = 1
+        for i, qlen in enumerate(active_lens):
+            for t in range(qlen):
+                sidx[i, t] = next_slot + t
+            next_slot += tmax
+            nacc[i] = 1 if qlen > 0 else 0
+            qsl_host.append(qsl_host[-1] + qlen)
+        while len(qsl_host) < max_n + 1:
+            qsl_host.append(qsl_host[-1])
+        qsl.copy_(torch.tensor(qsl_host, dtype=torch.int32, device=device))
+        conv.copy_(conv_base)
+        ssm.copy_(ssm_base)
+        out.fill_(float("nan"))
+        return qsl_host[-1]
+
+    # Warmup and capture FULL CUDA graph for max_n=4, max_m=20.
+    set_case([5, 5, 5, 5])
+    args = [
+        qkvz,
+        ba,
+        cw,
+        cb,
+        conv,
+        ssm,
+        alog,
+        dtb,
+        norm,
+        sidx,
+        nacc,
+        qsl,
+        out,
+        scratch,
+        h,
+        128**-0.5,
+        1e-6,
+        0,
+    ]
+    _launch(torch, args)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        torch.ops._rocm_C.mono_gdn_rdna2(*args)
+
+    for active_lens in ([5, 3], [4], []):
+        active_tokens = set_case(active_lens)
+        graph.replay()
+        torch.accelerator.synchronize()
+
+        assert bool(torch.isfinite(out).all())
+        if active_tokens < max_m:
+            assert bool((out[active_tokens:] == 0).all())
+        if active_tokens > 0:
+            n_act = len(active_lens)
+            conv_ref = conv_base.clone()
+            ssm_ref = ssm_base.clone()
+            out_ref = torch.empty(
+                (active_tokens, v_dim), dtype=torch.float16, device=device
+            )
+            scratch_ref = torch.zeros(
+                torch.ops._rocm_C.mono_gdn_rdna2_scratch_bytes(active_tokens, hv, h),
+                dtype=torch.uint8,
+                device=device,
+            )
+            _launch(
+                torch,
+                [
+                    qkvz[:active_tokens].contiguous(),
+                    ba[:active_tokens].contiguous(),
+                    cw,
+                    cb,
+                    conv_ref,
+                    ssm_ref,
+                    alog,
+                    dtb,
+                    norm,
+                    sidx[:n_act].contiguous(),
+                    nacc[:n_act].contiguous(),
+                    qsl[: n_act + 1].contiguous(),
+                    out_ref,
+                    scratch_ref,
+                    h,
+                    128**-0.5,
+                    1e-6,
+                    0,
+                ],
+            )
+            assert torch.equal(out[:active_tokens], out_ref)
+            assert torch.equal(conv, conv_ref)
+            assert torch.equal(ssm, ssm_ref)

@@ -611,3 +611,108 @@ def test_recoverssm_align_tracks_mixed_batch_state_and_neutralizes_copy_bias(
     assert state._mamba_state_idx_gpu.tolist() == expected_state_indices
     expected_accepted = [9, 1, 9, 2, 9]
     assert state.num_accepted_tokens_gpu.tolist() == expected_accepted
+
+
+@pytest.mark.parametrize(
+    ("schedule", "adaptive", "min_adaptive_k", "expect_allocated"),
+    [
+        ([(1, 2, 4), (3, 4, 3), (5, 8, 2)], False, 0, False),
+        ([(1, 4, 2), (5, 8, 0)], False, 0, True),
+        ([(1, 8, 2)], True, 0, True),
+        (None, True, 0, True),
+        ([(1, 8, 4)], True, 2, False),
+        (None, True, 2, False),
+        ([(1, 4, 4), (5, 8, 0)], True, 2, True),
+    ],
+)
+def test_mamba_collapse_acceptance_allocated_only_when_zero_drafts_possible(
+    schedule: list[tuple[int, int, int]] | None,
+    adaptive: bool,
+    min_adaptive_k: int,
+    expect_allocated: bool,
+) -> None:
+    """Schedules or adaptive policies that never drop to K=0 skip allocating
+    collapse_acceptance."""
+    vllm_config = create_vllm_config()
+    vllm_config.scheduler_config.max_num_seqs = 8
+    vllm_config.cache_config.mamba_cache_mode = "align"
+    vllm_config.speculative_config = SimpleNamespace(
+        method="mtp",
+        num_speculative_tokens=4,
+        uses_dynamic_speculative_decoding=lambda: schedule is not None,
+        num_speculative_tokens_per_batch_size=schedule,
+        speculator_config=SimpleNamespace(
+            uses_adaptive_num_tokens=adaptive,
+            min_adaptive_num_tokens=min_adaptive_k,
+        ),
+    )
+
+    state = MambaHybridModelState(
+        vllm_config, torch.nn.Module(), None, torch.device("cpu")
+    )
+    if expect_allocated:
+        assert state._mamba_collapse_acceptance_gpu is not None
+        assert state._mamba_collapse_acceptance_gpu.dtype == torch.bool
+    else:
+        assert state._mamba_collapse_acceptance_gpu is None
+
+
+def test_mamba_align_rdna2_dispatches_hip_with_collapse_acceptance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On RDNA2, both preprocess and precopy dispatch to HIP (never Triton)
+    even when collapse_acceptance is provided."""
+    from vllm.v1.worker import mamba_utils
+
+    preprocess_calls: list[object] = []
+    precopy_calls: list[object] = []
+
+    def _poison_triton(*args, **kwargs):
+        raise AssertionError("Triton mamba align kernel must not launch on RDNA2")
+
+    monkeypatch.setattr(mamba_hybrid, "_ON_RDNA2", True)
+    monkeypatch.setattr(mamba_utils, "_ON_RDNA2", True)
+    monkeypatch.setattr(
+        mamba_hybrid, "preprocess_mamba_align_fused_kernel", _poison_triton
+    )
+    monkeypatch.setattr(mamba_utils, "precopy_mamba_align_fused_kernel", _poison_triton)
+    monkeypatch.setattr(
+        torch.ops._rocm_C,
+        "preprocess_mamba_align_fused_rdna2",
+        lambda *args: preprocess_calls.append(args[-1]),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        torch.ops._rocm_C,
+        "precopy_mamba_align_fused_rdna2",
+        lambda *args: precopy_calls.append(args[-1]),
+        raising=False,
+    )
+
+    t = torch.zeros(4, dtype=torch.int32)
+    collapse = torch.zeros(4, dtype=torch.bool)
+    mamba_hybrid._preprocess_mamba_align_fused(t, t, t, t, t, t, t, 2, 1024, collapse)
+    mamba_hybrid._preprocess_mamba_align_fused(t, t, t, t, t, t, t, 2, 1024, None)
+    assert preprocess_calls == [collapse, None]
+
+    ctx = object.__new__(mamba_utils.MambaSpecDecodeGPUContext)
+    ctx.is_initialized = True
+    ctx.num_states = 1
+    ctx.has_leapquant_states = False
+    ctx.replayssm = None
+    for attr in (
+        "block_table_ptrs",
+        "block_table_stride_req",
+        "state_base_addrs",
+        "state_block_strides",
+        "state_elem_sizes",
+        "state_inner_sizes",
+        "state_conv_widths",
+        "state_group_indices",
+        "state_dim_row_count",
+        "state_dim_row_stride",
+    ):
+        setattr(ctx, attr, t)
+    ctx.run_fused_precopy(2, t, t, t, t, collapse_acceptance_gpu=collapse)
+    ctx.run_fused_precopy(2, t, t, t, t, collapse_acceptance_gpu=None)
+    assert precopy_calls == [collapse, None]

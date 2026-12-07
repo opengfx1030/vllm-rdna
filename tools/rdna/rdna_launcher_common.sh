@@ -159,12 +159,29 @@ rdna_select_attention() {
 # Sets spec_args and capture_sizes for the sourcing launcher.
 # shellcheck disable=SC2034
 rdna_mtp_args() {
-    local mtp=${1:-0} decode_width sizes mult
+    local mtp=${1:-0} decode_width sizes mult spec_extra dyn_mode adaptive_opts
     if [[ $mtp == 0 ]]; then
         spec_args=()
         capture_sizes=${CG_SIZES:-'[1,2,4,8]'}
     else
-        spec_args=(--speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":$mtp,\"use_local_argmax_reduction\":true}")
+        spec_extra=""
+        dyn_mode=${MTP_DYNAMIC_MODE:-static}
+        case $dyn_mode in
+            static)
+                if [[ -n ${MTP_DYNAMIC_SCHEDULE:-} ]]; then
+                    spec_extra+=",\"num_speculative_tokens_per_batch_size\":$MTP_DYNAMIC_SCHEDULE"
+                fi
+                ;;
+            adaptive)
+                adaptive_opts=${MTP_ADAPTIVE_OPTIONS:-"{}"}
+                spec_extra+=",\"num_speculative_tokens_per_batch_size\":[[1,${SEQS:-8},$mtp]]"
+                spec_extra+=",\"speculator_options\":{\"adaptive_k\":$adaptive_opts}"
+                ;;
+            *)
+                rdna_die "MTP_DYNAMIC_MODE must be 'static' or 'adaptive' (got '$dyn_mode')."
+                ;;
+        esac
+        spec_args=(--speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":$mtp,\"use_local_argmax_reduction\":true$spec_extra}")
         decode_width=$((mtp + 1))
         sizes=""
         for mult in 1 2 4 8; do

@@ -663,3 +663,439 @@ def test_qsa_impl_constructs_with_fp8_kv(kv_cache_dtype: str) -> None:
         kv_cache_dtype=kv_cache_dtype,
     )
     assert impl.kv_cache_dtype == kv_cache_dtype
+
+
+def test_mono_qsa_epilogue_accepts_1d_positions_with_mrope_config(
+    default_vllm_config,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MTP passes 1-D positions even when vision-cap configures MRoPE; the HIP
+    epilogue gate must dispatch with sec_h=sec_w=0 instead of returning None."""
+    from vllm.models.qwen4_exp.amd.mono.rdna2 import qsa as mono_qsa
+
+    calls: list[tuple[int, int, tuple[int, ...]]] = []
+
+    def _fake_epilogue(
+        qk,
+        q,
+        qw,
+        kw,
+        q_eps,
+        k_eps,
+        norm_beta,
+        cache,
+        positions,
+        rotary_dim,
+        sec_h,
+        sec_w,
+        *rest,
+    ):
+        calls.append((sec_h, sec_w, tuple(positions.shape)))
+
+    monkeypatch.setattr(mono_qsa, "_has_hip_epilogue", lambda: True)
+    monkeypatch.setattr(
+        torch.ops._rocm_C,
+        "mono_qsa_epilogue_rdna2",
+        _fake_epilogue,
+        raising=False,
+    )
+
+    n = 4
+    qk = torch.zeros((n, 5 * 128), dtype=torch.float16)
+    q_norm = GemmaRMSNorm(128, eps=1e-6).to(dtype=torch.float16)
+    k_norm = GemmaRMSNorm(128, eps=1e-6).to(dtype=torch.float16)
+    cache = torch.zeros((64, 64), dtype=torch.float16)
+    rotary_emb = SimpleNamespace(
+        mrope_section=[11, 11, 10],
+        mrope_interleaved=True,
+        is_neox_style=True,
+        rotary_dim=64,
+        _match_cos_sin_cache_dtype=lambda _: cache,
+    )
+    raw_meta = SimpleNamespace(
+        max_query_len=4,
+        block_table=torch.zeros((1, 4), dtype=torch.int32),
+        token_to_req=torch.zeros((n,), dtype=torch.int32),
+        query_start_loc=torch.tensor([0, n], dtype=torch.int32),
+        logical_positions=torch.arange(n, dtype=torch.int32),
+        slot_mapping=torch.arange(n, dtype=torch.int64),
+    )
+    comp_meta = SimpleNamespace(slot_mapping=torch.arange(n, dtype=torch.int64))
+    c_cache = torch.zeros((1, 16, 1, 128), dtype=torch.float16)
+    r_cache = torch.zeros((1, 16, 1, 128), dtype=torch.float16)
+    p_cache = torch.zeros((1, 16, 3), dtype=torch.int64)
+
+    # 1-D positions (MTP) must dispatch with sec_h=sec_w=0.
+    pos_1d = torch.arange(n, dtype=torch.int64)
+    out_1d = mono_qsa.epilogue(
+        q_norm,
+        k_norm,
+        rotary_emb,
+        qk,
+        pos_1d,
+        raw_meta,
+        comp_meta,
+        4,
+        c_cache,
+        r_cache,
+        p_cache,
+    )
+    assert out_1d is not None
+    assert out_1d.shape == (n, 4, 128)
+    assert calls[-1] == (0, 0, (n,))
+
+    # 2-D interleaved positions (target) must dispatch with sec_h=11, sec_w=10.
+    pos_2d = torch.arange(3 * n, dtype=torch.int64).view(3, n)
+    out_2d = mono_qsa.epilogue(
+        q_norm,
+        k_norm,
+        rotary_emb,
+        qk,
+        pos_2d,
+        raw_meta,
+        comp_meta,
+        4,
+        c_cache,
+        r_cache,
+        p_cache,
+    )
+    assert out_2d is not None
+    assert calls[-1] == (11, 10, (3, n))
+
+    # 2-D non-interleaved MRoPE must still return None.
+    rotary_emb.mrope_interleaved = False
+    assert (
+        mono_qsa.epilogue(
+            q_norm,
+            k_norm,
+            rotary_emb,
+            qk,
+            pos_2d,
+            raw_meta,
+            comp_meta,
+            4,
+            c_cache,
+            r_cache,
+            p_cache,
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    ("language_model_only", "mrope_interleaved", "dtype", "expected"),
+    [
+        (False, True, torch.float16, True),
+        (False, True, torch.bfloat16, True),
+        (True, False, torch.float16, True),
+        (False, False, torch.float16, False),
+        (False, True, torch.float32, False),
+    ],
+)
+def test_qsa_fused_qk_norm_rope_gate_supports_interleaved_mrope(
+    default_vllm_config,
+    monkeypatch: pytest.MonkeyPatch,
+    language_model_only: bool,
+    mrope_interleaved: bool,
+    dtype: torch.dtype,
+    expected: bool,
+) -> None:
+    """Qwen4ExpQSAAttention enables fused QK-norm+RoPE+gate when vision-cap
+    clears language_model_only as long as rotary_emb uses interleaved MRoPE
+    in FP16/BF16."""
+    from vllm.model_executor.layers.rotary_embedding import MRotaryEmbedding
+    from vllm.models.qwen4_exp.amd import qsa as amd_qsa
+
+    rope = MRotaryEmbedding(
+        head_size=256,
+        rotary_dim=64,
+        max_position_embeddings=128,
+        base=10000.0,
+        is_neox_style=True,
+        dtype=dtype,
+        mrope_section=[11, 11, 10],
+        mrope_interleaved=mrope_interleaved,
+    )
+    monkeypatch.setattr(amd_qsa, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(amd_qsa, "get_rope", lambda **kwargs: rope)
+    monkeypatch.setattr(
+        amd_qsa, "QKVParallelLinear", lambda *a, **kw: torch.nn.Identity()
+    )
+    monkeypatch.setattr(
+        amd_qsa, "RowParallelLinear", lambda *a, **kw: torch.nn.Identity()
+    )
+    monkeypatch.setattr(
+        amd_qsa,
+        "QSAIndexer",
+        lambda **kw: SimpleNamespace(use_fused_pre_indexer=False, output_width=2048),
+    )
+
+    vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(cache_dtype="auto", kv_cache_dtype_skip_layers=[]),
+        model_config=SimpleNamespace(
+            dtype=torch.float16,
+            multimodal_config=SimpleNamespace(
+                language_model_only=language_model_only,
+                is_multimodal_pruning_enabled=lambda: False,
+            ),
+            hf_config=SimpleNamespace(),
+        ),
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=1, decode_context_parallel_size=1
+        ),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=64),
+        compilation_config=SimpleNamespace(static_forward_context={}),
+        speculative_config=None,
+        additional_config=None,
+    )
+    text_cfg = SimpleNamespace(
+        hidden_size=2560,
+        num_attention_heads=16,
+        num_key_value_heads=2,
+        head_dim=256,
+        is_causal=True,
+        max_position_embeddings=128,
+        rope_parameters={},
+        rms_norm_eps=1e-6,
+    )
+    attn = amd_qsa.Qwen4ExpQSAAttention(
+        vllm_config=vllm_config,
+        config=text_cfg,
+        layer_id=0,
+        prefix="model.layers.0.self_attn",
+    )
+    assert attn.use_fused_qk_norm_rope_gate is expected
+
+
+def test_qsa_select_paged_tokens_skips_topk_workspace_on_rocm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ROCm uses ops.top_k_per_row_decode and must not allocate the 1 MiB
+    CUDA-only topk_workspace buffer."""
+    alloc_shapes: list[tuple[int, ...]] = []
+    orig_empty = torch.empty
+
+    def _tracking_empty(size, *args, **kwargs):
+        if isinstance(size, (tuple, list)):
+            alloc_shapes.append(tuple(size))
+        return orig_empty(size, *args, **kwargs)
+
+    monkeypatch.setattr(qsa_ops.current_platform, "is_cuda", lambda: False)
+    monkeypatch.setattr(torch, "empty", _tracking_empty)
+    monkeypatch.setattr(
+        qsa_ops,
+        "qsa_mqa_paged",
+        lambda q, *a, **kw: (
+            orig_empty((q.shape[0], 64), dtype=torch.float32),
+            torch.full((q.shape[0],), 64, dtype=torch.int32),
+        ),
+    )
+    monkeypatch.setattr(qsa_ops.ops, "top_k_per_row_decode", lambda *a, **kw: None)
+    monkeypatch.setattr(qsa_ops, "expand_qsa_block_indices_cuda", lambda *a, **kw: None)
+
+    q = orig_empty((4, 4, 128), dtype=torch.float16)
+    k_cache = orig_empty((1, 64, 1, 128), dtype=torch.float16)
+    page_table = torch.zeros((1, 4), dtype=torch.int32)
+    token_to_req = torch.zeros((4,), dtype=torch.int32)
+    query_pos = torch.arange(4, dtype=torch.int32)
+    seq_lens = torch.tensor([64], dtype=torch.int32)
+    out = orig_empty((4, 256 + 4 - 1), dtype=torch.int32)
+
+    qsa_ops.qsa_select_paged_tokens(
+        q, k_cache, page_table, token_to_req, query_pos, seq_lens, 256, 4, out
+    )
+    assert (qsa_ops._TOPK_WORKSPACE_BYTES,) not in alloc_shapes
+
+
+@pytest.mark.parametrize("is_circular", [True, False])
+def test_qsa_indexer_builder_update_draft_decode_metadata_in_place(
+    monkeypatch: pytest.MonkeyPatch,
+    is_circular: bool,
+) -> None:
+    """QSAIndexerMetadataBuilder enables in-place draft decode metadata update
+    on RDNA2 and passes num_mapped_tokens=-1 with common_slot_mapping into
+    build_qsa_metadata_rdna2."""
+    from vllm.models.qwen4_exp.common import qsa_indexer as common_qsa_idx
+    from vllm.v1.kv_cache_interface import CircularBufferSpec, MLAAttentionSpec
+
+    monkeypatch.setattr(common_qsa_idx, "on_rdna2_hip", lambda: True)
+    calls: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(
+        torch.ops._rocm_C,
+        "build_qsa_metadata_rdna2",
+        lambda *args: calls.append(args),
+        raising=False,
+    )
+
+    spec = (
+        CircularBufferSpec(
+            block_size=8,
+            num_kv_heads=1,
+            head_size=128,
+            head_size_v=0,
+            dtype=torch.float16,
+        )
+        if is_circular
+        else MLAAttentionSpec(
+            block_size=1024,
+            num_kv_heads=1,
+            head_size=128,
+            dtype=torch.float16,
+            tokens_per_state=4,
+        )
+    )
+    vllm_config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=32, max_num_seqs=8),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        speculative_config=None,
+    )
+    builder = common_qsa_idx.QSAIndexerMetadataBuilder(
+        kv_cache_spec=spec,
+        layer_names=["mtp.layers.48.self_attn.indexer.cache"],
+        vllm_config=vllm_config,
+        device=torch.device("cpu"),
+    )
+    assert builder.supports_draft_decode_metadata_update is True
+
+    num_reqs = 4
+    num_tokens = 4
+    qsl = torch.arange(num_reqs + 1, dtype=torch.int32)
+    common = SimpleNamespace(
+        num_reqs=num_reqs,
+        num_actual_tokens=num_tokens,
+        max_query_len=1,
+        max_seq_len=32,
+        query_start_loc=qsl,
+        query_start_loc_cpu=qsl,
+        seq_lens=torch.full((num_reqs,), 16, dtype=torch.int32),
+        slot_mapping=torch.arange(num_tokens, dtype=torch.int64),
+        block_table_tensor=torch.ones((num_reqs, 4), dtype=torch.int32),
+    )
+    monkeypatch.setattr(
+        common_qsa_idx,
+        "build_qsa_metadata",
+        lambda c, t2r, lp, vb, sm, **kw: (
+            t2r[:num_tokens],
+            lp[:num_tokens],
+            vb[:num_tokens],
+            sm[:num_tokens],
+        ),
+    )
+    meta = builder.build(0, common)
+    assert meta.common_slot_mapping is common.slot_mapping
+
+    builder.update_draft_decode_metadata(meta)
+    assert len(calls) == 1
+    args = calls[0]
+    assert args[0] is meta.query_start_loc
+    assert args[1] is meta.seq_lens
+    assert args[2] is common.slot_mapping
+    assert args[3] is meta.block_table
+    assert args[4] is meta.token_to_req
+    assert args[5] is meta.logical_positions
+    assert args[6] is meta.visible_blocks
+    assert args[7] is meta.slot_mapping
+    assert args[9] == num_reqs
+    assert args[10] == -1  # on-device num_mapped_tokens sentinel
+    assert args[11] == num_tokens
+    if is_circular:
+        assert args[8] is None
+        assert args[18] == 8
+    else:
+        assert args[8] is meta.k_work_metadata
+        assert args[17] == 4
+        assert args[18] == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
+@pytest.mark.parametrize("is_circular", [True, False])
+def test_qsa_indexer_builder_update_draft_decode_metadata_gpu_parity(
+    is_circular: bool,
+) -> None:
+    """Real-GPU parity: update_draft_decode_metadata matches fresh build()
+    bit-for-bit after advancing seq_lens and slot_mapping in place, including
+    when trailing CUDA-graph padded requests have zero tokens."""
+    from vllm.models.qwen4_exp.common import qsa_indexer as common_qsa_idx
+    from vllm.v1.kv_cache_interface import CircularBufferSpec, MLAAttentionSpec
+
+    if not (
+        common_qsa_idx.on_rdna2_hip()
+        and hasattr(torch.ops, "_rocm_C")
+        and hasattr(torch.ops._rocm_C, "build_qsa_metadata_rdna2")
+    ):
+        pytest.skip("RDNA2 build_qsa_metadata_rdna2 not available")
+
+    device = torch.device("cuda")
+    spec = (
+        CircularBufferSpec(
+            block_size=8,
+            num_kv_heads=1,
+            head_size=128,
+            head_size_v=0,
+            dtype=torch.float16,
+        )
+        if is_circular
+        else MLAAttentionSpec(
+            block_size=1024,
+            num_kv_heads=1,
+            head_size=128,
+            dtype=torch.float16,
+            tokens_per_state=4,
+        )
+    )
+    vllm_config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=32, max_num_seqs=8),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        speculative_config=None,
+    )
+    builder = common_qsa_idx.QSAIndexerMetadataBuilder(
+        kv_cache_spec=spec,
+        layer_names=["mtp.layers.48.self_attn.indexer.cache"],
+        vllm_config=vllm_config,
+        device=device,
+    )
+    ref_builder = common_qsa_idx.QSAIndexerMetadataBuilder(
+        kv_cache_spec=spec,
+        layer_names=["mtp.layers.48.self_attn.indexer.cache"],
+        vllm_config=vllm_config,
+        device=device,
+    )
+    assert builder.supports_draft_decode_metadata_update is True
+
+    # 2 active requests padded to 4 (matching CUDA graph padding).
+    qsl_cpu = torch.tensor([0, 1, 2, 2, 2], dtype=torch.int32)
+    qsl = qsl_cpu.to(device)
+    seq_lens = torch.tensor([16, 25, 0, 0], dtype=torch.int32, device=device)
+    slot_mapping = torch.tensor([100, 200, -1, -1], dtype=torch.int64, device=device)
+    block_table = torch.tensor(
+        [[1, 2, 0, 0], [3, 4, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]],
+        dtype=torch.int32,
+        device=device,
+    )
+    common = SimpleNamespace(
+        num_reqs=4,
+        num_actual_tokens=4,
+        max_query_len=1,
+        max_seq_len=64,
+        query_start_loc=qsl,
+        query_start_loc_cpu=qsl_cpu,
+        seq_lens=seq_lens,
+        slot_mapping=slot_mapping,
+        block_table_tensor=block_table,
+    )
+    meta = builder.build(0, common)
+
+    # Simulate draft step k -> k+1 in-place buffer updates.
+    seq_lens[:2] += 1
+    slot_mapping[:2] += 1
+    builder.update_draft_decode_metadata(meta)
+
+    ref_meta = ref_builder.build(0, common)
+    assert torch.equal(meta.token_to_req, ref_meta.token_to_req)
+    assert torch.equal(meta.logical_positions, ref_meta.logical_positions)
+    assert torch.equal(meta.visible_blocks, ref_meta.visible_blocks)
+    assert torch.equal(meta.slot_mapping, ref_meta.slot_mapping)
+    # Padded tail rows must remain unmapped (-1).
+    assert meta.slot_mapping[2:].tolist() == [-1, -1]
+    if not is_circular:
+        assert torch.equal(meta.k_work_metadata, ref_meta.k_work_metadata)

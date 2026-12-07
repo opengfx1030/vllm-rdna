@@ -242,10 +242,12 @@ __global__ void causal_conv1d_fwd_kernel(
     const int32_t* __restrict__ cache_indices,    // [batch]
     const bool* __restrict__ has_initial_state,   // [batch] or nullptr
     const int batch, const int dim, const int width, const int state_len,
-    const int num_cache_lines, const int64_t stride_istate_seq,
-    const int64_t stride_istate_dim, const int64_t stride_istate_token,
+    const int num_cache_lines, const int chunk_t,
+    const int64_t stride_istate_seq, const int64_t stride_istate_dim,
+    const int64_t stride_istate_token, const int64_t stride_cache_indices,
     const int64_t stride_x_token, const int64_t stride_o_token,
-    const int null_block_id, const bool has_bias, const bool silu_activation) {
+    const int pad_slot_id, const int null_block_id, const bool has_null_block,
+    const bool has_bias, const bool silu_activation) {
   const int seq_idx = blockIdx.x;
   if (seq_idx >= batch) return;
 
@@ -254,31 +256,24 @@ __global__ void causal_conv1d_fwd_kernel(
   const int c = dim_block_idx * CONV1D_WARP_SIZE + tid;
   if (c >= dim) return;
 
-  extern __shared__ __half smem[];
-  __half* state = smem + tid * state_len;  // [warp_size, state_len]
-
   // Sequence bounds in cu_seqlen
   const int32_t seq_start = query_start_loc[seq_idx];
   const int32_t seq_end = query_start_loc[seq_idx + 1];
   const int seqlen = seq_end - seq_start;
   if (seqlen <= 0) return;
 
-  // Load conv_state slot. The conv_state layout is [num_cache_lines, dim,
-  // state_len] but vLLM stores it as [num_cache_lines, state_len, dim]
-  // (state_len is the middle axis) and transposes(-1, -2) before passing to the
-  // kernel. So the actual memory layout has:
-  //   stride_istate_seq = stride(0)   (e.g. 802816 for dim=5120, state_len=3)
-  //   stride_istate_dim = stride(1)   (e.g. 1 — dim is contiguous)
-  //   stride_istate_token = stride(2) (e.g. 5120 — state_len has stride dim)
-  // Strides are passed at runtime because the layout is non-contiguous.
-  const int32_t slot = cache_indices[seq_idx];
+  const int t0 = (int)blockIdx.z * chunk_t;
+  if (t0 >= seqlen) return;
+  const int t1 = (t0 + chunk_t < seqlen) ? (t0 + chunk_t) : seqlen;
+
+  const int32_t slot = cache_indices[seq_idx * stride_cache_indices];
+  if (slot == pad_slot_id) return;
   // Null block (padding): no conv state is read or written. The caller's
-  // `out` is torch.empty_like(x), so store zeros for this sequence rather
-  // than leave the allocator's bytes in its rows (the Triton kernel does the
-  // same).
-  if (slot == null_block_id) {
+  // `out` is torch.empty_like(x), so store zeros for this chunk's rows
+  // (matching the Triton kernel).
+  if (has_null_block && slot == null_block_id) {
     __half* out_ptr = out + c + seq_start * stride_o_token;
-    for (int t = 0; t < seqlen; ++t) {
+    for (int t = t0; t < t1; ++t) {
       out_ptr[t * stride_o_token] = __float2half(0.0f);
     }
     return;
@@ -290,18 +285,22 @@ __global__ void causal_conv1d_fwd_kernel(
     load_initial = (has_initial_state != nullptr) && has_initial_state[seq_idx];
   }
 
-  // Load initial state (state_len prior tokens) or zero it.
-  // The conv_state is stored as (num_cache_lines, state_len, dim) in memory
-  // and passed to us as (num_cache_lines, dim, state_len) via transpose(-1,-2).
-  // So slot_base[t * stride_istate_token] reads conv_state[slot, c, t] in the
-  // transposed view (where c is already baked into slot_base's offset).
-  if (load_initial) {
-    for (int t = 0; t < state_len; ++t) {
-      state[t] = slot_base[t * stride_istate_token];
-    }
-  } else {
-    for (int t = 0; t < state_len; ++t) {
-      state[t] = __float2half(0.0f);
+  const __half* x_ptr = x + c + seq_start * stride_x_token;
+  __half* out_ptr = out + c + seq_start * stride_o_token;
+
+  __half state[CONV1D_FWD_MAX_WIDTH - 1];
+  // Populate the state_len history taps immediately preceding t0.
+#pragma unroll
+  for (int k = 0; k < CONV1D_FWD_MAX_WIDTH - 1; ++k) {
+    if (k < state_len) {
+      const int src_t = t0 - state_len + k;
+      if (src_t < 0) {
+        state[k] = load_initial
+                       ? slot_base[(state_len + src_t) * stride_istate_token]
+                       : __float2half(0.0f);
+      } else {
+        state[k] = x_ptr[src_t * stride_x_token];
+      }
     }
   }
 
@@ -309,59 +308,37 @@ __global__ void causal_conv1d_fwd_kernel(
   const float bias_val = has_bias ? __half2float(bias[c]) : 0.0f;
 
   // Load weights into registers
-  float w[CONV1D_FWD_MAX_WIDTH];
-  for (int j = 0; j < width; ++j) {
-    w[j] = __half2float(weight[c * width + j]);
+  __half w[CONV1D_FWD_MAX_WIDTH];
+#pragma unroll
+  for (int j = 0; j < CONV1D_FWD_MAX_WIDTH; ++j) {
+    if (j < width) w[j] = weight[c * width + j];
   }
 
-  // Process each token in the sequence
-  // Channel-last: x[d, t] = x_ptr[d * 1 + t * stride_x_token]. The stride
-  // is passed at runtime — it's typically the next power of 2 >= dim to
-  // satisfy torch's alignment requirements (e.g. dim=5120 → stride=8192).
-  // Note: x_ptr must also skip past the tokens of preceding sequences in
-  // the cu_seqlen-flattened token buffer. seq_idx=0 reads from x[d, 0];
-  // seq_idx=k reads from x[d, cu_seqlen[k]] = x[d, seq_start].
-  const __half* x_ptr = x + c + seq_start * stride_x_token;
-  __half* out_ptr = out + c + seq_start * stride_o_token;
-
-  // State layout BEFORE the FIR: state[k] = init[k] for k in [0..state_len-1]
-  // (newest at high index, NO shift yet). The canonical causal-conv1d formula
-  // pairs w[j] with x[t-j] for j in [0..width-1]. With width=state_len+1:
-  //   j=0:               w[0] * init[0]            (x[t-3])
-  //   j=1:               w[1] * init[1]            (x[t-2])
-  //   ...
-  //   j=state_len-1:     w[state_len-1] * init[state_len-1]   (x[t-1])
-  //   j=state_len:       w[state_len] * x[t]       (the fresh token, not in
-  //   state)
-  // So state[k] pairs with w[k] (NOT w[k+1]!), and w[state_len] reads x[t].
-  // Then for the next iteration, shift state left by 1 and append x[t] at
-  // state[state_len-1] so the layout is preserved.
-  for (int t = 0; t < seqlen; ++t) {
-    // Compute out[d, t] = w[0..state_len-1] * state[0..state_len-1] +
-    // w[state_len] * x[t]
+  for (int t = t0; t < t1; ++t) {
+    const __half xt = x_ptr[t * stride_x_token];
     float acc = bias_val;
-    for (int k = 0; k < state_len; ++k) {
-      acc += w[k] * __half2float(state[k]);
+#pragma unroll
+    for (int k = 0; k < CONV1D_FWD_MAX_WIDTH - 1; ++k) {
+      if (k < state_len) acc += __half2float(__hmul(w[k], state[k]));
     }
-    acc += w[state_len] * __half2float(x_ptr[t * stride_x_token]);
+    acc += __half2float(__hmul(w[state_len], xt));
     if (silu_activation) {
       acc = silu_f32(acc);
     }
     out_ptr[t * stride_o_token] = __float2half(acc);
 
-    // Shift state left and append x[d, t] for the next iteration.
-    // (For the last token, this produces the post-convolution conv_state.)
-    for (int s = 0; s < state_len - 1; ++s) {
-      state[s] = state[s + 1];
+#pragma unroll
+    for (int s = 0; s < CONV1D_FWD_MAX_WIDTH - 2; ++s) {
+      if (s < state_len - 1) state[s] = state[s + 1];
     }
-    state[state_len - 1] = x_ptr[t * stride_x_token];
+    state[state_len - 1] = xt;
   }
 
-  // Write back the last state_len tokens to conv_state[slot, :, :]
-  // using the transposed-view stride_istate_token.
-  if (slot_base != nullptr) {
-    for (int t = 0; t < state_len; ++t) {
-      slot_base[t * stride_istate_token] = state[t];
+  // Only the final chunk of this sequence writes back conv_state.
+  if (t1 == seqlen && slot_base != nullptr) {
+#pragma unroll
+    for (int t = 0; t < CONV1D_FWD_MAX_WIDTH - 1; ++t) {
+      if (t < state_len) slot_base[t * stride_istate_token] = state[t];
     }
   }
 }
@@ -377,7 +354,7 @@ void causal_conv1d_fwd_rdna2(
     torch::Tensor cache_indices,      // [batch] int32
     torch::Tensor has_initial_state,  // [batch] bool or None
     torch::Tensor out,                // [dim, cu_seqlen] fp16
-    bool silu_activation, int64_t null_block_id) {
+    bool silu_activation, int64_t null_block_id, int64_t pad_slot_id) {
   TORCH_CHECK(x.is_cuda(), "x must be CUDA");
   TORCH_CHECK(weight.is_cuda(), "weight must be CUDA");
   TORCH_CHECK(out.is_cuda(), "out must be CUDA");
@@ -426,20 +403,27 @@ void causal_conv1d_fwd_rdna2(
   const at::cuda::OptionalCUDAGuard device_guard(device_of(x));
   auto stream = at::cuda::getCurrentCUDAStream();
 
-  dim3 grid(batch, dim / CONV1D_WARP_SIZE);
-  dim3 block(CONV1D_WARP_SIZE);
-  const size_t smem_bytes = CONV1D_WARP_SIZE * state_len * sizeof(__half);
+  const int cu_seqlen = (int)x.size(1);
+  if (batch <= 0 || cu_seqlen <= 0) return;
 
-  // stride_x_token: row stride of x (and out) along the token dim. The
-  // vLLM weight loader allocates x with stride[1] = next_pow2(dim) for
-  // alignment (e.g. dim=5120 → stride=8192). Hardcoding dim here would
-  // index the wrong memory lane.
+  // Parallelize along the token axis in CHUNK_T-token tiles whenever x and out
+  // do not alias (causal_conv1d_fn always allocates a fresh out). Each tile
+  // reconstructs its state_len prefix taps directly from x (or conv_state for
+  // tile 0) with zero host syncs.
+  constexpr int kChunkT = 32;
+  const bool can_chunk =
+      (x.data_ptr() != out.data_ptr()) && (cu_seqlen > kChunkT);
+  const int chunk_t = can_chunk ? kChunkT : cu_seqlen;
+  const int max_chunks = (cu_seqlen + chunk_t - 1) / chunk_t;
+
+  dim3 grid(batch, dim / CONV1D_WARP_SIZE, max_chunks);
+  dim3 block(CONV1D_WARP_SIZE);
+
+  // stride_x_token: row stride of x (and out) along the token dim.
   const int64_t stride_x_token = (int64_t)x.stride(1);
-  // The `out` buffer (torch.empty_like(x) in the caller) can have a
-  // different token stride than `x` (x is often allocated with an
-  // alignment-padded row). The Triton reference takes a separate
-  // stride_o_token; use it for the output write.
   const int64_t stride_o_token = (int64_t)out.stride(1);
+  const int64_t stride_cache_indices = (int64_t)cache_indices.stride(0);
+  const bool has_null_block = null_block_id >= 0;
 
   if (std::getenv("VLLM_CONV1D_DEBUG")) {
     printf(
@@ -464,7 +448,7 @@ void causal_conv1d_fwd_rdna2(
         has_init ? has_initial_state.data_ptr<bool>() : nullptr, has_bias);
   }
 
-  causal_conv1d_fwd_kernel<<<grid, block, smem_bytes, stream.stream()>>>(
+  causal_conv1d_fwd_kernel<<<grid, block, 0, stream.stream()>>>(
       reinterpret_cast<const __half*>(x.data_ptr()),
       reinterpret_cast<const __half*>(weight.data_ptr()),
       has_bias ? reinterpret_cast<const __half*>(bias.data_ptr()) : nullptr,
@@ -472,10 +456,11 @@ void causal_conv1d_fwd_rdna2(
       reinterpret_cast<__half*>(out.data_ptr()),
       query_start_loc.data_ptr<int32_t>(), cache_indices.data_ptr<int32_t>(),
       has_init ? has_initial_state.data_ptr<bool>() : nullptr, batch, dim,
-      width, state_len, num_cache_lines, (int64_t)conv_state.stride(0),
+      width, state_len, num_cache_lines, chunk_t, (int64_t)conv_state.stride(0),
       (int64_t)conv_state.stride(1), (int64_t)conv_state.stride(2),
-      stride_x_token, stride_o_token, (int)null_block_id, has_bias,
-      silu_activation);
+      stride_cache_indices, stride_x_token, stride_o_token, (int)pad_slot_id,
+      (int)null_block_id, has_null_block, has_bias, silu_activation);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 // =============================================================================
@@ -550,8 +535,11 @@ __global__ void causal_conv1d_update_spec_kernel(
       is_varlen ? state_len - (max_query_len - seqlen) : state_len;
 
   const int32_t slot = conv_state_indices[seq_idx * stride_indices];
-  __half* out_ptr = out + seq_idx * stride_o_seq +
-                    (int64_t)query_start * stride_o_token + c * stride_o_dim;
+  const int64_t x_base_off = is_varlen ? (int64_t)query_start * stride_x_token
+                                       : (int64_t)seq_idx * stride_x_seq;
+  const int64_t o_base_off = is_varlen ? (int64_t)query_start * stride_o_token
+                                       : (int64_t)seq_idx * stride_o_seq;
+  __half* out_ptr = out + o_base_off + c * stride_o_dim;
   // HAS_NULL_BLOCK: padded rows neither read nor write the state. `out` need
   // not alias `x`, so store zeros (as the Triton kernel does) instead of
   // leaving the rows unwritten.
@@ -566,9 +554,7 @@ __global__ void causal_conv1d_update_spec_kernel(
 
   __half* state_ptr =
       conv_state + slot * stride_state_seq + c * stride_state_dim;
-  const __half* x_ptr = x + seq_idx * stride_x_seq +
-                        (int64_t)query_start * stride_x_token +
-                        c * stride_x_dim;
+  const __half* x_ptr = x + x_base_off + c * stride_x_dim;
 
   // STEP 1: the FIR history window, unmasked exactly like Triton.
   __half cols[CONV1D_SPEC_MAX_WIDTH - 1];

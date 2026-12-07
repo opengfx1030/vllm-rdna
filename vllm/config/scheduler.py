@@ -229,6 +229,19 @@ class SchedulerConfig:
     pure-decode steps while a prefill runs alongside decoders (prefills are
     deferred until it is paid). 0 disables the cadence."""
 
+    decode_stall_max_overhead: float | None = Field(default=None, ge=0.0)
+    """Optional efficiency floor for `decode_stall_budget_ms`: maximum allowed
+    ratio of fitted per-step fixed cost `a` to per-token work `b * cap`. When
+    set (> 0), the chunk cap is raised to keep fixed overhead within this
+    ratio even if that exceeds `decode_stall_budget_ms`. None or 0 disables
+    the floor so the latency budget is honored strictly."""
+
+    decode_stall_fit_all: bool | None = None
+    """Which prefill-carrying steps feed the `decode_stall_budget_ms` step-time
+    fit. True fits all prefill-carrying steps; False fits only mixed
+    (prefill + decode) steps; None selects automatically (all steps on dense
+    models, mixed steps only on MoE models)."""
+
     cache_aware_admission_window: int = Field(default=0, ge=0)
     """Look-ahead window for cache-aware admission. Within the first N waiting
     requests, those whose prefix is already in the KV cache are admitted ahead
@@ -334,12 +347,20 @@ class SchedulerConfig:
             "scheduler_reserve_full_isl",
             "watermark",
             "prefill_schedule_interval",
+            "decode_stall_budget_ms",
+            "decode_time_share",
+            "decode_stall_max_overhead",
+            "decode_stall_fit_all",
+            "cache_aware_admission_window",
+            "cache_aware_admission_threshold",
             "async_scheduling",
             "stream_interval",
         }
         return get_compile_factors(self, ignored_factors)
 
-    @field_validator("scheduler_cls", "async_scheduling", mode="wrap")
+    @field_validator(
+        "scheduler_cls", "async_scheduling", "decode_stall_fit_all", mode="wrap"
+    )
     @classmethod
     def _skip_none_validation(cls, value: Any, handler: Callable) -> Any:
         """Skip validation if the value is `None` when initialisation is delayed."""

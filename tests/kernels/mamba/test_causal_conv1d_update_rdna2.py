@@ -548,3 +548,68 @@ def test_update_does_not_launch_triton(monkeypatch):
     )
     torch.accelerator.synchronize()
     assert torch.isfinite(sout).all()
+
+
+@pytest.mark.parametrize("seqlen", [64, 512, 2048])
+def test_causal_conv1d_fwd_rdna2_chunked_and_metadata(seqlen, monkeypatch):
+    """HIP causal_conv1d_fwd_rdna2 matches Triton at long chunked lengths
+    (seqlen=2048), handles non-None metadata + pad_slot_id, and never launches
+    the Triton forward kernel."""
+    from types import SimpleNamespace
+
+    import vllm.model_executor.layers.mamba.ops.causal_conv1d as cc
+
+    if not hasattr(torch.ops._rocm_C, "causal_conv1d_fwd_rdna2"):
+        pytest.skip("causal_conv1d_fwd_rdna2 not built")
+
+    g = torch.Generator(device=DEVICE).manual_seed(seqlen)
+    dim, width = 256, 4
+    # Channel-last [dim, seqlen] view (same layout GDN passes from mixed_qkv.T).
+    x = torch.randn(seqlen, dim, device=DEVICE, dtype=torch.float16, generator=g).T
+    w = torch.randn(dim, width, device=DEVICE, dtype=torch.float16, generator=g) * 0.5
+    b = torch.randn(dim, device=DEVICE, dtype=torch.float16, generator=g)
+    # 3 requests: normal (slot 2), null block (slot 0), padded (slot -1).
+    t1 = seqlen // 2
+    t2 = seqlen - 8
+    qsl = torch.tensor([0, t1, t2, seqlen], device=DEVICE, dtype=torch.int32)
+    cache_idx = torch.tensor([2, 0, -1], device=DEVICE, dtype=torch.int32)
+    has_init = torch.tensor([True, False, False], device=DEVICE, dtype=torch.bool)
+    conv_base = torch.randn(
+        6, width - 1, dim, device=DEVICE, dtype=torch.float16, generator=g
+    ).transpose(-1, -2)
+
+    state_tri = conv_base.clone()
+    monkeypatch.setenv("VLLM_CAUSAL_CONV1D_RDNA2_FWD", "0")
+    out_tri = cc.causal_conv1d_fn(
+        x.clone(),
+        w,
+        b,
+        query_start_loc=qsl,
+        cache_indices=cache_idx,
+        has_initial_state=has_init,
+        conv_states=state_tri,
+        activation="silu",
+        pad_slot_id=-1,
+        null_block_id=0,
+    )
+
+    state_hip = conv_base.clone()
+    monkeypatch.setenv("VLLM_CAUSAL_CONV1D_RDNA2_FWD", "1")
+    monkeypatch.setattr(cc, "_causal_conv1d_fwd_kernel", _NoLaunch())
+    out_hip = cc.causal_conv1d_fn(
+        x.clone(),
+        w,
+        b,
+        query_start_loc=qsl,
+        cache_indices=cache_idx,
+        has_initial_state=has_init,
+        conv_states=state_hip,
+        activation="silu",
+        pad_slot_id=-1,
+        null_block_id=0,
+        metadata=SimpleNamespace(max_query_len=t1),
+    )
+    torch.accelerator.synchronize()
+    # Padded tail [t2:seqlen] is intentionally left uninitialized by both paths.
+    torch.testing.assert_close(out_hip[:, :t2], out_tri[:, :t2], atol=2e-3, rtol=2e-3)
+    torch.testing.assert_close(state_hip, state_tri, atol=0, rtol=0)

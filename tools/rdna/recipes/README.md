@@ -79,7 +79,7 @@ port on purpose: only one runs on a given set of cards at a time.
 | `flashnext-mtp0` | Flash-Next AWQ-W4A16 | 4 x 1 (EP4) | 4 | 18096 | 262144 | 8 | none | plain decode |
 | `flashnext-mtp2` | Flash-Next AWQ-W4A16 | 4 x 1 (EP4) | 4 | 18096 | 262144 | 8 | MTP=2 | spec decode, decode-stall cap |
 | `flashnext-w8a8-mtp2` | Flash-Next AWQ-W4A16 + opt-in INT8 W8A8 | 4 x 1 (EP4) | 4 | 18096 | 262144 | 8 | MTP=2 | `VLLM_RDNA_DENSE_INT8*`, `VLLM_RDNA_HC_W8A8_*`, `VLLM_RDNA_W8A8_ROT=full`, `VLLM_RDNA_W8A8_EXCLUDE=lm_head` |
-| `flashnext-w8a8-mtp4` | Flash-Next AWQ-W4A16 + opt-in INT8 W8A8 | 4 x 1 (EP4) | 4 | 18096 | 262144 | 8 | MTP=4 | sources `flashnext-w8a8-mtp2`, `MTP=4` |
+| `flashnext-w8a8-mtp4` | Flash-Next AWQ-W4A16 + opt-in INT8 W8A8 | 4 x 1 (EP4) | 4 | 18096 | 262144 | 8 | MTP=4 (adaptive K∈[2,4]) | sources `flashnext-w8a8-mtp2`, `MTP=4`, `MTP_DYNAMIC_MODE=adaptive` (`static` rollback `[[1,2,4],[3,4,3],[5,8,2]]`), `DECODE_STALL_MS=285`, `DECODE_SHARE=0.20`, split CG (`1..8` decode, `4..1056` prefill) |
 | `flashnext-tp4-w8a8-rust` | Flash-Next AWQ-W4A16 (TP=4 W8A8+Rust) | 4 x 1 (EP4) | 4 | 18097 | 262144 | 8 | MTP=2 | sources `flashnext-w8a8-mtp2`, `language-model-only`, `int8_fp16_block` KV, `MAXBAT=4096`, `RUST_FRONTEND=1` |
 | `flashnext-tp2-w8a8-offload-rust` | Flash-Next AWQ-W4A16 (TP=2 offload W8A8+Rust) | 2 x 1 (EP2) | 2 | 18766 | 262144 | 8 | MTP=2 | sources `flashnext-w8a8-mtp2`, `TP=2`, `--monokernel` expert cache (80/256 slots), dense/HC W8A8, `MAXBAT=4096`, `KV=6442450944`, `RUST_FRONTEND=1` |
 | `flashnext-dflash2` | Flash-Next AWQ-W4A16 + Inco DFlash2 drafter | 4 x 1 (EP4) | 4 | 18096 | 262144 | 8 | DFlash2, `DFLASH_TOKENS=3` | `--monokernel`, drafter downloaded beforehand |

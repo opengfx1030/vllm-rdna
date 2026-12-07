@@ -37,11 +37,14 @@ namespace rdna2_topk_topp {
 constexpr int kThreads = 1024;
 constexpr int kNBuckets = 4096;  // 12-bit levels; level 3 only uses 256
 constexpr int kGroups = kNBuckets / kThreads;  // buckets per thread in a scan
-// Candidate capacity of the k-only fast path.  The candidates are the logits in
-// the level-1 prefix bucket that holds the k-th largest plus everything above
-// it, i.e. `above + hist[p1]`, which the caller checks before gathering; for the
-// served shapes (k = 20, vocab = 151936) that is ~60 entries.
+// Candidate capacity of the top-k fast path (both k-only and k+p). The
+// candidates are the logits in the level-1 prefix bucket that holds the k-th
+// largest plus everything above it, i.e. `above + hist[p1]`, which the caller
+// checks before gathering; for the served shapes (k = 20, vocab =
+// 151936..248320) that is ~30-100 entries.
 constexpr int kCandCap = 2048;
+static_assert(kCandCap == 2 * kThreads,
+              "fast_gather top-p scan assumes 2 candidates per thread");
 
 // ---------------------------------------------------------------------------
 // IEEE-754 <-> monotone uint32 key
@@ -80,15 +83,30 @@ __device__ __forceinline__ void row_each_vec(const float* __restrict__ row,
     const int j1 = 4 * (i + kThreads);
     const int j2 = 4 * (i + 2 * kThreads);
     const int j3 = 4 * (i + 3 * kThreads);
-    f(a.x, j0); f(a.y, j0 + 1); f(a.z, j0 + 2); f(a.w, j0 + 3);
-    f(b.x, j1); f(b.y, j1 + 1); f(b.z, j1 + 2); f(b.w, j1 + 3);
-    f(c.x, j2); f(c.y, j2 + 1); f(c.z, j2 + 2); f(c.w, j2 + 3);
-    f(d.x, j3); f(d.y, j3 + 1); f(d.z, j3 + 2); f(d.w, j3 + 3);
+    f(a.x, j0);
+    f(a.y, j0 + 1);
+    f(a.z, j0 + 2);
+    f(a.w, j0 + 3);
+    f(b.x, j1);
+    f(b.y, j1 + 1);
+    f(b.z, j1 + 2);
+    f(b.w, j1 + 3);
+    f(c.x, j2);
+    f(c.y, j2 + 1);
+    f(c.z, j2 + 2);
+    f(c.w, j2 + 3);
+    f(d.x, j3);
+    f(d.y, j3 + 1);
+    f(d.z, j3 + 2);
+    f(d.w, j3 + 3);
   }
   for (; i < n4; i += kThreads) {
     const float4 a = r4[i];
     const int j = 4 * i;
-    f(a.x, j); f(a.y, j + 1); f(a.z, j + 2); f(a.w, j + 3);
+    f(a.x, j);
+    f(a.y, j + 1);
+    f(a.z, j + 2);
+    f(a.w, j + 3);
   }
   for (int j = (vocab & ~3) + tid; j < vocab; j += kThreads) f(row[j], j);
 }
@@ -128,9 +146,9 @@ __device__ __forceinline__ float block_reduce(float v, float* __restrict__ s,
 }
 
 struct Crossing {
-  uint32_t idx;   // histogram index (0 = highest key prefix)
-  float above;    // cumulative weight strictly above that index
-  float total;    // total weight in the histogram
+  uint32_t idx;  // histogram index (0 = highest key prefix)
+  float above;   // cumulative weight strictly above that index
+  float total;   // total weight in the histogram
   int found;
 };
 
@@ -195,7 +213,7 @@ __device__ __forceinline__ Crossing crossing(const H* __restrict__ hist,
 }
 
 // ---------------------------------------------------------------------------
-// k-only fast path: bounded candidate gather + in-smem selection
+// top-k / top-k+top-p fast path: bounded candidate gather + in-smem selection
 // ---------------------------------------------------------------------------
 
 // One gathered logit: its monotone key (sort field) and where it lives in the
@@ -357,13 +375,14 @@ __global__ void __launch_bounds__(kThreads, 1)
       // `c1.idx` is a reversed 12-bit prefix (bits 20..31 of the key). Every
       // logit below that prefix is below the k-th largest, every logit above it
       // (plus the prefix bucket itself, which holds the k-th largest) is a
-      // candidate whose count `above + chist[c1.idx]` is known here, so k-only
-      // rows can gather them and select in shared memory instead of scanning
-      // the row twice more.
+      // candidate whose count `above + chist[c1.idx]` is known here, so rows
+      // with bounded candidates can gather them and select top-k (and top-p
+      // over the top-k survivors) in shared memory instead of scanning the row
+      // up to six more times (and avoiding shared FP32 atomicAdd CAS loops).
       const unsigned cp1 = chist[c1.idx];
       // kv >= 1: the cascade below mirrors the reference for a degenerate
       // k = 0 (keep only the argmax) and this path would index cand[kv - 1].
-      if (kv >= 1 && !do_p && c1.above + (float)cp1 <= (float)kCandCap) {
+      if (kv >= 1 && c1.above + (float)cp1 <= (float)kCandCap) {
         const unsigned kp1 = (unsigned)(kNBuckets - 1) - c1.idx;
         if (tid == 0) *cand_n = 0u;
         __syncthreads();
@@ -376,9 +395,49 @@ __global__ void __launch_bounds__(kThreads, 1)
         __syncthreads();
         bitonic_desc(cand, np, tid);
         const float vk = float_of(cand[kv - 1].key);
+        float threshold = vk;
+        if (do_p) {
+          // Each thread owns a sorted pair (2*tid, 2*tid + 1) since
+          // kCandCap == 2 * kThreads. Survivors are finite and sorted
+          // descending, so positive-mass entries form a contiguous prefix.
+          const int i0 = 2 * tid;
+          const int i1 = i0 + 1;
+          float m0 = 0.f;
+          if (i0 < g) {
+            const float x0 = float_of(cand[i0].key);
+            if (x0 >= vk) m0 = tl_exp(x0 - maxv);
+          }
+          float m1 = 0.f;
+          if (i1 < g) {
+            const float x1 = float_of(cand[i1].key);
+            if (x1 >= vk) m1 = tl_exp(x1 - maxv);
+          }
+          scan[tid] = m0 + m1;
+          __syncthreads();
+#pragma unroll
+          for (int d = 1; d < kThreads; d <<= 1) {
+            const float prev = (tid >= d) ? scan[tid - d] : 0.f;
+            __syncthreads();
+            scan[tid] += prev;
+            __syncthreads();
+          }
+          const float z = scan[kThreads - 1];
+          const float t = fmaxf(pv * z, FLT_MIN);
+          const float above = (tid > 0) ? scan[tid - 1] : 0.f;
+          if (tid == 0) chist[0] = (unsigned)g;
+          __syncthreads();
+          if (m0 > 0.f && above < t && scan[tid] >= t) {
+            const unsigned idx_hit =
+                (above + m0 >= t || !(m1 > 0.f)) ? (unsigned)i0 : (unsigned)i1;
+            atomicMin(&chist[0], idx_hit);
+          }
+          __syncthreads();
+          const unsigned hit = chist[0];
+          if (hit < (unsigned)g) threshold = float_of(cand[hit].key);
+        }
         for (int i = tid; i < g; i += kThreads) {
           const unsigned j = cand[i].idx;
-          if (!(row[j] >= vk)) row[j] = mask_value;
+          if (!(row[j] >= threshold)) row[j] = mask_value;
         }
         return;
       }
@@ -436,7 +495,8 @@ __global__ void __launch_bounds__(kThreads, 1)
         if (x < surv_min) return;
         const uint32_t key = key_of(x);
         if ((key >> 20) != p1) return;
-        atomicAdd(&fhist[(kNBuckets - 1) - ((key >> 8) & 0xFFFu)], tl_exp(x - maxv));
+        atomicAdd(&fhist[(kNBuckets - 1) - ((key >> 8) & 0xFFFu)],
+                  tl_exp(x - maxv));
       });
       c2 = crossing(fhist, scan, tid, target - c1.above);
       if (c2.found) {
@@ -541,9 +601,8 @@ void topk_topp_rdna2(torch::Tensor logits, int64_t logits_stride,
                    kCandCap * (int)sizeof(Cand) + (int)sizeof(unsigned);
   static bool configured = false;
   if (!configured) {
-    hipFuncSetAttribute(
-        reinterpret_cast<const void*>(topk_topp_kernel),
-        hipFuncAttributeMaxDynamicSharedMemorySize, smem);
+    hipFuncSetAttribute(reinterpret_cast<const void*>(topk_topp_kernel),
+                        hipFuncAttributeMaxDynamicSharedMemorySize, smem);
     configured = true;
   }
   topk_topp_kernel<<<(unsigned)batch, kThreads, smem, stream.stream()>>>(

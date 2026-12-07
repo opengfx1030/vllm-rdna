@@ -179,11 +179,21 @@ REPLAYSSM_STATE_DTYPE=${REPLAYSSM_STATE_DTYPE:-}
 [[ ${VLLM_RDNA_GDN_LEAPQUANT:-} != 1 ]] || rdna_die "VLLM_RDNA_GDN_LEAPQUANT=1 was replaced by REPLAYSSM_STATE_DTYPE=leapquant (--replayssm-state-dtype leapquant). Unset it: the engine ignores it and would serve FP32 state."
 LPTH=${LPTH:-}
 PREFILL_INTERVAL=${PREFILL_INTERVAL:-}
+DECODE_STALL_MS=${DECODE_STALL_MS:-${VLLM_RDNA_DECODE_STALL_MS:-}}
+DECODE_SHARE=${DECODE_SHARE:-${VLLM_RDNA_DECODE_SHARE:-}}
+DECODE_STALL_MAX_OVERHEAD=${DECODE_STALL_MAX_OVERHEAD:-${VLLM_DECODE_STALL_MAX_OVERHEAD:-}}
+DECODE_STALL_FIT_ALL=${DECODE_STALL_FIT_ALL:-${VLLM_DECODE_STALL_FIT_ALL:-}}
+# Forwarded below as native vLLM CLI flags; unset the legacy env vars so a
+# launcher override (e.g. DECODE_SHARE=0) is never shadowed by a recipe export.
+unset VLLM_RDNA_DECODE_STALL_MS VLLM_RDNA_DECODE_SHARE \
+    VLLM_DECODE_STALL_MAX_OVERHEAD VLLM_DECODE_STALL_FIT_ALL
 DIST_TIMEOUT=${DIST_TIMEOUT:-}
 SERVE_ENTRY=${SERVE_ENTRY:-cli}
 COMPILE_MODE=${COMPILE_MODE:-}
 CG_MODE=${CG_MODE:-FULL_AND_PIECEWISE}
 CG_CAPTURE_SIZES=${CG_CAPTURE_SIZES:-1}
+CG_PREFILL_SIZES=${CG_PREFILL_SIZES:-}
+CG_DECODE_REQ_SIZES=${CG_DECODE_REQ_SIZES:-}
 CG_EXTRA=${CG_EXTRA:-}
 COMPILATION_CONFIG=${COMPILATION_CONFIG:-}
 EAGER=${EAGER:-0}
@@ -415,9 +425,14 @@ else
     comp_config="{"
     [[ -n $COMPILE_MODE ]] && comp_config+="\"mode\":$COMPILE_MODE,"
     comp_config+="\"cudagraph_mode\":\"$CG_MODE\""
-    # capture_sizes is set by rdna_mtp_args() in rdna_launcher_common.sh.
-    # shellcheck disable=SC2154
-    [[ $CG_CAPTURE_SIZES == 1 ]] && comp_config+=",\"cudagraph_capture_sizes\":$capture_sizes"
+    if [[ -n $CG_PREFILL_SIZES || -n $CG_DECODE_REQ_SIZES ]]; then
+        [[ -n $CG_PREFILL_SIZES ]] && comp_config+=",\"prefill_cudagraph_capture_token_sizes\":$CG_PREFILL_SIZES"
+        [[ -n $CG_DECODE_REQ_SIZES ]] && comp_config+=",\"decode_cudagraph_capture_request_sizes\":$CG_DECODE_REQ_SIZES"
+    elif [[ $CG_CAPTURE_SIZES == 1 ]]; then
+        # capture_sizes is set by rdna_mtp_args() in rdna_launcher_common.sh.
+        # shellcheck disable=SC2154
+        comp_config+=",\"cudagraph_capture_sizes\":$capture_sizes"
+    fi
     comp_config+="$CG_EXTRA}"
 fi
 
@@ -447,6 +462,15 @@ cmd+=(--tensor-parallel-size "$TP" --dtype float16)
 cmd+=(--max-num-seqs "$SEQS" --max-num-batched-tokens "$MAXBAT")
 [[ -n $LPTH ]] && cmd+=(--long-prefill-token-threshold "$LPTH")
 [[ -n $PREFILL_INTERVAL ]] && cmd+=(--prefill-schedule-interval "$PREFILL_INTERVAL")
+[[ -n $DECODE_STALL_MS ]] && cmd+=(--decode-stall-budget-ms "$DECODE_STALL_MS")
+[[ -n $DECODE_SHARE ]] && cmd+=(--decode-time-share "$DECODE_SHARE")
+[[ -n $DECODE_STALL_MAX_OVERHEAD ]] && cmd+=(--decode-stall-max-overhead "$DECODE_STALL_MAX_OVERHEAD")
+case ${DECODE_STALL_FIT_ALL,,} in
+    1 | true) cmd+=(--decode-stall-fit-all) ;;
+    0 | false) cmd+=(--no-decode-stall-fit-all) ;;
+    "") ;;
+    *) rdna_die "DECODE_STALL_FIT_ALL must be 1, 0, true, false, or empty (got '$DECODE_STALL_FIT_ALL')." ;;
+esac
 [[ -n $DIST_TIMEOUT ]] && cmd+=(--distributed-timeout-seconds "$DIST_TIMEOUT")
 [[ -n $GMEM ]] && cmd+=(--gpu-memory-utilization "$GMEM")
 # KV=auto: let vLLM size the cache from --gpu-memory-utilization after profiling.
@@ -516,6 +540,7 @@ RDSE_ENV_KEYS=(
     VLLM_USE_BREAKABLE_CUDAGRAPH VLLM_RDNA_FUSED_HC VLLM_RDNA_HC_PREFILL_FUSED
     VLLM_GDN_HIP_PREFILL VLLM_RDNA_GDN_DH_PIPE VLLM_RDNA_FUSED_SE
     VLLM_RDNA_HC_COMBINE_QUANT VLLM_RDNA_QSA_DENSE_CAUSAL VLLM_RDNA_MTP_PREFILL_PRUNE
+    VLLM_RDNA_MTP_MOE_QUANT
     VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD
     VLLM_RDNA_GDN_LEAPQUANT_PACK
     VLLM_RDNA_DENSE_INT8 VLLM_RDNA_DENSE_INT8_ONLY VLLM_RDNA_DENSE_INT8_EXCLUDE
@@ -526,7 +551,7 @@ RDSE_ENV_KEYS=(
     VLLM_RDNA_W8A8_ROT VLLM_RDNA_W8A8_EXCLUDE
     VLLM_RDNA_W8A8_SHIFT VLLM_RDNA_W8A8_CALIB VLLM_RDNA_W8A8_CALIB_TOKENS
     VLLM_RDNA2_W4A8_SDOT4 VLLM_RDNA2_W4A8_DEBUG VLLM_RDNA2_W4A8_MIN_ROWS
-    VLLM_RDNA2_W4A8_SKIP_LONG_K_MAX_N
+    VLLM_RDNA2_W4A8_MOE_MIN_TOKENS VLLM_RDNA2_W4A8_SKIP_LONG_K_MAX_N
     VLLM_RDNA2_W4A8_BLOCK_M VLLM_RDNA_W4A8_KBLOCK
     VLLM_RDNA2_W4A16_RUNTIME_DISPATCH VLLM_RDNA2_AWQ_W8A8
     VLLM_RDNA_SMALLM_GEMM_MAX_BYTES
@@ -534,6 +559,7 @@ RDSE_ENV_KEYS=(
     VLLM_RDNA_AR_ONESHOT_KB VLLM_RDNA_AR_TWOSHOT_KB VLLM_RDNA_AR_BLOCKS VLLM_RDNA_AR_PACE
     VLLM_USE_RUST_FRONTEND VLLM_RUST_FRONTEND_PATH
     VLLM_CAUSAL_CONV1D_RDNA2_FWD VLLM_CAUSAL_CONV1D_RDNA2_UPDATE
+    VLLM_CAUSAL_CONV1D_RDNA2_SPEC_STATE
     VLLM_RDNA2_MOE_TILE8_MIN_TOKENS VLLM_RDNA_QSA_BLOCK_N VLLM_RDNA_QSA_SPLITS
     VLLM_RDNA_QSA_KV_RESIDENT_TOKENS
     VLLM_RDNA_HC_DOWN_TARGET VLLM_RDNA_HC_DOWN_SPLITS
@@ -558,7 +584,6 @@ RDSE_ENV_KEYS=(
     VLLM_RDNA_LM_HEAD_GEMV_MAX_M
     VLLM_INKLING2_LOOPCD_ALPHA VLLM_INKLING2_LOOPCD_MODE VLLM_INKLING2_LOOPCD_ADAPTIVE
     VLLM_INKLING2_LOOPCD_BETA VLLM_INKLING2_LOOPCD_BLEND_BLOCKS VLLM_INKLING2_LOOPCD_WEAK_PASS
-    VLLM_RDNA_DECODE_STALL_MS VLLM_RDNA_DECODE_SHARE VLLM_DECODE_STALL_MAX_OVERHEAD VLLM_DECODE_STALL_FIT_ALL
     NCCL_P2P_LEVEL NCCL_P2P_DISABLE RCCL_P2P_NET_DISABLE RCCL_P2P_BATCH_ENABLE NCCL_PROTO
     RCCL_MSCCL_ENABLE
     HSA_FORCE_FINE_GRAIN_PCIE HSA_ENABLE_SDMA OMP_NUM_THREADS

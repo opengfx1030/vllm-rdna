@@ -32,11 +32,13 @@ ROPE_CASES = [
     not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
     reason="fused_qk_rmsnorm_rope_gate Triton kernel requires CUDA/ROCm/XPU",
 )
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("num_q_heads,num_kv_heads,mrope_section", ROPE_CASES)
 @pytest.mark.parametrize("num_tokens", [1, 4, 37])
 @torch.inference_mode()
 def test_fused_qk_norm_rope_gate_matches_reference(
     default_vllm_config,
+    dtype: torch.dtype,
     num_tokens: int,
     num_q_heads: int,
     num_kv_heads: int,
@@ -49,12 +51,12 @@ def test_fused_qk_norm_rope_gate_matches_reference(
     set_random_seed(SEED)
 
     q_gate = torch.randn(
-        num_tokens, num_q_heads * 2 * HEAD_DIM, dtype=DTYPE, device=device
+        num_tokens, num_q_heads * 2 * HEAD_DIM, dtype=dtype, device=device
     )
-    k = torch.randn(num_tokens, num_kv_heads * HEAD_DIM, dtype=DTYPE, device=device)
+    k = torch.randn(num_tokens, num_kv_heads * HEAD_DIM, dtype=dtype, device=device)
 
-    q_norm = GemmaRMSNorm(HEAD_DIM, eps=RMS_NORM_EPS).to(device, dtype=DTYPE)
-    k_norm = GemmaRMSNorm(HEAD_DIM, eps=RMS_NORM_EPS).to(device, dtype=DTYPE)
+    q_norm = GemmaRMSNorm(HEAD_DIM, eps=RMS_NORM_EPS).to(device, dtype=dtype)
+    k_norm = GemmaRMSNorm(HEAD_DIM, eps=RMS_NORM_EPS).to(device, dtype=dtype)
     q_norm.weight.normal_(std=0.1)
     k_norm.weight.normal_(std=0.1)
 
@@ -75,7 +77,7 @@ def test_fused_qk_norm_rope_gate_matches_reference(
             MAX_POSITION_EMBEDDINGS,
             ROPE_THETA,
             True,
-            DTYPE,
+            dtype,
         ).to(device)
         positions = torch.arange(num_tokens, dtype=torch.long, device=device)
     else:
@@ -85,7 +87,7 @@ def test_fused_qk_norm_rope_gate_matches_reference(
             MAX_POSITION_EMBEDDINGS,
             ROPE_THETA,
             True,
-            DTYPE,
+            dtype,
             mrope_section=list(mrope_section),
             mrope_interleaved=True,
         ).to(device)

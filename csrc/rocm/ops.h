@@ -68,6 +68,17 @@ at::Tensor gemm_w8a8_i8_prequant_act_rdna2(
     const at::Tensor& w_i8, const at::Tensor& w_scale,
     const std::optional<at::Tensor>& bias, int64_t design,
     const std::optional<at::Tensor>& w_colsum, bool asym);
+std::tuple<at::Tensor, at::Tensor, at::Tensor> w8a8_quant_act_rdna2(
+    const at::Tensor& x, bool asym,
+    const std::optional<at::Tensor>& shift = std::nullopt);
+std::tuple<at::Tensor, at::Tensor, at::Tensor> gdn_gated_rms_norm_quant_rdna2(
+    const at::Tensor& x, const at::Tensor& z, const at::Tensor& weight,
+    double eps, int64_t act_is_sigmoid, bool asym,
+    const std::optional<at::Tensor>& shift = std::nullopt);
+std::tuple<at::Tensor, at::Tensor, at::Tensor> qsa_gate_mul_quant_rdna2(
+    const at::Tensor& x, const at::Tensor& gate, bool asym,
+    const std::optional<at::Tensor>& shift = std::nullopt);
+at::Tensor qsa_gate_mul_f16_rdna2(const at::Tensor& x, const at::Tensor& gate);
 at::Tensor rdna_hc_up_gate_mix_prefill_i8(
     const at::Tensor& dai, const at::Tensor& w_up_i8,
     const at::Tensor& w_up_scale, const at::Tensor& xn, int64_t lora_rank,
@@ -75,11 +86,33 @@ at::Tensor rdna_hc_up_gate_mix_prefill_i8(
     const std::optional<at::Tensor>& shift,
     const std::optional<at::Tensor>& bias, int64_t rot,
     const std::optional<at::Tensor>& inj_out = std::nullopt);
+at::Tensor rdna_hc_down_up_mix_prefill_i8(
+    const at::Tensor& y_i8, const at::Tensor& y_scale, const at::Tensor& y_base,
+    const at::Tensor& w_down_i8, const at::Tensor& w_down_scale,
+    const std::optional<at::Tensor>& w_down_bias,
+    const std::optional<at::Tensor>& w_down_colsum, bool asym_down,
+    const at::Tensor& w_up_i8, const at::Tensor& w_up_scale,
+    const at::Tensor& xn, int64_t lora_rank, int64_t hc_count,
+    const std::optional<at::Tensor>& w_up_colsum, bool asym_up,
+    const std::optional<at::Tensor>& up_shift,
+    const std::optional<at::Tensor>& up_bias, int64_t rot,
+    const std::optional<at::Tensor>& inj_out = std::nullopt);
 // int8 shadow -> fp16 weight, bit-identical to torch.mul(w, scale[:, None]).
 void dequant_i8_f16_rdna2(const at::Tensor& weight_i8, const at::Tensor& scale,
                           at::Tensor& out);
 void se_gate_mul_f16_rdna2(const at::Tensor& x, const at::Tensor& w_gate,
                            at::Tensor& out);
+at::Tensor se_prefill_w8a8_rdna2(
+    const at::Tensor& x, const at::Tensor& w1_i8, const at::Tensor& s1,
+    const std::optional<at::Tensor>& b1,
+    const std::optional<at::Tensor>& w1_colsum,
+    const std::optional<at::Tensor>& shift1, const at::Tensor& w2_i8,
+    const at::Tensor& s2, const std::optional<at::Tensor>& b2,
+    const std::optional<at::Tensor>& w2_colsum,
+    const std::optional<at::Tensor>& shift2, const at::Tensor& w_gate,
+    bool asym, const std::optional<at::Tensor>& x_i8_out = std::nullopt,
+    const std::optional<at::Tensor>& x_scale_out = std::nullopt,
+    const std::optional<at::Tensor>& x_base_out = std::nullopt);
 at::Tensor gemm_skinny_n_f16_rdna2(const at::Tensor& x, const at::Tensor& w,
                                    const std::optional<at::Tensor>& bias);
 std::tuple<at::Tensor, at::Tensor> rdna_gemv_act(
@@ -202,11 +235,24 @@ std::tuple<at::Tensor, at::Tensor> rdna_hc_mix_prefill(const at::Tensor& xn,
                                                        const at::Tensor& w_up,
                                                        int64_t lora_rank,
                                                        int64_t hc_count);
+std::tuple<at::Tensor, at::Tensor> rdna_hc_mix_prefill_i8(
+    const at::Tensor& xn, const at::Tensor& w_down_i8, const at::Tensor& s_down,
+    const at::Tensor& w_up_i8, const at::Tensor& s_up, int64_t lora_rank,
+    int64_t hc_count);
 at::Tensor rdna_gemm_smallm(const at::Tensor& x, const at::Tensor& w);
+at::Tensor rdna_gemm_w8a16_smallm(const at::Tensor& x, const at::Tensor& w_i8,
+                                  const at::Tensor& scale,
+                                  const std::optional<at::Tensor>& bias);
 std::tuple<at::Tensor, at::Tensor> rdna_se_gate_up_tile(
     const at::Tensor& x, const at::Tensor& w, const at::Tensor& w_gate);
+std::tuple<at::Tensor, at::Tensor> rdna_se_gate_up_tile_i8(
+    const at::Tensor& x, const at::Tensor& w_i8, const at::Tensor& scale,
+    const at::Tensor& w_gate);
 at::Tensor rdna_se_down_tile(const at::Tensor& act, const at::Tensor& w,
                              const at::Tensor& gate);
+at::Tensor rdna_se_down_tile_i8(const at::Tensor& act, const at::Tensor& w_i8,
+                                const at::Tensor& scale,
+                                const at::Tensor& gate);
 std::tuple<at::Tensor, at::Tensor> rdna_se_gate_up_silu(
     const at::Tensor& x, const at::Tensor& w,
     const std::optional<at::Tensor>& scale, const at::Tensor& w_gate);
@@ -686,6 +732,17 @@ void gdn_prefill_prep_rdna2(
     torch::Tensor cu_seqlens,      // [N+1] int32
     torch::Tensor chunk_indices);  // [NT, 2] int32
 
+// Fused width-4 causal_conv1d_fwd + gdn_prefill_prep (eliminates conv_output).
+void gdn_prefill_conv_prep_rdna2(
+    torch::Tensor x, torch::Tensor conv_weight,
+    c10::optional<torch::Tensor> conv_bias, torch::Tensor conv_state,
+    torch::Tensor a, torch::Tensor b, torch::Tensor A_log,
+    torch::Tensor dt_bias, torch::Tensor q, torch::Tensor k_out,
+    torch::Tensor v, torch::Tensor g_cumsum, torch::Tensor beta,
+    torch::Tensor cu_seqlens, torch::Tensor chunk_indices,
+    torch::Tensor cache_indices, c10::optional<torch::Tensor> has_initial_state,
+    bool silu_activation, int64_t null_block_id, int64_t pad_slot_id);
+
 // chunk_scaled_dot_kkt. A[i,j] = beta_i * exp(g_i - g_j) * (k_i . k_j)
 // for i > j (strict), else 0. The [64,128] @ [128,64] dot is fp32 FMA
 // (no V_DOT2: _CAST_DOT_TO_K_DTYPE is False on gfx1030, beta*k stays fp32).
@@ -712,6 +769,13 @@ void gdn_prefill_solve_wy_rdna2(
     torch::Tensor cu_seqlens,      // [N+1] int32
     torch::Tensor chunk_indices);  // [NT, 2] int32
 
+// Fused KKT + solve_tril + recompute_w_u (keeps A and A_inv strictly in LDS).
+void gdn_prefill_kkt_solve_wy_rdna2(torch::Tensor k, torch::Tensor v,
+                                    torch::Tensor beta, torch::Tensor g,
+                                    torch::Tensor w, torch::Tensor u,
+                                    torch::Tensor cu_seqlens,
+                                    torch::Tensor chunk_indices);
+
 // chunk_gated_delta_rule_fwd_h (serial inter-chunk recurrence). Reuses
 // Stage-1 decode layout (256 threads = 32 v-rows x 8 k-slices, h [32,128]
 // fp32 register-resident). initial_state = h0, final_state = last h per seq.
@@ -728,6 +792,14 @@ void gdn_prefill_delta_h_rdna2(
     c10::optional<torch::Tensor> cu_seqlens,   // [N+1] int32 or undefined
     c10::optional<torch::Tensor> chunk_offsets,  // [N+1] int32 or undefined
     int64_t chunk_size);                         // must be 64
+
+// In-place state pool variant of gdn_prefill_delta_h_rdna2 (eliminates
+// gather_initial_states + scatter_states).
+void gdn_prefill_delta_h_inplace_rdna2(
+    torch::Tensor k, torch::Tensor u, torch::Tensor w, torch::Tensor g,
+    torch::Tensor h, torch::Tensor v_new, torch::Tensor ssm_state,
+    torch::Tensor state_indices, c10::optional<torch::Tensor> has_initial_state,
+    torch::Tensor cu_seqlens, torch::Tensor chunk_offsets, int64_t chunk_size);
 
 // chunk_fwd_o. q.A (intra-chunk) + q.h (state) with V_DOT2_F32_F16 and the
 // inclusive `>=` causal mask. h: 5D non-varlen or 4D varlen, fp16 or fp32.
@@ -860,6 +932,49 @@ void prompt_logprobs_token_ids_rdna2(torch::Tensor prompt_logprobs_token_ids,
                                      torch::Tensor num_computed_tokens,
                                      torch::Tensor all_token_ids,
                                      int64_t all_token_ids_stride);
+
+void build_shard_plan_rdna2(
+    torch::Tensor idx_mapping, torch::Tensor cu_num_logits,
+    torch::Tensor query_start_loc, torch::Tensor seq_lens,
+    torch::Tensor sorted_logits_indices, torch::Tensor gathered_src_indices,
+    torch::Tensor local_idx_mapping, torch::Tensor local_cu_num_logits,
+    torch::Tensor local_logits_indices,
+    torch::Tensor local_expanded_idx_mapping,
+    torch::Tensor local_expanded_local_pos, torch::Tensor local_seq_lens,
+    const std::optional<torch::Tensor>& owners, int64_t num_reqs,
+    int64_t local_logits_start, int64_t max_num_reqs_per_rank, int64_t tp_size,
+    int64_t tp_rank);
+
+void pack_sampler_output_rdna2(
+    torch::Tensor packed, torch::Tensor sampled_token_ids,
+    torch::Tensor num_sampled, torch::Tensor num_rejected,
+    const std::optional<torch::Tensor>& num_nans,
+    const std::optional<torch::Tensor>& local_cu_num_logits,
+    int64_t num_local_reqs, int64_t max_num_logits_per_req,
+    int64_t num_src_cols);
+
+void unpack_gathered_output_rdna2(torch::Tensor gathered,
+                                  torch::Tensor gathered_src_indices,
+                                  torch::Tensor sampled_token_ids,
+                                  torch::Tensor num_sampled,
+                                  torch::Tensor num_rejected,
+                                  const std::optional<torch::Tensor>& num_nans,
+                                  int64_t max_num_logits_per_req);
+
+void pack_logprobs_rdna2(torch::Tensor send_ids_ranks,
+                         torch::Tensor send_logprobs, torch::Tensor src_ids,
+                         torch::Tensor src_logprobs,
+                         torch::Tensor selected_token_ranks,
+                         torch::Tensor local_cu_num_logits,
+                         int64_t num_local_reqs, int64_t max_num_logits_per_req,
+                         int64_t num_logprob_cols);
+
+void unpack_logprobs_rdna2(
+    torch::Tensor gathered_ids_ranks, torch::Tensor gathered_logprobs,
+    torch::Tensor gathered_src_indices, torch::Tensor cu_num_logits,
+    torch::Tensor logprob_token_ids, torch::Tensor logprobs,
+    torch::Tensor selected_token_ranks, int64_t max_num_logits_per_req,
+    int64_t num_logprob_cols);
 
 void moe_w8a16_gemm_rdna2(torch::Tensor a, torch::Tensor c,
                           torch::Tensor b_q_weight, torch::Tensor b_scales,
@@ -1217,7 +1332,7 @@ void causal_conv1d_fwd_rdna2(
     torch::Tensor cache_indices,      // [batch] int32
     torch::Tensor has_initial_state,  // [batch] bool or undefined
     torch::Tensor out,                // [dim, cu_seqlen] fp16
-    bool silu_activation, int64_t null_block_id = 0);
+    bool silu_activation, int64_t null_block_id = 0, int64_t pad_slot_id = -1);
 
 void mrope_forward_rdna2(torch::Tensor q,    // [num_tokens, n_qh * hd] fp16
                          torch::Tensor k,    // [num_tokens, n_kh * hd] fp16
@@ -1227,6 +1342,14 @@ void mrope_forward_rdna2(torch::Tensor q,    // [num_tokens, n_qh * hd] fp16
                          int64_t hd, int64_t rd, int64_t sec_t, int64_t sec_h,
                          int64_t sec_w, bool is_interleaved,
                          bool is_neox_style);
+
+void fused_qk_rmsnorm_rope_gate_rdna2(
+    torch::Tensor q_gate, torch::Tensor k, torch::Tensor q_out,
+    torch::Tensor k_out, torch::Tensor gate_out, torch::Tensor q_weight,
+    torch::Tensor k_weight, torch::Tensor cos_sin_cache,
+    torch::Tensor positions, double eps, double norm_beta, int64_t num_q_heads,
+    int64_t num_kv_heads, int64_t head_dim, int64_t rotary_dim, bool has_mrope,
+    int64_t mrope_section_h, int64_t mrope_section_w);
 
 // ---------------------------------------------------------------------------
 // HC prefill HIP kernels for Qwen4Exp / Qwen3.8-Flash-Next on gfx1030.
@@ -1604,6 +1727,30 @@ void ple_short_conv_prefill_rdna2(
     std::optional<torch::Tensor> valid_state,  // [B] uint8 or undefined
     int64_t dilation, int64_t state_len, bool silu);
 
+void ple_ngram_ids_rdna2(torch::Tensor input_ids, torch::Tensor query_start_loc,
+                         torch::Tensor ngram_context,
+                         torch::Tensor layer_multipliers,
+                         torch::Tensor ngram_heads_vocab_sizes,
+                         torch::Tensor ngram_heads_offsets,
+                         torch::Tensor output, int64_t eos_token_id,
+                         int64_t heads_per_ngram);
+
+void ple_gate_rdna2(torch::Tensor key, torch::Tensor value,
+                    torch::Tensor hidden, torch::Tensor norm_key_w,
+                    torch::Tensor norm_query_w, torch::Tensor norm_conv_w,
+                    torch::Tensor gated, torch::Tensor normed, double eps);
+
+void ple_conv_rdna2(torch::Tensor inputs, torch::Tensor residual,
+                    torch::Tensor conv_state, torch::Tensor conv_weights,
+                    torch::Tensor state_indices,
+                    const std::optional<torch::Tensor>& outer_residual,
+                    const std::optional<torch::Tensor>& query_start_loc,
+                    const std::optional<torch::Tensor>& num_accepted_tokens,
+                    const std::optional<torch::Tensor>& has_initial_states,
+                    const std::optional<torch::Tensor>& token_indices,
+                    int64_t mode_id, int64_t dilation, int64_t spec_query_len,
+                    int64_t null_state_id);
+
 // ---------------------------------------------------------------------------
 // v1 worker per-step index/arithmetic kernels (gfx1030).
 // HIP ports of _gather_block_tables_kernel, _compute_slot_mappings_kernel,
@@ -1767,7 +1914,8 @@ void preprocess_mamba_align_fused_rdna2(
     torch::Tensor num_accepted_tokens,  // [max_num_reqs] int32 (in/out)
     torch::Tensor src_col,              // [max_num_reqs] int32 (out)
     torch::Tensor src_off,              // [max_num_reqs] int32 (out)
-    int64_t num_reqs, int64_t mamba_block_size);
+    int64_t num_reqs, int64_t mamba_block_size,
+    const std::optional<torch::Tensor>& collapse_acceptance = std::nullopt);
 
 void scatter_num_accepted_rdna2(torch::Tensor idx_mapping,
                                 torch::Tensor num_sampled,
@@ -1786,7 +1934,8 @@ void precopy_mamba_align_fused_rdna2(
     torch::Tensor state_group_indices, torch::Tensor state_dim_row_count,
     torch::Tensor state_dim_row_stride,
     const std::optional<torch::Tensor>& idx_mapping, int64_t num_reqs,
-    bool conv_state_dim_first, int64_t temporal_tiles);
+    bool conv_state_dim_first, int64_t temporal_tiles,
+    const std::optional<torch::Tensor>& collapse_acceptance = std::nullopt);
 
 void postprocess_mamba_fused_rdna2(
     torch::Tensor num_accepted_tokens, torch::Tensor mamba_state_idx,
@@ -1805,6 +1954,16 @@ void postprocess_mamba_fused_rdna2(
 
 void batch_memcpy_rdna2(torch::Tensor src_ptrs, torch::Tensor dst_ptrs,
                         torch::Tensor sizes);
+
+void gather_initial_states_rdna2(torch::Tensor state, torch::Tensor indices,
+                                 torch::Tensor has_initial_state,
+                                 torch::Tensor output);
+
+void scatter_states_rdna2(torch::Tensor state, torch::Tensor src,
+                          torch::Tensor indices);
+
+void mamba_align_block_table_rdna2(torch::Tensor out, torch::Tensor block_table,
+                                   torch::Tensor seq_lens, int64_t block_size);
 
 void prepare_rope_positions_rdna2(
     torch::Tensor positions, int64_t positions_stride,

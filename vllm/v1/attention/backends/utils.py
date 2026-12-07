@@ -1346,6 +1346,19 @@ def mamba_get_block_table_tensor(
         out = block_table.new_empty((num_reqs, n_out))
         if num_reqs == 0:
             return out
+        from vllm.platforms.rdna import on_rdna2_hip
+
+        if (
+            on_rdna2_hip()
+            and block_table.dtype in (torch.int32, torch.int64)
+            and seq_lens.dtype in (torch.int32, torch.int64)
+            and hasattr(torch.ops, "_rocm_C")
+            and hasattr(torch.ops._rocm_C, "mamba_align_block_table_rdna2")
+        ):
+            torch.ops._rocm_C.mamba_align_block_table_rdna2(
+                out, block_table, seq_lens, kv_cache_spec.block_size
+            )
+            return out
         _mamba_align_block_table_kernel[(num_reqs,)](
             out,
             block_table,

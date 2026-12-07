@@ -2703,6 +2703,130 @@ if hasattr(torch.ops, "_rocm_C") and hasattr(
 
 
 if hasattr(torch.ops, "_rocm_C") and hasattr(
+    torch.ops._rocm_C, "se_prefill_w8a8_rdna2"
+):
+
+    @register_fake("_rocm_C::se_prefill_w8a8_rdna2")
+    def _se_prefill_w8a8_rdna2_fake(
+        x: torch.Tensor,
+        w1_i8: torch.Tensor,
+        s1: torch.Tensor,
+        b1: torch.Tensor | None,
+        w1_colsum: torch.Tensor | None,
+        shift1: torch.Tensor | None,
+        w2_i8: torch.Tensor,
+        s2: torch.Tensor,
+        b2: torch.Tensor | None,
+        w2_colsum: torch.Tensor | None,
+        shift2: torch.Tensor | None,
+        w_gate: torch.Tensor,
+        asym: bool = False,
+        x_i8_out: torch.Tensor | None = None,
+        x_scale_out: torch.Tensor | None = None,
+        x_base_out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return x.new_empty((x.shape[0], w2_i8.shape[0]))
+
+
+if hasattr(torch.ops, "_rocm_C") and hasattr(torch.ops._rocm_C, "w8a8_quant_act_rdna2"):
+
+    @register_fake("_rocm_C::w8a8_quant_act_rdna2")
+    def _w8a8_quant_act_rdna2_fake(
+        x: torch.Tensor,
+        asym: bool = False,
+        shift: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        m, k = x.shape
+        return (
+            x.new_empty((m, k), dtype=torch.int8),
+            x.new_empty((m,), dtype=torch.float32),
+            x.new_empty((m,), dtype=torch.float32),
+        )
+
+
+if hasattr(torch.ops, "_rocm_C") and hasattr(
+    torch.ops._rocm_C, "gdn_gated_rms_norm_quant_rdna2"
+):
+
+    @register_fake("_rocm_C::gdn_gated_rms_norm_quant_rdna2")
+    def _gdn_gated_rms_norm_quant_rdna2_fake(
+        x: torch.Tensor,
+        z: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        act_is_sigmoid: int = 0,
+        asym: bool = False,
+        shift: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        m, hv, v = x.shape
+        return (
+            x.new_empty((m, hv * v), dtype=torch.int8),
+            x.new_empty((m,), dtype=torch.float32),
+            x.new_empty((m,), dtype=torch.float32),
+        )
+
+
+if hasattr(torch.ops, "_rocm_C") and hasattr(
+    torch.ops._rocm_C, "qsa_gate_mul_quant_rdna2"
+):
+
+    @register_fake("_rocm_C::qsa_gate_mul_quant_rdna2")
+    def _qsa_gate_mul_quant_rdna2_fake(
+        x: torch.Tensor,
+        gate: torch.Tensor,
+        asym: bool = False,
+        shift: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        m, k = x.shape
+        return (
+            x.new_empty((m, k), dtype=torch.int8),
+            x.new_empty((m,), dtype=torch.float32),
+            x.new_empty((m,), dtype=torch.float32),
+        )
+
+
+if hasattr(torch.ops, "_rocm_C") and hasattr(
+    torch.ops._rocm_C, "qsa_gate_mul_f16_rdna2"
+):
+
+    @register_fake("_rocm_C::qsa_gate_mul_f16_rdna2")
+    def _qsa_gate_mul_f16_rdna2_fake(
+        x: torch.Tensor,
+        gate: torch.Tensor,
+    ) -> torch.Tensor:
+        return x.new_empty(x.shape)
+
+
+if hasattr(torch.ops, "_rocm_C") and hasattr(
+    torch.ops._rocm_C, "rdna_hc_down_up_mix_prefill_i8"
+):
+
+    @register_fake("_rocm_C::rdna_hc_down_up_mix_prefill_i8")
+    def _rdna_hc_down_up_mix_prefill_i8_fake(
+        y_i8: torch.Tensor,
+        y_scale: torch.Tensor,
+        y_base: torch.Tensor,
+        w_down_i8: torch.Tensor,
+        w_down_scale: torch.Tensor,
+        w_down_bias: torch.Tensor | None,
+        w_down_colsum: torch.Tensor | None,
+        asym_down: bool,
+        w_up_i8: torch.Tensor,
+        w_up_scale: torch.Tensor,
+        xn: torch.Tensor,
+        lora_rank: int,
+        hc_count: int,
+        w_up_colsum: torch.Tensor | None = None,
+        asym_up: bool = False,
+        up_shift: torch.Tensor | None = None,
+        up_bias: torch.Tensor | None = None,
+        rot: int = 0,
+        inj_out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return xn.new_empty((y_i8.shape[0], xn.shape[1] // hc_count))
+
+
+if hasattr(torch.ops, "_rocm_C") and hasattr(
     torch.ops._rocm_C, "gemm_skinny_n_f16_rdna2"
 ):
 
@@ -6343,6 +6467,132 @@ def se_gate_mul_f16_rdna2(
     torch.ops._rocm_C.se_gate_mul_f16_rdna2(x, w_gate, out)
 
 
+def w8a8_quant_act_rdna2(
+    x: torch.Tensor,
+    asym: bool = False,
+    shift: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """gfx1030 per-token int8 activation quantization for W8A8 prefill."""
+    return torch.ops._rocm_C.w8a8_quant_act_rdna2(x, asym, shift)
+
+
+def gdn_gated_rms_norm_quant_rdna2(
+    x: torch.Tensor,
+    z: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    act_is_sigmoid: int = 0,
+    asym: bool = False,
+    shift: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """gfx1030 fused GDN gated RMSNorm + per-token int8 quant."""
+    return torch.ops._rocm_C.gdn_gated_rms_norm_quant_rdna2(
+        x, z, weight, eps, act_is_sigmoid, asym, shift
+    )
+
+
+def qsa_gate_mul_quant_rdna2(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    asym: bool = False,
+    shift: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """gfx1030 fused QSA x * sigmoid(gate) + per-token int8 quant."""
+    return torch.ops._rocm_C.qsa_gate_mul_quant_rdna2(x, gate, asym, shift)
+
+
+def qsa_gate_mul_f16_rdna2(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+) -> torch.Tensor:
+    """gfx1030 native HIP QSA x * sigmoid(gate) -> fp16."""
+    return torch.ops._rocm_C.qsa_gate_mul_f16_rdna2(x, gate)
+
+
+def rdna_hc_down_up_mix_prefill_i8(
+    y_i8: torch.Tensor,
+    y_scale: torch.Tensor,
+    y_base: torch.Tensor,
+    w_down_i8: torch.Tensor,
+    w_down_scale: torch.Tensor,
+    w_down_bias: torch.Tensor | None,
+    w_down_colsum: torch.Tensor | None,
+    asym_down: bool,
+    w_up_i8: torch.Tensor,
+    w_up_scale: torch.Tensor,
+    xn: torch.Tensor,
+    lora_rank: int,
+    hc_count: int,
+    w_up_colsum: torch.Tensor | None = None,
+    asym_up: bool = False,
+    up_shift: torch.Tensor | None = None,
+    up_bias: torch.Tensor | None = None,
+    rot: int = 0,
+    inj_out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """gfx1030 fused HC down split-K + silu/rot/quant + HC up mix."""
+    return torch.ops._rocm_C.rdna_hc_down_up_mix_prefill_i8(
+        y_i8,
+        y_scale,
+        y_base,
+        w_down_i8,
+        w_down_scale,
+        w_down_bias,
+        w_down_colsum,
+        asym_down,
+        w_up_i8,
+        w_up_scale,
+        xn,
+        lora_rank,
+        hc_count,
+        w_up_colsum,
+        asym_up,
+        up_shift,
+        up_bias,
+        rot,
+        inj_out,
+    )
+
+
+def se_prefill_w8a8_rdna2(
+    x: torch.Tensor,
+    w1_i8: torch.Tensor,
+    s1: torch.Tensor,
+    b1: torch.Tensor | None,
+    w1_colsum: torch.Tensor | None,
+    shift1: torch.Tensor | None,
+    w2_i8: torch.Tensor,
+    s2: torch.Tensor,
+    b2: torch.Tensor | None,
+    w2_colsum: torch.Tensor | None,
+    shift2: torch.Tensor | None,
+    w_gate: torch.Tensor,
+    asym: bool = False,
+    x_i8_out: torch.Tensor | None = None,
+    x_scale_out: torch.Tensor | None = None,
+    x_base_out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """gfx1030 fused W8A8 shared expert prefill."""
+    return torch.ops._rocm_C.se_prefill_w8a8_rdna2(
+        x,
+        w1_i8,
+        s1,
+        b1,
+        w1_colsum,
+        shift1,
+        w2_i8,
+        s2,
+        b2,
+        w2_colsum,
+        shift2,
+        w_gate,
+        asym,
+        x_i8_out,
+        x_scale_out,
+        x_base_out,
+    )
+
+
 def gemm_skinny_n_f16_rdna2(
     x: torch.Tensor,
     w: torch.Tensor,
@@ -6374,9 +6624,27 @@ def rdna_hc_mix_prefill(
     return torch.ops._rocm_C.rdna_hc_mix_prefill(xn, w_down, w_up, lora_rank, hc_count)
 
 
+def rdna_hc_mix_prefill_i8(
+    xn, w_down_i8, s_down, w_up_i8, s_up, lora_rank, hc_count
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return torch.ops._rocm_C.rdna_hc_mix_prefill_i8(
+        xn, w_down_i8, s_down, w_up_i8, s_up, lora_rank, hc_count
+    )
+
+
 def rdna_gemm_smallm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     """fp16 y = x @ w.T for up to 32 rows through one ticketed split-K kernel."""
     return torch.ops._rocm_C.rdna_gemm_smallm(x, w)
+
+
+def rdna_gemm_w8a16_smallm(
+    x: torch.Tensor,
+    w_i8: torch.Tensor,
+    scale: torch.Tensor,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Exact fp16 A x int8 W tiled GEMM for up to 64 rows."""
+    return torch.ops._rocm_C.rdna_gemm_w8a16_smallm(x, w_i8, scale, bias)
 
 
 def rdna_se_gate_up_tile(x, w, w_gate) -> tuple[torch.Tensor, torch.Tensor]:
@@ -6384,9 +6652,21 @@ def rdna_se_gate_up_tile(x, w, w_gate) -> tuple[torch.Tensor, torch.Tensor]:
     return torch.ops._rocm_C.rdna_se_gate_up_tile(x, w, w_gate)
 
 
+def rdna_se_gate_up_tile_i8(
+    x, w_i8, scale, w_gate
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Shared-expert W8A16 gate_up tile for M <= 64."""
+    return torch.ops._rocm_C.rdna_se_gate_up_tile_i8(x, w_i8, scale, w_gate)
+
+
 def rdna_se_down_tile(act, w, gate) -> torch.Tensor:
     """Shared-expert down for 8 < M <= 32: gate[m] * (act[m] @ w.T), fp16."""
     return torch.ops._rocm_C.rdna_se_down_tile(act, w, gate)
+
+
+def rdna_se_down_tile_i8(act, w_i8, scale, gate) -> torch.Tensor:
+    """Shared-expert W8A16 down tile for M <= 64."""
+    return torch.ops._rocm_C.rdna_se_down_tile_i8(act, w_i8, scale, gate)
 
 
 def rdna_se_gate_up_silu(x, w, scale, w_gate) -> tuple[torch.Tensor, torch.Tensor]:

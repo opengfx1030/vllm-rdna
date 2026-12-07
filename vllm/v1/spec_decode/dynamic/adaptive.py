@@ -117,6 +117,8 @@ class AdaptiveSpecTokens:
         k_tolerance: the smallest ``k`` whose rate is within this fraction of the
             best one is chosen (the rate is flat near its optimum, a smaller ``k``
             costs less when the estimate is too high).
+        min_tokens: smallest ``k`` the policy may choose when ``cap > 0`` (clamped
+            to ``cap``). Values ``> 0`` keep drafting active even at low acceptance.
 
     """
 
@@ -131,6 +133,7 @@ class AdaptiveSpecTokens:
     probe_interval: int = 32
     min_steps: int = 4
     k_tolerance: float = 0.01
+    min_tokens: int = 0
     requests: dict[str, _Counts] = field(default_factory=dict)
     engine: _Counts = field(default_factory=_Counts)
     chosen: Counter = field(default_factory=Counter)
@@ -142,6 +145,7 @@ class AdaptiveSpecTokens:
         assert 0.0 < self.prior_accept < 1.0
         assert self.prior_weight > 0.0 and self.engine_weight > 0.0
         assert 0.0 <= self.k_tolerance < 1.0
+        assert self.min_tokens >= 0
 
     def forget(self, req_id: str) -> None:
         self.requests.pop(req_id, None)
@@ -193,18 +197,24 @@ class AdaptiveSpecTokens:
         estimates: Sequence[tuple[float, float]],
         may_stop: bool,
     ) -> int:
+        floor = min(self.min_tokens, cap)
         rates = [
             sum(self.expected_tokens(first, rest, k) for first, rest in estimates)
             / self.cost.step_ms(num_reqs, k)
             for k in range(cap + 1)
         ]
-        best_k = max(range(1, cap + 1), key=rates.__getitem__)
+        min_active = max(floor, 1)
+        best_k = max(range(min_active, cap + 1), key=rates.__getitem__)
         # A noisy estimate makes stopping cost more than drafting in vain.
-        if may_stop and rates[best_k] < rates[0] * (1.0 - self.stop_margin):
+        if (
+            floor == 0
+            and may_stop
+            and rates[best_k] < rates[0] * (1.0 - self.stop_margin)
+        ):
             return 0
         return next(
             k
-            for k in range(1, best_k + 1)
+            for k in range(min_active, best_k + 1)
             if rates[k] >= rates[best_k] * (1.0 - self.k_tolerance)
         )
 
