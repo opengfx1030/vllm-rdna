@@ -579,7 +579,10 @@ __device__ __forceinline__ void dot_tile_soa(const uint32_t* __restrict__ codes,
                      0x40404040u) ^
                         0x80808080u,
                     x2, acc[r1]);
-      acc[r1] = sdot4_acc((((w6 >> 1) & 0x7F7F7F7Fu) | 0x80808080u) - 0x40404040u) ^ 0x80808080u, x3, acc[r1]);
+      acc[r1] =
+          sdot4_acc(((((w6 >> 1) & 0x7F7F7F7Fu) | 0x80808080u) - 0x40404040u) ^
+                        0x80808080u,
+                    x3, acc[r1]);
     }
   } else if constexpr (KSC == 8) {
     constexpr int WC = 16;
@@ -898,7 +901,8 @@ __device__ __forceinline__ void decode_tile_soa_to_lds(
                 0x80808080u) -
                0x40404040u) ^
               0x80808080u;
-      d1[3] = (((w6 >> 1) & 0x7F7F7F7Fu) | 0x80808080u) - 0x40404040u) ^ 0x80808080u;
+      d1[3] = ((((w6 >> 1) & 0x7F7F7F7Fu) | 0x80808080u) - 0x40404040u) ^
+              0x80808080u;
     }
   } else if constexpr (KSC == 8) {
     constexpr int WC = 16;
@@ -1187,7 +1191,10 @@ __device__ __forceinline__ void dot_tile_generic(
                      0x40404040u) ^
                         0x80808080u,
                     x2, acc[r1]);
-      acc[r1] = sdot4_acc((((w6 >> 1) & 0x7F7F7F7Fu) | 0x80808080u) - 0x40404040u) ^ 0x80808080u, x3, acc[r1]);
+      acc[r1] =
+          sdot4_acc(((((w6 >> 1) & 0x7F7F7F7Fu) | 0x80808080u) - 0x40404040u) ^
+                        0x80808080u,
+                    x3, acc[r1]);
     }
     return;
   }
@@ -1291,7 +1298,8 @@ __device__ __forceinline__ void decode_tile_generic_to_lds(
                 0x80808080u) -
                0x40404040u) ^
               0x80808080u;
-      d1[3] = (((w6 >> 1) & 0x7F7F7F7Fu) | 0x80808080u) - 0x40404040u) ^ 0x80808080u;
+      d1[3] = ((((w6 >> 1) & 0x7F7F7F7Fu) | 0x80808080u) - 0x40404040u) ^
+              0x80808080u;
     }
     return;
   }
