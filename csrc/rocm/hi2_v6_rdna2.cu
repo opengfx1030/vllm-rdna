@@ -705,16 +705,15 @@ __device__ __forceinline__ void dot_tile_soa(const uint32_t* __restrict__ codes,
         uint32_t f0 = load_soa_w<NWORDS>(codes, rt, kt, n_kt, WC + 3 * g + 0);
         uint32_t f1 = load_soa_w<NWORDS>(codes, rt, kt, n_kt, WC + 3 * g + 1);
         uint32_t f2 = load_soa_w<NWORDS>(codes, rt, kt, n_kt, WC + 3 * g + 2);
-        uint32_t s0 = (tail << 8) | (c0 >> 24);
-        uint32_t s1 = ((tail & 0xFFu) << 16) | (c0 >> 16);
-        uint32_t s2 = (c0 >> 8) & 0xFFFFFFu;
-        uint32_t s3 = c0 & 0xFFFFFFu;
-        uint32_t tail1 = c0 & 0xFFFFu;
-        uint32_t s4 = (tail1 << 8) | (c1 >> 24);
-        uint32_t s5 = ((tail1 & 0xFFu) << 16) | (c1 >> 16);
-        uint32_t s6 = (c1 >> 8) & 0xFFFFFFu;
-        uint32_t s7 = c1 & 0xFFFFFFu;
-        tail = c1 & 0xFFFFu;
+        uint32_t s0 = (prev << 8) | (c0 >> 24);
+        uint32_t s1 = (prev << 16) | (c0 >> 16);
+        uint32_t s2 = c0 >> 8;
+        uint32_t s3 = c0;
+        uint32_t s4 = (c0 << 8) | (c1 >> 24);
+        uint32_t s5 = (c0 << 16) | (c1 >> 16);
+        uint32_t s6 = c1 >> 8;
+        uint32_t s7 = c1;
+        prev = c1;
         int r0 = 2 * g, r1 = 2 * g + 1;
         acc[r0] = sdot4_acc(decode_u24_step_fast<FAM, FBITS, DELTA, CBPCT, 0>(
                                 s0, f0 & 0x07070707u),
@@ -749,11 +748,11 @@ __device__ __forceinline__ void dot_tile_soa(const uint32_t* __restrict__ codes,
         uint32_t cw = load_soa_w<NWORDS>(codes, rt, kt, n_kt, r);
         uint32_t f0 = load_soa_w<NWORDS>(codes, rt, kt, n_kt, WC + 2 * r + 0);
         uint32_t f1 = load_soa_w<NWORDS>(codes, rt, kt, n_kt, WC + 2 * r + 1);
-        uint32_t s0 = (tail << 8) | (cw >> 24);
-        uint32_t s1 = ((tail & 0xFFu) << 16) | (cw >> 16);
-        uint32_t s2 = (cw >> 8) & 0xFFFFFFu;
-        uint32_t s3 = cw & 0xFFFFFFu;
-        tail = cw & 0xFFFFu;
+        uint32_t s0 = (prev << 8) | (cw >> 24);
+        uint32_t s1 = (prev << 16) | (cw >> 16);
+        uint32_t s2 = cw >> 8;
+        uint32_t s3 = cw;
+        prev = cw;
         acc[r] = sdot4_acc(decode_u24_step_fast<FAM, FBITS, DELTA, CBPCT, 0>(
                                s0, f0 & 0x0F0F0F0Fu),
                            x0, acc[r]);
@@ -777,11 +776,11 @@ __device__ __forceinline__ void dot_tile_soa(const uint32_t* __restrict__ codes,
   #pragma unroll 1
       for (int r = 0; r < 16; ++r) {
         uint32_t cw = load_soa_w<NWORDS>(codes, rt, kt, n_kt, r);
-        uint32_t s0 = (tail << 8) | (cw >> 24);
-        uint32_t s1 = ((tail & 0xFFu) << 16) | (cw >> 16);
-        uint32_t s2 = (cw >> 8) & 0xFFFFFFu;
-        uint32_t s3 = cw & 0xFFFFFFu;
-        tail = cw & 0xFFFFu;
+        uint32_t s0 = (prev << 8) | (cw >> 24);
+        uint32_t s1 = (prev << 16) | (cw >> 16);
+        uint32_t s2 = cw >> 8;
+        uint32_t s3 = cw;
+        prev = cw;
         int t = 4 * r;
         acc[r] = sdot4_acc(decode_u24_step_fast<FAM, FBITS, DELTA, CBPCT, 0>(
                                s0, extract_fine_word(wf, 5, t + 0)),
@@ -1003,16 +1002,15 @@ __device__ __forceinline__ void decode_tile_soa_to_lds(
         uint32_t f0 = load_soa_w<NWORDS>(codes, rt, kt, n_kt, WC + 3 * g + 0);
         uint32_t f1 = load_soa_w<NWORDS>(codes, rt, kt, n_kt, WC + 3 * g + 1);
         uint32_t f2 = load_soa_w<NWORDS>(codes, rt, kt, n_kt, WC + 3 * g + 2);
-        uint32_t s0 = (tail << 8) | (c0 >> 24);
-        uint32_t s1 = ((tail & 0xFFu) << 16) | (c0 >> 16);
-        uint32_t s2 = (c0 >> 8) & 0xFFFFFFu;
-        uint32_t s3 = c0 & 0xFFFFFFu;
-        uint32_t tail1 = c0 & 0xFFFFu;
-        uint32_t s4 = (tail1 << 8) | (c1 >> 24);
-        uint32_t s5 = ((tail1 & 0xFFu) << 16) | (c1 >> 16);
-        uint32_t s6 = (c1 >> 8) & 0xFFFFFFu;
-        uint32_t s7 = c1 & 0xFFFFFFu;
-        tail = c1 & 0xFFFFu;
+        uint32_t s0 = (prev << 8) | (c0 >> 24);
+        uint32_t s1 = (prev << 16) | (c0 >> 16);
+        uint32_t s2 = c0 >> 8;
+        uint32_t s3 = c0;
+        uint32_t s4 = (c0 << 8) | (c1 >> 24);
+        uint32_t s5 = (c0 << 16) | (c1 >> 16);
+        uint32_t s6 = c1 >> 8;
+        uint32_t s7 = c1;
+        prev = c1;
         uint32_t* d0 = lds_tile_ptr + (2 * g) * LDS_STRIDE;
         uint32_t* d1 = lds_tile_ptr + (2 * g + 1) * LDS_STRIDE;
         d0[0] = decode_u24_step_fast<FAM, FBITS, DELTA, CBPCT, 0>(
@@ -1038,11 +1036,11 @@ __device__ __forceinline__ void decode_tile_soa_to_lds(
         uint32_t cw = load_soa_w<NWORDS>(codes, rt, kt, n_kt, r);
         uint32_t f0 = load_soa_w<NWORDS>(codes, rt, kt, n_kt, WC + 2 * r + 0);
         uint32_t f1 = load_soa_w<NWORDS>(codes, rt, kt, n_kt, WC + 2 * r + 1);
-        uint32_t s0 = (tail << 8) | (cw >> 24);
-        uint32_t s1 = ((tail & 0xFFu) << 16) | (cw >> 16);
-        uint32_t s2 = (cw >> 8) & 0xFFFFFFu;
-        uint32_t s3 = cw & 0xFFFFFFu;
-        tail = cw & 0xFFFFu;
+        uint32_t s0 = (prev << 8) | (cw >> 24);
+        uint32_t s1 = (prev << 16) | (cw >> 16);
+        uint32_t s2 = cw >> 8;
+        uint32_t s3 = cw;
+        prev = cw;
         uint32_t* dst = lds_tile_ptr + r * LDS_STRIDE;
         dst[0] = decode_u24_step_fast<FAM, FBITS, DELTA, CBPCT, 0>(
             s0, f0 & 0x0F0F0F0Fu);
@@ -1062,11 +1060,11 @@ __device__ __forceinline__ void decode_tile_soa_to_lds(
   #pragma unroll 1
       for (int r = 0; r < 16; ++r) {
         uint32_t cw = load_soa_w<NWORDS>(codes, rt, kt, n_kt, r);
-        uint32_t s0 = (tail << 8) | (cw >> 24);
-        uint32_t s1 = ((tail & 0xFFu) << 16) | (cw >> 16);
-        uint32_t s2 = (cw >> 8) & 0xFFFFFFu;
-        uint32_t s3 = cw & 0xFFFFFFu;
-        tail = cw & 0xFFFFu;
+        uint32_t s0 = (prev << 8) | (cw >> 24);
+        uint32_t s1 = (prev << 16) | (cw >> 16);
+        uint32_t s2 = cw >> 8;
+        uint32_t s3 = cw;
+        prev = cw;
         int t = 4 * r;
         uint32_t* dst = lds_tile_ptr + r * LDS_STRIDE;
         dst[0] = decode_u24_step_fast<FAM, FBITS, DELTA, CBPCT, 0>(
