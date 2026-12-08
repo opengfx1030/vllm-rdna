@@ -2254,6 +2254,45 @@ void hi2v5_int8row_lookup_rdna2(torch::Tensor weight_i8,
 void hi2v5_gate_sigmoid_mul_rdna2(torch::Tensor x, torch::Tensor gate_weight,
                                   torch::Tensor out);
 
+// HI2 v6.0 (u24_trellis) RDNA2 kernels (csrc/rocm/hi2_v6_rdna2.cu).
+void hi2v6_dense_gemm_a8_rdna2(torch::Tensor x_i8, torch::Tensor x_sc,
+                               torch::Tensor codes, torch::Tensor tile_off,
+                               torch::Tensor tile_code_id,
+                               torch::Tensor row_scale, torch::Tensor cb3_a,
+                               torch::Tensor cb3_b, int64_t uniform_cid,
+                               torch::Tensor out, int64_t out_col_off = 0,
+                               bool apply_row_scale = true);
+void hi2v6_moe_gemm_a8_rdna2(
+    torch::Tensor x_i8, torch::Tensor x_sc, int64_t x_src_div,
+    torch::Tensor flat_expert_ids, torch::Tensor sorted_ids,
+    torch::Tensor expert_ids, torch::Tensor ntpp, torch::Tensor codes,
+    torch::Tensor tile_off, torch::Tensor tile_code_id, torch::Tensor row_scale,
+    torch::Tensor part_off, torch::Tensor cb3_a, torch::Tensor cb3_b,
+    int64_t uniform_cid, int64_t block_size_m, int64_t num_experts,
+    int64_t num_parts, int64_t rows_per_part, int64_t k, torch::Tensor out);
+void hi2v6_moe_prefill_a8_rdna2(
+    torch::Tensor x_i8, torch::Tensor x_sc, int64_t x_src_div,
+    torch::Tensor sorted_ids, torch::Tensor cta_info, torch::Tensor codes,
+    torch::Tensor tile_off, torch::Tensor tile_code_id, torch::Tensor row_scale,
+    torch::Tensor part_off, torch::Tensor cb3_a, torch::Tensor cb3_b,
+    int64_t uniform_cid, int64_t num_experts, int64_t num_parts,
+    int64_t rows_per_part, int64_t k, torch::Tensor out);
+void hi2v6_moe_forward_a8_rdna2(
+    torch::Tensor x, torch::Tensor flat_expert_ids, torch::Tensor topk_w,
+    torch::Tensor sorted_ids, torch::Tensor expert_ids, torch::Tensor ntpp,
+    torch::Tensor cta_info, torch::Tensor w13_codes, torch::Tensor w13_tile_off,
+    torch::Tensor w13_tile_code_id, torch::Tensor w13_row_scale,
+    torch::Tensor w13_part_off, torch::Tensor w13_cb3_a,
+    torch::Tensor w13_cb3_b, int64_t w13_uniform_cid, torch::Tensor w2_codes,
+    torch::Tensor w2_tile_off, torch::Tensor w2_tile_code_id,
+    torch::Tensor w2_row_scale, torch::Tensor w2_part_off,
+    torch::Tensor w2_cb3_a, torch::Tensor w2_cb3_b, int64_t w2_uniform_cid,
+    int64_t w13_col_off, int64_t w13_act_offset, int64_t w2_col_off,
+    int64_t w2_act_offset, int64_t block_size_m, int64_t num_experts,
+    int64_t inter_dim, int64_t hidden_dim, int64_t k13, int64_t k2,
+    double gate_cap, double up_cap, int64_t act_mode, torch::Tensor act_i8,
+    torch::Tensor act_sc, torch::Tensor inter_f16, torch::Tensor out);
+
 // FITQ RDNA2 (gfx1030) kernels (csrc/rocm/fitq_rdna2.cu).
 void fitq_decode_tiles_rdna2(torch::Tensor streams, int64_t code_id,
                              torch::Tensor out_u8);

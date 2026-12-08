@@ -1030,7 +1030,7 @@ def _ple_hi2v5_payload(vllm_config: VllmConfig) -> dict[str, Any] | None:
     if (
         payload is None
         and qc is not None
-        and getattr(qc, "format_version", None) == "5.0"
+        and getattr(qc, "format_version", None) in ("5.0", "6.0")
         and hasattr(qc, "maybe_update_config")
     ):
         qc.maybe_update_config(

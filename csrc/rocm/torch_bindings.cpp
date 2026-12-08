@@ -2238,6 +2238,47 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
   rocm_ops.impl("hi2v5_gate_sigmoid_mul_rdna2", torch::kCUDA,
                 &hi2v5_gate_sigmoid_mul_rdna2);
 
+  // HI2 v6.0 (u24_trellis) RDNA2 kernels (csrc/rocm/hi2_v6_rdna2.cu).
+  rocm_ops.def(
+      "hi2v6_dense_gemm_a8_rdna2(Tensor x_i8, Tensor x_sc, Tensor codes, "
+      "Tensor tile_off, Tensor tile_code_id, Tensor row_scale, "
+      "Tensor cb3_a, Tensor cb3_b, int uniform_cid, Tensor! out, "
+      "int out_col_off=0, bool apply_row_scale=True) -> ()");
+  rocm_ops.impl("hi2v6_dense_gemm_a8_rdna2", torch::kCUDA,
+                &hi2v6_dense_gemm_a8_rdna2);
+  rocm_ops.def(
+      "hi2v6_moe_gemm_a8_rdna2(Tensor x_i8, Tensor x_sc, int x_src_div, "
+      "Tensor flat_expert_ids, Tensor sorted_ids, Tensor expert_ids, "
+      "Tensor ntpp, Tensor codes, Tensor tile_off, Tensor tile_code_id, "
+      "Tensor row_scale, Tensor part_off, Tensor cb3_a, Tensor cb3_b, "
+      "int uniform_cid, int block_size_m, int num_experts, int num_parts, "
+      "int rows_per_part, int k, Tensor! out) -> ()");
+  rocm_ops.impl("hi2v6_moe_gemm_a8_rdna2", torch::kCUDA,
+                &hi2v6_moe_gemm_a8_rdna2);
+  rocm_ops.def(
+      "hi2v6_moe_prefill_a8_rdna2(Tensor x_i8, Tensor x_sc, int x_src_div, "
+      "Tensor sorted_ids, Tensor cta_info, Tensor codes, Tensor tile_off, "
+      "Tensor tile_code_id, Tensor row_scale, Tensor part_off, "
+      "Tensor cb3_a, Tensor cb3_b, int uniform_cid, int num_experts, "
+      "int num_parts, int rows_per_part, int k, Tensor! out) -> ()");
+  rocm_ops.impl("hi2v6_moe_prefill_a8_rdna2", torch::kCUDA,
+                &hi2v6_moe_prefill_a8_rdna2);
+  rocm_ops.def(
+      "hi2v6_moe_forward_a8_rdna2(Tensor x, Tensor flat_expert_ids, "
+      "Tensor topk_w, Tensor sorted_ids, Tensor expert_ids, Tensor ntpp, "
+      "Tensor cta_info, Tensor w13_codes, Tensor w13_tile_off, "
+      "Tensor w13_tile_code_id, Tensor w13_row_scale, Tensor w13_part_off, "
+      "Tensor w13_cb3_a, Tensor w13_cb3_b, int w13_uniform_cid, "
+      "Tensor w2_codes, Tensor w2_tile_off, Tensor w2_tile_code_id, "
+      "Tensor w2_row_scale, Tensor w2_part_off, Tensor w2_cb3_a, "
+      "Tensor w2_cb3_b, int w2_uniform_cid, int w13_col_off, "
+      "int w13_act_offset, int w2_col_off, int w2_act_offset, "
+      "int block_size_m, int num_experts, int inter_dim, int hidden_dim, "
+      "int k13, int k2, float gate_cap, float up_cap, int act_mode, "
+      "Tensor! act_i8, Tensor! act_sc, Tensor! inter_f16, Tensor! out) -> ()");
+  rocm_ops.impl("hi2v6_moe_forward_a8_rdna2", torch::kCUDA,
+                &hi2v6_moe_forward_a8_rdna2);
+
   // FITQ RDNA2 kernels (csrc/rocm/fitq_rdna2.cu).
   rocm_ops.def(
       "fitq_decode_tiles_rdna2(Tensor streams, int code_id, "
