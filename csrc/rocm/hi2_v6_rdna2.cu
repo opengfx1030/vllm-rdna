@@ -37,10 +37,8 @@
 namespace vllm {
 namespace hi2v6 {
 
-constexpr int kWave = 32;
 constexpr int kTileH = 16;
 constexpr int kTileW = 16;
-constexpr uint32_t kSeedCol = 0x12345678u;
 
 #if defined(__HIP__V6_RDNA2__) || !defined(__HIP_DEVICE_COMPILE__)
 
