@@ -299,18 +299,20 @@ __device__ __forceinline__ uint32_t decode_u24_step_fast(uint32_t x_win,
       return (((hi | 0x80808080u) - lo) ^ 0x80808080u);
     } else {
       constexpr uint32_t sym = (1u << FBITS) - 1u;
-      uint32_t hi_t = hi + fw * uint32_t(2 * DELTA) + 0x80808080u;
-      uint32_t lo_t = lo + uint32_t(DELTA * sym) * 0x01010101u;
-      return (hi_t - lo_t) ^ 0x80808080u;
+      constexpr uint32_t kBias =
+          0x80808080u - uint32_t(DELTA * sym) * 0x01010101u;
+      uint32_t t = hi + fw * uint32_t(2 * DELTA) + kBias;
+      return (t - lo) ^ 0x80808080u;
     }
   } else if constexpr (FAM == 1) {
     uint32_t b = __umul24(x_win, kU24K1[PHASE]);
     uint32_t pos = (a & 0x0F0F0F0Fu) + ((a >> 4) & 0x0F0F0F0Fu);
     uint32_t neg = (b & 0x0F0F0F0Fu) + ((b >> 4) & 0x0F0F0F0Fu);
     constexpr uint32_t sym = (FBITS > 0) ? ((1u << FBITS) - 1u) : 0u;
-    uint32_t hi_t = pos + fw * uint32_t(2 * DELTA) + 0x80808080u;
-    uint32_t lo_t = neg + uint32_t(DELTA * sym) * 0x01010101u;
-    return (hi_t - lo_t) ^ 0x80808080u;
+    constexpr uint32_t kBias =
+        0x80808080u - uint32_t(DELTA * sym) * 0x01010101u;
+    uint32_t t = pos + fw * uint32_t(2 * DELTA) + kBias;
+    return (t - neg) ^ 0x80808080u;
   } else if constexpr (FAM == 2) {
     uint32_t c = (a & 0x0F0F0F0Fu) + ((a >> 4) & 0x0F0F0F0Fu);
     uint32_t r = c + (fw << 2);
@@ -368,6 +370,38 @@ __device__ __forceinline__ uint32_t decode_u24_step_fast(uint32_t x_win,
               uint32_t(DELTA * bias_asym) * 0x01010101u) ^
              0x80808080u;
     }
+  }
+}
+
+template <int PHASE>
+__device__ __forceinline__ uint32_t decode_u24_cid9_step(uint32_t x_win,
+                                                         uint32_t fw) {
+  uint32_t a = __umul24(x_win, kU24K0[PHASE]);
+  uint32_t hi = (a >> 4) & 0x0F0F0F0Fu;
+  uint32_t lo = a & 0x0F0F0F0Fu;
+  uint32_t fw4;
+  if constexpr (PHASE == 0) {
+    fw4 = (fw << 2) & 0x0C0C0C0Cu;
+  } else if constexpr (PHASE == 1) {
+    fw4 = fw & 0x0C0C0C0Cu;
+  } else if constexpr (PHASE == 2) {
+    fw4 = (fw >> 2) & 0x0C0C0C0Cu;
+  } else {
+    fw4 = (fw >> 4) & 0x0C0C0C0Cu;
+  }
+  return ((hi + fw4 + 0x7A7A7A7Au) - lo) ^ 0x80808080u;
+}
+
+template <int CID, int PHASE>
+__device__ __forceinline__ uint32_t decode_ksc8_step(uint32_t x_win,
+                                                     uint32_t fw) {
+  if constexpr (CID == 9) {
+    return decode_u24_cid9_step<PHASE>(x_win, fw);
+  } else {
+    constexpr int FBITS = CodeCfg<CID>::FBITS;
+    uint32_t fstep = (FBITS == 2) ? ((fw >> (2 * PHASE)) & 0x03030303u) : fw;
+    return decode_u24_step_fast<CodeCfg<CID>::FAM, FBITS, CodeCfg<CID>::DELTA,
+                                CodeCfg<CID>::CBPCT, PHASE>(x_win, fstep);
   }
 }
 
@@ -584,16 +618,16 @@ __device__ __forceinline__ void dot_tile_soa(const uint32_t* __restrict__ codes,
     }
   } else if constexpr (KSC == 8) {
     constexpr int WC = 16;
-    uint32_t tail = load_soa_w<NWORDS>(codes, rt, kt, n_kt, 15) & 0xFFFFu;
+    uint32_t prev = load_soa_w<NWORDS>(codes, rt, kt, n_kt, 15);
     if constexpr (FBITS == 0) {
   #pragma unroll 4
       for (int r = 0; r < 16; ++r) {
         uint32_t cw = load_soa_w<NWORDS>(codes, rt, kt, n_kt, r);
-        uint32_t s0 = (tail << 8) | (cw >> 24);
-        uint32_t s1 = ((tail & 0xFFu) << 16) | (cw >> 16);
-        uint32_t s2 = (cw >> 8) & 0xFFFFFFu;
-        uint32_t s3 = cw & 0xFFFFFFu;
-        tail = cw & 0xFFFFu;
+        uint32_t s0 = (prev << 8) | (cw >> 24);
+        uint32_t s1 = (prev << 16) | (cw >> 16);
+        uint32_t s2 = cw >> 8;
+        uint32_t s3 = cw;
+        prev = cw;
         acc[r] =
             sdot4_acc(decode_u24_step_fast<FAM, FBITS, DELTA, CBPCT, 0>(s0, 0u),
                       x0, acc[r]);
@@ -613,16 +647,15 @@ __device__ __forceinline__ void dot_tile_soa(const uint32_t* __restrict__ codes,
         uint32_t c0 = load_soa_w<NWORDS>(codes, rt, kt, n_kt, 2 * g + 0);
         uint32_t c1 = load_soa_w<NWORDS>(codes, rt, kt, n_kt, 2 * g + 1);
         uint32_t f = load_soa_w<NWORDS>(codes, rt, kt, n_kt, WC + g);
-        uint32_t s0 = (tail << 8) | (c0 >> 24);
-        uint32_t s1 = ((tail & 0xFFu) << 16) | (c0 >> 16);
-        uint32_t s2 = (c0 >> 8) & 0xFFFFFFu;
-        uint32_t s3 = c0 & 0xFFFFFFu;
-        uint32_t tail1 = c0 & 0xFFFFu;
-        uint32_t s4 = (tail1 << 8) | (c1 >> 24);
-        uint32_t s5 = ((tail1 & 0xFFu) << 16) | (c1 >> 16);
-        uint32_t s6 = (c1 >> 8) & 0xFFFFFFu;
-        uint32_t s7 = c1 & 0xFFFFFFu;
-        tail = c1 & 0xFFFFu;
+        uint32_t s0 = (prev << 8) | (c0 >> 24);
+        uint32_t s1 = (prev << 16) | (c0 >> 16);
+        uint32_t s2 = c0 >> 8;
+        uint32_t s3 = c0;
+        uint32_t s4 = (c0 << 8) | (c1 >> 24);
+        uint32_t s5 = (c0 << 16) | (c1 >> 16);
+        uint32_t s6 = c1 >> 8;
+        uint32_t s7 = c1;
+        prev = c1;
         int r0 = 2 * g, r1 = 2 * g + 1;
         acc[r0] = sdot4_acc(decode_u24_step_fast<FAM, FBITS, DELTA, CBPCT, 0>(
                                 s0, (f >> 0) & 0x01010101u),
@@ -654,23 +687,15 @@ __device__ __forceinline__ void dot_tile_soa(const uint32_t* __restrict__ codes,
       for (int r = 0; r < 16; ++r) {
         uint32_t cw = load_soa_w<NWORDS>(codes, rt, kt, n_kt, r);
         uint32_t fw = load_soa_w<NWORDS>(codes, rt, kt, n_kt, WC + r);
-        uint32_t s0 = (tail << 8) | (cw >> 24);
-        uint32_t s1 = ((tail & 0xFFu) << 16) | (cw >> 16);
-        uint32_t s2 = (cw >> 8) & 0xFFFFFFu;
-        uint32_t s3 = cw & 0xFFFFFFu;
-        tail = cw & 0xFFFFu;
-        acc[r] = sdot4_acc(decode_u24_step_fast<FAM, FBITS, DELTA, CBPCT, 0>(
-                               s0, (fw >> 0) & 0x03030303u),
-                           x0, acc[r]);
-        acc[r] = sdot4_acc(decode_u24_step_fast<FAM, FBITS, DELTA, CBPCT, 1>(
-                               s1, (fw >> 2) & 0x03030303u),
-                           x1, acc[r]);
-        acc[r] = sdot4_acc(decode_u24_step_fast<FAM, FBITS, DELTA, CBPCT, 2>(
-                               s2, (fw >> 4) & 0x03030303u),
-                           x2, acc[r]);
-        acc[r] = sdot4_acc(decode_u24_step_fast<FAM, FBITS, DELTA, CBPCT, 3>(
-                               s3, (fw >> 6) & 0x03030303u),
-                           x3, acc[r]);
+        uint32_t s0 = (prev << 8) | (cw >> 24);
+        uint32_t s1 = (prev << 16) | (cw >> 16);
+        uint32_t s2 = cw >> 8;
+        uint32_t s3 = cw;
+        prev = cw;
+        acc[r] = sdot4_acc(decode_ksc8_step<CID, 0>(s0, fw), x0, acc[r]);
+        acc[r] = sdot4_acc(decode_ksc8_step<CID, 1>(s1, fw), x1, acc[r]);
+        acc[r] = sdot4_acc(decode_ksc8_step<CID, 2>(s2, fw), x2, acc[r]);
+        acc[r] = sdot4_acc(decode_ksc8_step<CID, 3>(s3, fw), x3, acc[r]);
       }
     } else if constexpr (FBITS == 3) {
   #pragma unroll 2
@@ -904,16 +929,16 @@ __device__ __forceinline__ void decode_tile_soa_to_lds(
     }
   } else if constexpr (KSC == 8) {
     constexpr int WC = 16;
-    uint32_t tail = load_soa_w<NWORDS>(codes, rt, kt, n_kt, 15) & 0xFFFFu;
+    uint32_t prev = load_soa_w<NWORDS>(codes, rt, kt, n_kt, 15);
     if constexpr (FBITS == 0) {
   #pragma unroll 4
       for (int r = 0; r < 16; ++r) {
         uint32_t cw = load_soa_w<NWORDS>(codes, rt, kt, n_kt, r);
-        uint32_t s0 = (tail << 8) | (cw >> 24);
-        uint32_t s1 = ((tail & 0xFFu) << 16) | (cw >> 16);
-        uint32_t s2 = (cw >> 8) & 0xFFFFFFu;
-        uint32_t s3 = cw & 0xFFFFFFu;
-        tail = cw & 0xFFFFu;
+        uint32_t s0 = (prev << 8) | (cw >> 24);
+        uint32_t s1 = (prev << 16) | (cw >> 16);
+        uint32_t s2 = cw >> 8;
+        uint32_t s3 = cw;
+        prev = cw;
         uint32_t* dst = lds_tile_ptr + r * LDS_STRIDE;
         dst[0] = decode_u24_step_fast<FAM, FBITS, DELTA, CBPCT, 0>(s0, 0u);
         dst[1] = decode_u24_step_fast<FAM, FBITS, DELTA, CBPCT, 1>(s1, 0u);
@@ -926,16 +951,15 @@ __device__ __forceinline__ void decode_tile_soa_to_lds(
         uint32_t c0 = load_soa_w<NWORDS>(codes, rt, kt, n_kt, 2 * g + 0);
         uint32_t c1 = load_soa_w<NWORDS>(codes, rt, kt, n_kt, 2 * g + 1);
         uint32_t f = load_soa_w<NWORDS>(codes, rt, kt, n_kt, WC + g);
-        uint32_t s0 = (tail << 8) | (c0 >> 24);
-        uint32_t s1 = ((tail & 0xFFu) << 16) | (c0 >> 16);
-        uint32_t s2 = (c0 >> 8) & 0xFFFFFFu;
-        uint32_t s3 = c0 & 0xFFFFFFu;
-        uint32_t tail1 = c0 & 0xFFFFu;
-        uint32_t s4 = (tail1 << 8) | (c1 >> 24);
-        uint32_t s5 = ((tail1 & 0xFFu) << 16) | (c1 >> 16);
-        uint32_t s6 = (c1 >> 8) & 0xFFFFFFu;
-        uint32_t s7 = c1 & 0xFFFFFFu;
-        tail = c1 & 0xFFFFu;
+        uint32_t s0 = (prev << 8) | (c0 >> 24);
+        uint32_t s1 = (prev << 16) | (c0 >> 16);
+        uint32_t s2 = c0 >> 8;
+        uint32_t s3 = c0;
+        uint32_t s4 = (c0 << 8) | (c1 >> 24);
+        uint32_t s5 = (c0 << 16) | (c1 >> 16);
+        uint32_t s6 = c1 >> 8;
+        uint32_t s7 = c1;
+        prev = c1;
         uint32_t* d0 = lds_tile_ptr + (2 * g) * LDS_STRIDE;
         uint32_t* d1 = lds_tile_ptr + (2 * g + 1) * LDS_STRIDE;
         d0[0] = decode_u24_step_fast<FAM, FBITS, DELTA, CBPCT, 0>(
@@ -960,20 +984,16 @@ __device__ __forceinline__ void decode_tile_soa_to_lds(
       for (int r = 0; r < 16; ++r) {
         uint32_t cw = load_soa_w<NWORDS>(codes, rt, kt, n_kt, r);
         uint32_t fw = load_soa_w<NWORDS>(codes, rt, kt, n_kt, WC + r);
-        uint32_t s0 = (tail << 8) | (cw >> 24);
-        uint32_t s1 = ((tail & 0xFFu) << 16) | (cw >> 16);
-        uint32_t s2 = (cw >> 8) & 0xFFFFFFu;
-        uint32_t s3 = cw & 0xFFFFFFu;
-        tail = cw & 0xFFFFu;
+        uint32_t s0 = (prev << 8) | (cw >> 24);
+        uint32_t s1 = (prev << 16) | (cw >> 16);
+        uint32_t s2 = cw >> 8;
+        uint32_t s3 = cw;
+        prev = cw;
         uint32_t* dst = lds_tile_ptr + r * LDS_STRIDE;
-        dst[0] = decode_u24_step_fast<FAM, FBITS, DELTA, CBPCT, 0>(
-            s0, (fw >> 0) & 0x03030303u);
-        dst[1] = decode_u24_step_fast<FAM, FBITS, DELTA, CBPCT, 1>(
-            s1, (fw >> 2) & 0x03030303u);
-        dst[2] = decode_u24_step_fast<FAM, FBITS, DELTA, CBPCT, 2>(
-            s2, (fw >> 4) & 0x03030303u);
-        dst[3] = decode_u24_step_fast<FAM, FBITS, DELTA, CBPCT, 3>(
-            s3, (fw >> 6) & 0x03030303u);
+        dst[0] = decode_ksc8_step<CID, 0>(s0, fw);
+        dst[1] = decode_ksc8_step<CID, 1>(s1, fw);
+        dst[2] = decode_ksc8_step<CID, 2>(s2, fw);
+        dst[3] = decode_ksc8_step<CID, 3>(s3, fw);
       }
     } else if constexpr (FBITS == 3) {
   #pragma unroll 2
@@ -2050,6 +2070,442 @@ __global__ void __launch_bounds__(64, 4) hi2v6_moe_grouped_decode_kernel(
   }
 }
 
+// ---------------------------------------------------------------------------
+// 1b. Row-Streaming Single-Pass Decode Kernel (zero acc[16], 0/1 sync)
+// ---------------------------------------------------------------------------
+// Supports KSC == 8, FBITS <= 2, n_kt <= 128 (K <= 2048).
+template <int CID, int THREADS, int RT_PER_CTA, bool USE_MOE_DIRECT>
+__global__ void __launch_bounds__(THREADS, 8) hi2v6_decode_stream_soa_kernel(
+    const int8_t* __restrict__ x_i8, const float* __restrict__ x_sc,
+    const int x_src_div, const int32_t* __restrict__ eids_flat,
+    const uint32_t* __restrict__ codes, const float* __restrict__ row_scale,
+    __half* __restrict__ out, const int M_or_pairs, const int n_rt,
+    const int n_kt, const int k, const int out_stride, const int out_col_off,
+    const int num_experts, const int num_parts, const int rows_per_part,
+    const bool apply_row_scale) {
+  constexpr int NWORDS = CodeCfg<CID>::NWORDS;
+  constexpr int FBITS = CodeCfg<CID>::FBITS;
+  [[maybe_unused]] constexpr int FAM = CodeCfg<CID>::FAM;
+  [[maybe_unused]] constexpr int DELTA = CodeCfg<CID>::DELTA;
+  [[maybe_unused]] constexpr int CBPCT = CodeCfg<CID>::CBPCT;
+  [[maybe_unused]] constexpr int WC = 16;
+  constexpr int kWaves = THREADS / 32;
+  constexpr int kGroupThreads = THREADS / RT_PER_CTA;
+
+  __shared__ int32_t
+      smem_red[(RT_PER_CTA == 1) ? 16 : 1][(RT_PER_CTA == 1) ? kWaves : 1];
+
+  const int tid = threadIdx.x;
+  const int g_idx = static_cast<int>(blockIdx.x);
+  const int m = static_cast<int>(blockIdx.y);
+  const int part = USE_MOE_DIRECT ? static_cast<int>(blockIdx.z) : 0;
+  if (m >= M_or_pairs) return;
+
+  const int rt_local = (RT_PER_CTA == 1) ? 0 : (tid / kGroupThreads);
+  const int ktid = (RT_PER_CTA == 1) ? tid : (tid & (kGroupThreads - 1));
+  const int rt = g_idx * RT_PER_CTA + rt_local;
+
+  int slice_idx = 0;
+  int part_row_base = 0;
+  int out_part_off = out_col_off;
+  int xid = m;
+
+  if constexpr (USE_MOE_DIRECT) {
+    const int e = eids_flat[m];
+    out_part_off = part * rows_per_part;
+    if (e < 0 || e >= num_experts) {
+      if (rt < n_rt && ktid < 16) {
+        out[static_cast<int64_t>(m) * out_stride + out_part_off + rt * 16 +
+            ktid] = __float2half(0.0f);
+      }
+      return;
+    }
+    slice_idx = e * num_parts + part;
+    part_row_base = slice_idx * rows_per_part;
+    xid = m / x_src_div;
+  }
+
+  if constexpr (RT_PER_CTA > 1) {
+    if (rt >= n_rt) return;
+  } else {
+    if (g_idx >= n_rt) return;
+  }
+
+  const bool active_k = (ktid < n_kt);
+  const uint4 xv = active_k
+                       ? *reinterpret_cast<const uint4*>(
+                             x_i8 + static_cast<int64_t>(xid) * k + ktid * 16)
+                       : make_uint4(0u, 0u, 0u, 0u);
+  const uint32_t* slice_codes =
+      codes + static_cast<size_t>(slice_idx) * n_rt * NWORDS * n_kt;
+
+  int32_t my_val = 0;
+  [[maybe_unused]] const int wave = tid >> 5;
+  [[maybe_unused]] const int lane = tid & 31;
+
+  auto reduce_row = [&](int r, uint32_t q0, uint32_t q1, uint32_t q2,
+                        uint32_t q3) {
+    int32_t v = 0;
+    if (active_k) {
+      v = sdot4_acc(q0, xv.x, v);
+      v = sdot4_acc(q1, xv.y, v);
+      v = sdot4_acc(q2, xv.z, v);
+      v = sdot4_acc(q3, xv.w, v);
+    }
+    if constexpr (RT_PER_CTA == 4) {
+  #pragma unroll
+      for (int off = 8; off > 0; off >>= 1) v += __shfl_xor(v, off, 16);
+      if (ktid == r) my_val = v;
+    } else if constexpr (RT_PER_CTA == 2) {
+  #pragma unroll
+      for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off, 32);
+      if (ktid == r) my_val = v;
+    } else {
+  #pragma unroll
+      for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off, 32);
+      if (lane == 0) smem_red[r][wave] = v;
+    }
+  };
+
+  uint32_t prev =
+      active_k ? load_soa_w<NWORDS>(slice_codes, rt, ktid, n_kt, 15) : 0u;
+  if constexpr (FBITS == 1) {
+    uint32_t c0_cur =
+        active_k ? load_soa_w<NWORDS>(slice_codes, rt, ktid, n_kt, 0) : 0u;
+    uint32_t c1_cur =
+        active_k ? load_soa_w<NWORDS>(slice_codes, rt, ktid, n_kt, 1) : 0u;
+    uint32_t f_cur =
+        active_k ? load_soa_w<NWORDS>(slice_codes, rt, ktid, n_kt, WC) : 0u;
+  #pragma unroll 4
+    for (int g = 0; g < 8; ++g) {
+      uint32_t c0_next = 0u, c1_next = 0u, f_next = 0u;
+      if (g < 7 && active_k) {
+        c0_next = load_soa_w<NWORDS>(slice_codes, rt, ktid, n_kt, 2 * (g + 1));
+        c1_next =
+            load_soa_w<NWORDS>(slice_codes, rt, ktid, n_kt, 2 * (g + 1) + 1);
+        f_next = load_soa_w<NWORDS>(slice_codes, rt, ktid, n_kt, WC + g + 1);
+      }
+      uint32_t q0 = decode_u24_step_fast<FAM, FBITS, DELTA, CBPCT, 0>(
+          (prev << 8) | (c0_cur >> 24), (f_cur >> 0) & 0x01010101u);
+      uint32_t q1 = decode_u24_step_fast<FAM, FBITS, DELTA, CBPCT, 1>(
+          (prev << 16) | (c0_cur >> 16), (f_cur >> 1) & 0x01010101u);
+      uint32_t q2 = decode_u24_step_fast<FAM, FBITS, DELTA, CBPCT, 2>(
+          c0_cur >> 8, (f_cur >> 2) & 0x01010101u);
+      uint32_t q3 = decode_u24_step_fast<FAM, FBITS, DELTA, CBPCT, 3>(
+          c0_cur, (f_cur >> 3) & 0x01010101u);
+      uint32_t q4 = decode_u24_step_fast<FAM, FBITS, DELTA, CBPCT, 0>(
+          (c0_cur << 8) | (c1_cur >> 24), (f_cur >> 4) & 0x01010101u);
+      uint32_t q5 = decode_u24_step_fast<FAM, FBITS, DELTA, CBPCT, 1>(
+          (c0_cur << 16) | (c1_cur >> 16), (f_cur >> 5) & 0x01010101u);
+      uint32_t q6 = decode_u24_step_fast<FAM, FBITS, DELTA, CBPCT, 2>(
+          c1_cur >> 8, (f_cur >> 6) & 0x01010101u);
+      uint32_t q7 = decode_u24_step_fast<FAM, FBITS, DELTA, CBPCT, 3>(
+          c1_cur, (f_cur >> 7) & 0x01010101u);
+      prev = c1_cur;
+      c0_cur = c0_next;
+      c1_cur = c1_next;
+      f_cur = f_next;
+      reduce_row(2 * g + 0, q0, q1, q2, q3);
+      reduce_row(2 * g + 1, q4, q5, q6, q7);
+    }
+  } else {
+    uint32_t cw_cur =
+        active_k ? load_soa_w<NWORDS>(slice_codes, rt, ktid, n_kt, 0) : 0u;
+    uint32_t fw_cur = (FBITS == 2 && active_k)
+                          ? load_soa_w<NWORDS>(slice_codes, rt, ktid, n_kt, WC)
+                          : 0u;
+  #pragma unroll 4
+    for (int r = 0; r < 16; ++r) {
+      uint32_t cw_next = 0u, fw_next = 0u;
+      if (r < 15 && active_k) {
+        cw_next = load_soa_w<NWORDS>(slice_codes, rt, ktid, n_kt, r + 1);
+        if constexpr (FBITS == 2) {
+          fw_next = load_soa_w<NWORDS>(slice_codes, rt, ktid, n_kt, WC + r + 1);
+        }
+      }
+      uint32_t q0 =
+          decode_ksc8_step<CID, 0>((prev << 8) | (cw_cur >> 24), fw_cur);
+      uint32_t q1 =
+          decode_ksc8_step<CID, 1>((prev << 16) | (cw_cur >> 16), fw_cur);
+      uint32_t q2 = decode_ksc8_step<CID, 2>(cw_cur >> 8, fw_cur);
+      uint32_t q3 = decode_ksc8_step<CID, 3>(cw_cur, fw_cur);
+      prev = cw_cur;
+      cw_cur = cw_next;
+      fw_cur = fw_next;
+      reduce_row(r, q0, q1, q2, q3);
+    }
+  }
+
+  if constexpr (RT_PER_CTA >= 2) {
+    if (ktid < 16) {
+      const int row = rt * 16 + ktid;
+      const float xs = x_sc[xid];
+      const float rs = apply_row_scale ? row_scale[part_row_base + row] : 1.0f;
+      out[static_cast<int64_t>(m) * out_stride + out_part_off + row] =
+          __float2half_rn(static_cast<float>(my_val) * (xs * rs));
+    }
+  } else {
+    __syncthreads();
+    if (tid < 16) {
+      int32_t sum = 0;
+  #pragma unroll
+      for (int w = 0; w < kWaves; ++w) sum += smem_red[tid][w];
+      const int row = rt * 16 + tid;
+      const float xs = x_sc[xid];
+      const float rs = apply_row_scale ? row_scale[part_row_base + row] : 1.0f;
+      out[static_cast<int64_t>(m) * out_stride + out_part_off + row] =
+          __float2half_rn(static_cast<float>(sum) * (xs * rs));
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 1c. Row-Streaming Zero-lds_w Small-M MoE Prefill & Grouped Kernel (BM <= 8)
+// ---------------------------------------------------------------------------
+template <int CID, int THREADS, int RT_PER_CTA, bool USE_CTA_INFO>
+__global__ void __launch_bounds__(THREADS, 4) hi2v6_moe_stream_bm8_soa_kernel(
+    const int8_t* __restrict__ x_i8, const float* __restrict__ x_sc,
+    const int x_src_div, const int32_t* __restrict__ sorted_ids,
+    const int32_t* __restrict__ expert_ids, const int32_t* __restrict__ ntpp,
+    const int4* __restrict__ cta_info, const uint32_t* __restrict__ codes,
+    const float* __restrict__ row_scale, __half* __restrict__ out,
+    const int block_size_m, const int pairs, const int num_experts,
+    const int num_parts, const int rows_per_part, const int n_rt,
+    const int n_kt, const int k) {
+  constexpr int NWORDS = CodeCfg<CID>::NWORDS;
+  constexpr int FBITS = CodeCfg<CID>::FBITS;
+  [[maybe_unused]] constexpr int FAM = CodeCfg<CID>::FAM;
+  [[maybe_unused]] constexpr int DELTA = CodeCfg<CID>::DELTA;
+  [[maybe_unused]] constexpr int CBPCT = CodeCfg<CID>::CBPCT;
+  [[maybe_unused]] constexpr int WC = 16;
+  constexpr int kWaves = THREADS / 32;
+  constexpr int kGroupThreads = THREADS / RT_PER_CTA;
+
+  __shared__ int sh_id[8];
+  __shared__ int sh_xrow[8];
+  __shared__ float sh_xsc[8];
+  __shared__ int32_t
+      smem_red[(RT_PER_CTA == 1) ? 16 : 1][(RT_PER_CTA == 1) ? kWaves : 1]
+              [(RT_PER_CTA == 1) ? 8 : 1];
+
+  const int bid = static_cast<int>(blockIdx.x);
+  const int g_idx = static_cast<int>(blockIdx.y);
+  const int part = static_cast<int>(blockIdx.z);
+  if (g_idx * RT_PER_CTA >= n_rt) return;
+
+  int e = -1;
+  int total_count = 0;
+  int base_off = 0;
+  if constexpr (USE_CTA_INFO) {
+    const int4 ci = cta_info[bid];
+    e = ci.x;
+    total_count = ci.z;
+    base_off = ci.y;
+    if (total_count <= 0 || e < 0 || e >= num_experts) return;
+  } else {
+    if (bid * block_size_m >= ntpp[0]) return;
+    e = expert_ids[bid];
+    total_count = block_size_m;
+    base_off = bid * block_size_m;
+  }
+
+  const int tid = threadIdx.x;
+  const int rt_local = (RT_PER_CTA == 1) ? 0 : (tid / kGroupThreads);
+  const int ktid = (RT_PER_CTA == 1) ? tid : (tid & (kGroupThreads - 1));
+  const int rt = g_idx * RT_PER_CTA + rt_local;
+  const int out_stride = num_parts * rows_per_part;
+  const int out_part_off = part * rows_per_part;
+
+  if constexpr (!USE_CTA_INFO) {
+    if (e < 0 || e >= num_experts) {
+      if (rt < n_rt && ktid < 16) {
+        for (int m = 0; m < block_size_m; ++m) {
+          const int pid = sorted_ids[base_off + m];
+          if (pid >= 0 && pid < pairs) {
+            out[static_cast<int64_t>(pid) * out_stride + out_part_off +
+                rt * 16 + ktid] = __float2half(0.0f);
+          }
+        }
+      }
+      return;
+    }
+  }
+
+  const int slice_idx = e * num_parts + part;
+  const int part_row_base = slice_idx * rows_per_part;
+  const uint32_t* slice_codes =
+      codes + static_cast<size_t>(slice_idx) * n_rt * NWORDS * n_kt;
+  const bool valid_rt = (rt < n_rt);
+  const bool active_k = (ktid < n_kt);
+  const bool active_w = valid_rt && active_k;
+  [[maybe_unused]] const int wave = tid >> 5;
+  [[maybe_unused]] const int lane = tid & 31;
+
+  for (int m_base = 0; m_base < total_count; m_base += 8) {
+    const int rem = total_count - m_base;
+    const int m_cnt = (rem < 8) ? rem : 8;
+    if (tid < 8) {
+      const int pid = (tid < m_cnt) ? sorted_ids[base_off + m_base + tid] : -1;
+      const bool ok = (pid >= 0 && pid < pairs);
+      const int xrow = ok ? (pid / x_src_div) : -1;
+      sh_id[tid] = ok ? pid : -1;
+      sh_xrow[tid] = xrow;
+      sh_xsc[tid] = ok ? x_sc[xrow] : 0.0f;
+    }
+    __syncthreads();
+
+    uint4 xv[8];
+  #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+      const int xrow = (m < m_cnt) ? sh_xrow[m] : -1;
+      if (active_k && xrow >= 0) {
+        xv[m] = *reinterpret_cast<const uint4*>(
+            x_i8 + static_cast<int64_t>(xrow) * k + ktid * 16);
+      } else {
+        xv[m] = make_uint4(0u, 0u, 0u, 0u);
+      }
+    }
+
+    int32_t out_row[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    auto dot_reduce_row = [&](int r, uint32_t q0, uint32_t q1, uint32_t q2,
+                              uint32_t q3) {
+  #pragma unroll
+      for (int m = 0; m < 8; ++m) {
+        int32_t v = 0;
+        if (m < m_cnt && active_w && sh_id[m] >= 0) {
+          v = sdot4_acc(q0, xv[m].x, v);
+          v = sdot4_acc(q1, xv[m].y, v);
+          v = sdot4_acc(q2, xv[m].z, v);
+          v = sdot4_acc(q3, xv[m].w, v);
+        }
+        if constexpr (RT_PER_CTA == 4) {
+  #pragma unroll
+          for (int off = 8; off > 0; off >>= 1) v += __shfl_xor(v, off, 16);
+          if (ktid == r) out_row[m] = v;
+        } else if constexpr (RT_PER_CTA == 2) {
+  #pragma unroll
+          for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off, 32);
+          if (ktid == r) out_row[m] = v;
+        } else {
+  #pragma unroll
+          for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off, 32);
+          if (lane == 0) smem_red[r][wave][m] = v;
+        }
+      }
+    };
+
+    uint32_t prev =
+        active_w ? load_soa_w<NWORDS>(slice_codes, rt, ktid, n_kt, 15) : 0u;
+    if constexpr (FBITS == 1) {
+      uint32_t c0_cur =
+          active_w ? load_soa_w<NWORDS>(slice_codes, rt, ktid, n_kt, 0) : 0u;
+      uint32_t c1_cur =
+          active_w ? load_soa_w<NWORDS>(slice_codes, rt, ktid, n_kt, 1) : 0u;
+      uint32_t f_cur =
+          active_w ? load_soa_w<NWORDS>(slice_codes, rt, ktid, n_kt, WC) : 0u;
+  #pragma unroll 4
+      for (int g = 0; g < 8; ++g) {
+        uint32_t c0_next = 0u, c1_next = 0u, f_next = 0u;
+        if (g < 7 && active_w) {
+          c0_next =
+              load_soa_w<NWORDS>(slice_codes, rt, ktid, n_kt, 2 * (g + 1));
+          c1_next =
+              load_soa_w<NWORDS>(slice_codes, rt, ktid, n_kt, 2 * (g + 1) + 1);
+          f_next = load_soa_w<NWORDS>(slice_codes, rt, ktid, n_kt, WC + g + 1);
+        }
+        uint32_t q0 = decode_u24_step_fast<FAM, FBITS, DELTA, CBPCT, 0>(
+            (prev << 8) | (c0_cur >> 24), (f_cur >> 0) & 0x01010101u);
+        uint32_t q1 = decode_u24_step_fast<FAM, FBITS, DELTA, CBPCT, 1>(
+            (prev << 16) | (c0_cur >> 16), (f_cur >> 1) & 0x01010101u);
+        uint32_t q2 = decode_u24_step_fast<FAM, FBITS, DELTA, CBPCT, 2>(
+            c0_cur >> 8, (f_cur >> 2) & 0x01010101u);
+        uint32_t q3 = decode_u24_step_fast<FAM, FBITS, DELTA, CBPCT, 3>(
+            c0_cur, (f_cur >> 3) & 0x01010101u);
+        uint32_t q4 = decode_u24_step_fast<FAM, FBITS, DELTA, CBPCT, 0>(
+            (c0_cur << 8) | (c1_cur >> 24), (f_cur >> 4) & 0x01010101u);
+        uint32_t q5 = decode_u24_step_fast<FAM, FBITS, DELTA, CBPCT, 1>(
+            (c0_cur << 16) | (c1_cur >> 16), (f_cur >> 5) & 0x01010101u);
+        uint32_t q6 = decode_u24_step_fast<FAM, FBITS, DELTA, CBPCT, 2>(
+            c1_cur >> 8, (f_cur >> 6) & 0x01010101u);
+        uint32_t q7 = decode_u24_step_fast<FAM, FBITS, DELTA, CBPCT, 3>(
+            c1_cur, (f_cur >> 7) & 0x01010101u);
+        prev = c1_cur;
+        c0_cur = c0_next;
+        c1_cur = c1_next;
+        f_cur = f_next;
+        dot_reduce_row(2 * g + 0, q0, q1, q2, q3);
+        dot_reduce_row(2 * g + 1, q4, q5, q6, q7);
+      }
+    } else {
+      uint32_t cw_cur =
+          active_w ? load_soa_w<NWORDS>(slice_codes, rt, ktid, n_kt, 0) : 0u;
+      uint32_t fw_cur =
+          (FBITS == 2 && active_w)
+              ? load_soa_w<NWORDS>(slice_codes, rt, ktid, n_kt, WC)
+              : 0u;
+  #pragma unroll 4
+      for (int r = 0; r < 16; ++r) {
+        uint32_t cw_next = 0u, fw_next = 0u;
+        if (r < 15 && active_w) {
+          cw_next = load_soa_w<NWORDS>(slice_codes, rt, ktid, n_kt, r + 1);
+          if constexpr (FBITS == 2) {
+            fw_next =
+                load_soa_w<NWORDS>(slice_codes, rt, ktid, n_kt, WC + r + 1);
+          }
+        }
+        uint32_t q0 =
+            decode_ksc8_step<CID, 0>((prev << 8) | (cw_cur >> 24), fw_cur);
+        uint32_t q1 =
+            decode_ksc8_step<CID, 1>((prev << 16) | (cw_cur >> 16), fw_cur);
+        uint32_t q2 = decode_ksc8_step<CID, 2>(cw_cur >> 8, fw_cur);
+        uint32_t q3 = decode_ksc8_step<CID, 3>(cw_cur, fw_cur);
+        prev = cw_cur;
+        cw_cur = cw_next;
+        fw_cur = fw_next;
+        dot_reduce_row(r, q0, q1, q2, q3);
+      }
+    }
+
+    if constexpr (RT_PER_CTA >= 2) {
+      if (valid_rt && ktid < 16) {
+        const int row = rt * 16 + ktid;
+        const float rs = row_scale[part_row_base + row];
+  #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+          if (m < m_cnt) {
+            const int pid = sh_id[m];
+            if (pid >= 0) {
+              out[static_cast<int64_t>(pid) * out_stride + out_part_off + row] =
+                  __float2half_rn(static_cast<float>(out_row[m]) *
+                                  (sh_xsc[m] * rs));
+            }
+          }
+        }
+      }
+    } else {
+      __syncthreads();
+      for (int idx = tid; idx < 128; idx += THREADS) {
+        const int r = idx & 15;
+        const int m = idx >> 4;
+        if (m < m_cnt) {
+          const int pid = sh_id[m];
+          if (pid >= 0) {
+            int32_t sum = 0;
+  #pragma unroll
+            for (int w = 0; w < kWaves; ++w) sum += smem_red[r][w][m];
+            const int row = rt * 16 + r;
+            const float rs = row_scale[part_row_base + row];
+            out[static_cast<int64_t>(pid) * out_stride + out_part_off + row] =
+                __float2half_rn(static_cast<float>(sum) * (sh_xsc[m] * rs));
+          }
+        }
+      }
+    }
+    if (m_base + 8 < total_count) __syncthreads();
+  }
+}
+
 __global__ void __launch_bounds__(32)
     hi2v6_moe_reduce_vec8_kernel(const __half* __restrict__ rows,
                                  const float* __restrict__ topk_w,
@@ -2137,6 +2593,19 @@ __global__ void hi2v6_decode_soa_kernel(const int8_t*, const float*, const int,
                                         const int, const int, const int,
                                         const int, const int, const bool) {}
 
+template <int CID, int THREADS, int RT_PER_CTA, bool USE_MOE_DIRECT>
+__global__ void hi2v6_decode_stream_soa_kernel(
+    const int8_t*, const float*, const int, const int32_t*, const uint32_t*,
+    const float*, __half*, const int, const int, const int, const int,
+    const int, const int, const int, const int, const int, const bool) {}
+
+template <int CID, int THREADS, int RT_PER_CTA, bool USE_CTA_INFO>
+__global__ void hi2v6_moe_stream_bm8_soa_kernel(
+    const int8_t*, const float*, const int, const int32_t*, const int32_t*,
+    const int32_t*, const int4*, const uint32_t*, const float*, __half*,
+    const int, const int, const int, const int, const int, const int, const int,
+    const int) {}
+
 template <bool USE_MOE_DIRECT>
 __global__ void hi2v6_decode_generic_kernel(
     const int8_t*, const float*, const int, const int32_t*, const uint32_t*,
@@ -2181,6 +2650,122 @@ __global__ void hi2v6_moe_reduce_scalar_kernel(const __half*, const float*,
 #endif  // __HIP__V6_RDNA2__ || !__HIP_DEVICE_COMPILE__
 
 namespace {
+
+inline bool can_use_stream_ksc8(int cid, bool has_cb3_a, bool has_cb3_b) {
+  if (has_cb3_a || has_cb3_b) return false;
+  switch (cid) {
+    case 1:
+    case 6:
+    case 7:
+    case 9:
+    case 13:
+    case 14:
+    case 16:
+    case 19:
+      return true;
+    default:
+      return false;
+  }
+}
+
+template <bool USE_MOE_DIRECT>
+bool dispatch_decode_stream_soa_fast(
+    int cid, hipStream_t stream, const int8_t* x_p, const float* xsc_p,
+    int x_src_div, const int32_t* eids_p, const uint32_t* c_p,
+    const float* rs_p, __half* o_p, int m_or_pairs, int n_rt, int n_kt, int k,
+    int out_stride, int out_col_off, int num_experts, int num_parts,
+    int rows_per_part, bool apply_row_scale) {
+  auto launch_cfg = [&]<int C>() -> bool {
+#define HI2V6_STREAM_DEC(TH, RT)                                             \
+  do {                                                                       \
+    dim3 grid(static_cast<unsigned>((n_rt + (RT) - 1) / (RT)),               \
+              static_cast<unsigned>(m_or_pairs),                             \
+              USE_MOE_DIRECT ? static_cast<unsigned>(num_parts) : 1u);       \
+    hi2v6_decode_stream_soa_kernel<C, TH, RT, USE_MOE_DIRECT>                \
+        <<<grid, dim3(TH), 0, stream>>>(                                     \
+            x_p, xsc_p, x_src_div, eids_p, c_p, rs_p, o_p, m_or_pairs, n_rt, \
+            n_kt, k, out_stride, out_col_off, num_experts, num_parts,        \
+            rows_per_part, apply_row_scale);                                 \
+    return true;                                                             \
+  } while (0)
+    if (n_kt <= 16) HI2V6_STREAM_DEC(64, 4);
+    if (n_kt <= 32) HI2V6_STREAM_DEC(64, 2);
+    if (n_kt <= 64) HI2V6_STREAM_DEC(64, 1);
+    if (n_kt <= 128) HI2V6_STREAM_DEC(128, 1);
+    return false;
+#undef HI2V6_STREAM_DEC
+  };
+  switch (cid) {
+    case 9:
+      return launch_cfg.template operator()<9>();
+    case 6:
+      return launch_cfg.template operator()<6>();
+    case 1:
+      return launch_cfg.template operator()<1>();
+    case 7:
+      return launch_cfg.template operator()<7>();
+    case 13:
+      return launch_cfg.template operator()<13>();
+    case 14:
+      return launch_cfg.template operator()<14>();
+    case 16:
+      return launch_cfg.template operator()<16>();
+    case 19:
+      return launch_cfg.template operator()<19>();
+    default:
+      return false;
+  }
+}
+
+template <bool USE_CTA_INFO>
+bool dispatch_moe_stream_bm8_fast(
+    int cid, int n_blocks_or_ctas, hipStream_t stream, const int8_t* x_p,
+    const float* xsc_p, int x_src_div, const int32_t* s_p, const int32_t* e_p,
+    const int32_t* nt_p, const int4* ci_p, const uint32_t* c_p,
+    const float* rs_p, __half* o_p, int block_size_m, int pairs,
+    int num_experts, int num_parts, int rows_per_part, int n_rt, int n_kt,
+    int k) {
+  auto launch_cfg = [&]<int C>() -> bool {
+#define HI2V6_STREAM_BM8(TH, RT)                                               \
+  do {                                                                         \
+    dim3 grid(static_cast<unsigned>(n_blocks_or_ctas),                         \
+              static_cast<unsigned>((n_rt + (RT) - 1) / (RT)),                 \
+              static_cast<unsigned>(num_parts));                               \
+    hi2v6_moe_stream_bm8_soa_kernel<C, TH, RT, USE_CTA_INFO>                   \
+        <<<grid, dim3(TH), 0, stream>>>(x_p, xsc_p, x_src_div, s_p, e_p, nt_p, \
+                                        ci_p, c_p, rs_p, o_p, block_size_m,    \
+                                        pairs, num_experts, num_parts,         \
+                                        rows_per_part, n_rt, n_kt, k);         \
+    return true;                                                               \
+  } while (0)
+    if (n_kt <= 16) HI2V6_STREAM_BM8(64, 4);
+    if (n_kt <= 32) HI2V6_STREAM_BM8(64, 2);
+    if (n_kt <= 64) HI2V6_STREAM_BM8(64, 1);
+    if (n_kt <= 128) HI2V6_STREAM_BM8(128, 1);
+    return false;
+#undef HI2V6_STREAM_BM8
+  };
+  switch (cid) {
+    case 9:
+      return launch_cfg.template operator()<9>();
+    case 6:
+      return launch_cfg.template operator()<6>();
+    case 1:
+      return launch_cfg.template operator()<1>();
+    case 7:
+      return launch_cfg.template operator()<7>();
+    case 13:
+      return launch_cfg.template operator()<13>();
+    case 14:
+      return launch_cfg.template operator()<14>();
+    case 16:
+      return launch_cfg.template operator()<16>();
+    case 19:
+      return launch_cfg.template operator()<19>();
+    default:
+      return false;
+  }
+}
 
 inline bool can_use_fast_template(int cid, bool has_cb3_a, bool has_cb3_b) {
   if (has_cb3_a || has_cb3_b) return false;
@@ -2429,6 +3014,15 @@ void hi2v6_dense_gemm_a8_rdna2(torch::Tensor x_i8, torch::Tensor x_sc,
   const auto* cbb_p = has_cb3_b ? cb3_b.data_ptr<int8_t>() : nullptr;
 
   if (M <= 8) {
+    if (hv6::can_use_stream_ksc8(cid, has_cb3_a, has_cb3_b) && n_kt <= 128 &&
+        hv6::dispatch_decode_stream_soa_fast<false>(
+            cid, stream, x_p, xsc_p, 1, nullptr, c_p, rs_p, o_p,
+            static_cast<int>(M), n_rt, n_kt, static_cast<int>(K), out_stride,
+            static_cast<int>(out_col_off), 1, 1, static_cast<int>(R),
+            apply_row_scale)) {
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+      return;
+    }
     const bool use_fast = hv6::can_use_fast_template(cid, has_cb3_a, has_cb3_b);
     if (use_fast && cid >= 0) {
       if (n_kt <= 16) {
@@ -2567,6 +3161,16 @@ void hi2v6_moe_gemm_a8_rdna2(
                     flat_expert_ids.scalar_type() == torch::kInt32,
                 "hi2v6_moe_gemm_a8_rdna2: flat_expert_ids must be [P] int32");
     const auto* eids_p = flat_expert_ids.data_ptr<int32_t>();
+    if (hv6::can_use_stream_ksc8(cid, has_cb3_a, has_cb3_b) && n_kt <= 128 &&
+        hv6::dispatch_decode_stream_soa_fast<true>(
+            cid, stream, x_p, xsc_p, static_cast<int>(x_src_div), eids_p, c_p,
+            rs_p, o_p, static_cast<int>(P), n_rt, n_kt, static_cast<int>(k),
+            out_stride, 0, static_cast<int>(num_experts),
+            static_cast<int>(num_parts), static_cast<int>(rows_per_part),
+            true)) {
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+      return;
+    }
     if (hv6::can_use_fast_template(cid, has_cb3_a, has_cb3_b) && cid >= 0) {
       if (n_kt <= 16) {
         dim3 grid(static_cast<unsigned>((n_rt + 3) / 4),
@@ -2623,6 +3227,17 @@ void hi2v6_moe_gemm_a8_rdna2(
   const int64_t n_blocks = expert_ids.numel();
   if (n_blocks == 0) {
     out.zero_();
+    return;
+  }
+  if (hv6::can_use_stream_ksc8(cid, has_cb3_a, has_cb3_b) && n_kt <= 128 &&
+      hv6::dispatch_moe_stream_bm8_fast<false>(
+          cid, static_cast<int>(n_blocks), stream, x_p, xsc_p,
+          static_cast<int>(x_src_div), sorted_ids.data_ptr<int32_t>(),
+          expert_ids.data_ptr<int32_t>(), ntpp.data_ptr<int32_t>(), nullptr,
+          c_p, rs_p, o_p, static_cast<int>(block_size_m), static_cast<int>(P),
+          static_cast<int>(num_experts), static_cast<int>(num_parts),
+          static_cast<int>(rows_per_part), n_rt, n_kt, static_cast<int>(k))) {
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
     return;
   }
   dim3 grid(static_cast<unsigned>(n_blocks), static_cast<unsigned>(n_rt),
@@ -2687,6 +3302,18 @@ void hi2v6_moe_prefill_a8_rdna2(
       reinterpret_cast<const uint32_t*>(codes.data_ptr<int32_t>());
   const auto* rs_p = row_scale.data_ptr<float>();
   auto* o_p = reinterpret_cast<__half*>(out.data_ptr<at::Half>());
+
+  if (P <= num_experts * 12 &&
+      hv6::can_use_stream_ksc8(cid, has_cb3_a, has_cb3_b) && n_kt <= 128 &&
+      hv6::dispatch_moe_stream_bm8_fast<true>(
+          cid, static_cast<int>(n_ctas), stream, x_p, xsc_p,
+          static_cast<int>(x_src_div), s_p, nullptr, nullptr, ci_p, c_p, rs_p,
+          o_p, 8, static_cast<int>(P), static_cast<int>(num_experts),
+          static_cast<int>(num_parts), static_cast<int>(rows_per_part), n_rt,
+          n_kt, static_cast<int>(k))) {
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return;
+  }
 
   dim3 grid(static_cast<unsigned>(n_ctas),
             static_cast<unsigned>((n_rt + 3) / 4),
