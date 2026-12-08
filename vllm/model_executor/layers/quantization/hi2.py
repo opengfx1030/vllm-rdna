@@ -34,14 +34,21 @@ from vllm.model_executor.layers.quantization.rdna_hint_flex_names import (
     HI2_QUANT_METHOD,
 )
 from vllm.model_executor.layers.quantization.utils import hi2_v5_utils as hv5
+from vllm.model_executor.layers.quantization.utils import hi2_v6_utils as hv6
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     UnquantizedEmbeddingMethod,
     VocabParallelEmbedding,
 )
 
-SPEC_VERSIONS = ("4.0", "4.1", "5.0")
-CODEBOOKS = ("gauss_lm", "uniform_sym", "gauss_lm_i8", "uniform_sym_i8")
+SPEC_VERSIONS = ("4.0", "4.1", "5.0", "6.0")
+CODEBOOKS = (
+    "gauss_lm",
+    "uniform_sym",
+    "gauss_lm_i8",
+    "uniform_sym_i8",
+    "u24_trellis",
+)
 _FIELD_PREFIX = "hi2v4_"
 _V4_FIELDS = (
     "codes",
@@ -55,6 +62,8 @@ _V4_FIELDS = (
 )
 _V5_PREFIX = "hi2v5_"
 _V5_FIELDS = tuple(hv5.STACK_FIELDS_V5)
+_V6_PREFIX = "hi2v6_"
+_V6_FIELDS = tuple(hv6.STACK_FIELDS_V6)
 _V5_ROW_TABLE_FIELDS = ("row_i8", "row_scale")
 _PLE_SHARD_RE = re.compile(r"^(.+\.ngram_embedding)\.shard_(\d+)\.hi2v5_row_i8$")
 
@@ -160,7 +169,7 @@ def _build_v5_ple_payload(
 
 
 class HI2Config(QuantizationConfig):
-    """QuantizationConfig for ``hi2`` (v4.0/v4.1/v5.0) checkpoints."""
+    """QuantizationConfig for ``hi2`` (v4.0/v4.1/v5.0/v6.0) checkpoints."""
 
     def __init__(
         self,
@@ -170,7 +179,8 @@ class HI2Config(QuantizationConfig):
         col_off: int = 0,
         rot_in: int = 128,
         rot_out: int = 1,
-        row_seed: int = 0x87654321,
+        outer_svh: bool = True,
+        row_seed: int | None = None,
         row_off: int = 0,
         row_table_quant: str = "none",
         layer_overrides: dict[str, dict[str, Any]] | None = None,
@@ -182,7 +192,12 @@ class HI2Config(QuantizationConfig):
                 f"(supported: {SPEC_VERSIONS})"
             )
         if codebook is None:
-            codebook = "gauss_lm_i8" if format_version == "5.0" else "gauss_lm"
+            if format_version == "6.0":
+                codebook = "u24_trellis"
+            elif format_version == "5.0":
+                codebook = "gauss_lm_i8"
+            else:
+                codebook = "gauss_lm"
         if codebook not in CODEBOOKS:
             raise ValueError(
                 f"hi2 codebook {codebook!r} is not supported (supported: {CODEBOOKS})"
@@ -191,12 +206,15 @@ class HI2Config(QuantizationConfig):
             raise ValueError(f"hi2 rot_in={rot_in} not in {hv5.SUPPORTED_ROT_IN_V5}")
         if rot_out not in hv5.SUPPORTED_ROT_OUT_V5:
             raise ValueError(f"hi2 rot_out={rot_out} not in {hv5.SUPPORTED_ROT_OUT_V5}")
+        if row_seed is None:
+            row_seed = hv6.SEED_ROW_V6 if format_version == "6.0" else 0x87654321
         self.format_version = format_version
         self.codebook = codebook
         self.col_seed = int(col_seed)
         self.col_off = int(col_off)
         self.rot_in = int(rot_in)
         self.rot_out = int(rot_out)
+        self.outer_svh = bool(outer_svh)
         self.row_seed = int(row_seed)
         self.row_off = int(row_off)
         self.row_table_quant = str(row_table_quant)
@@ -204,6 +222,7 @@ class HI2Config(QuantizationConfig):
 
         self._v4_modules: dict[str, set[str]] | None = None
         self._v5_modules: dict[str, set[str]] | None = None
+        self._v6_modules: dict[str, set[str]] | None = None
         self._v5_row_tables: dict[str, set[str]] | None = None
         self.hi2v5_ple_payload: dict[str, Any] | None = None
 
@@ -234,7 +253,15 @@ class HI2Config(QuantizationConfig):
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> HI2Config:
         ver = str(config.get("format_version") or config.get("version") or "4.0")
-        default_cb = "gauss_lm_i8" if ver == "5.0" else "gauss_lm"
+        if ver == "6.0":
+            default_cb = "u24_trellis"
+            default_rs = hv6.SEED_ROW_V6
+        elif ver == "5.0":
+            default_cb = "gauss_lm_i8"
+            default_rs = 0x87654321
+        else:
+            default_cb = "gauss_lm"
+            default_rs = 0x87654321
         return cls(
             format_version=ver,
             codebook=str(config.get("codebook", default_cb)),
@@ -242,7 +269,8 @@ class HI2Config(QuantizationConfig):
             col_off=int(config.get("col_off", 0)),
             rot_in=int(config.get("rot_in", 128)),
             rot_out=int(config.get("rot_out", 1)),
-            row_seed=int(config.get("row_seed", 0x87654321)),
+            outer_svh=bool(config.get("outer_svh", True)),
+            row_seed=int(config.get("row_seed", default_rs)),
             row_off=int(config.get("row_off", 0)),
             row_table_quant=str(config.get("row_table_quant", "none")),
             layer_overrides=config.get("layer_overrides"),
@@ -252,7 +280,7 @@ class HI2Config(QuantizationConfig):
         self, model_name: str, hf_config=None, revision: str | None = None
     ) -> None:
         del hf_config
-        if self.format_version != "5.0":
+        if self.format_version not in ("5.0", "6.0"):
             names = _checkpoint_tensor_names(model_name, revision)
             if names is None:
                 return
@@ -272,7 +300,10 @@ class HI2Config(QuantizationConfig):
             weight_files = None
         if names is None:
             return
-        self.set_v5_checkpoint_tensor_names(names, weight_files=weight_files)
+        if self.format_version == "6.0":
+            self.set_v6_checkpoint_tensor_names(names, weight_files=weight_files)
+        else:
+            self.set_v5_checkpoint_tensor_names(names, weight_files=weight_files)
 
     def set_v5_checkpoint_tensor_names(
         self,
@@ -299,9 +330,34 @@ class HI2Config(QuantizationConfig):
             else None
         )
 
-    def _v5_module_fields(self, prefix: str) -> list[set[str] | None]:
-        assert self._v5_modules is not None
-        direct = self._v5_modules.get(_norm_name(prefix))
+    def set_v6_checkpoint_tensor_names(
+        self,
+        names: list[str],
+        *,
+        weight_files: dict[str, str] | None = None,
+    ) -> None:
+        modules: dict[str, set[str]] = {}
+        row_tables: dict[str, set[str]] = {}
+        for n in names:
+            base6, sep6, field6 = n.rpartition("." + _V6_PREFIX)
+            if sep6 and field6 in _V6_FIELDS:
+                modules.setdefault(_norm_name(base6), set()).add(field6)
+                continue
+            base5, sep5, field5 = n.rpartition("." + _V5_PREFIX)
+            if sep5 and field5 in _V5_ROW_TABLE_FIELDS:
+                row_tables.setdefault(_norm_name(base5), set()).add(field5)
+        self._v6_modules = modules
+        self._v5_row_tables = row_tables
+        self.hi2v5_ple_payload = (
+            _build_v5_ple_payload(names, weight_files)
+            if weight_files is not None
+            else None
+        )
+
+    def _module_fields(
+        self, modules: dict[str, set[str]], prefix: str
+    ) -> list[set[str] | None]:
+        direct = modules.get(_norm_name(prefix))
         if direct is not None:
             return [direct]
         head, _, last = prefix.rpartition(".")
@@ -309,8 +365,12 @@ class HI2Config(QuantizationConfig):
         out: list[set[str] | None] = []
         for s in subs:
             full = f"{head}.{s}" if head else s
-            out.append(self._v5_modules.get(_norm_name(full)))
+            out.append(modules.get(_norm_name(full)))
         return out
+
+    def _v5_module_fields(self, prefix: str) -> list[set[str] | None]:
+        assert self._v5_modules is not None
+        return self._module_fields(self._v5_modules, prefix)
 
     def _resolve_v5_layer_rot(self, prefix: str) -> tuple[int, int]:
         rot_in, rot_out = self.rot_in, self.rot_out
@@ -405,9 +465,94 @@ class HI2Config(QuantizationConfig):
             return self._get_v5_linear_method(prefix)
         return None
 
+    def _get_v6_linear_method(self, prefix: str) -> QuantizeMethodBase:
+        from vllm.model_executor.layers.quantization.hi2_v6_linear import (
+            HI2V6LinearMethod,
+        )
+
+        if self._v6_modules is None:
+            return UnquantizedLinearMethod()
+        fields = self._module_fields(self._v6_modules, prefix)
+        present = [f for f in fields if f is not None]
+        if not present:
+            return UnquantizedLinearMethod()
+        if len(present) != len(fields):
+            raise ValueError(
+                f"hi2v6: {prefix} fuses hi2v6 and dense sub-modules; "
+                "quantize all of them or none"
+            )
+        opt_fields: set[str] = set()
+        for f in present:
+            missing = set(hv6.FIELDS_V6) - f
+            if missing:
+                raise ValueError(f"hi2v6: {prefix} is missing {sorted(missing)}")
+            opt_fields.update(f & set(hv6.OPTIONAL_FIELDS_V6))
+        rot_in, rot_out = self._resolve_v5_layer_rot(prefix)
+        return HI2V6LinearMethod(
+            optional_fields=opt_fields,
+            codebook=self.codebook,
+            rot_in=rot_in,
+            rot_out=rot_out,
+            outer_svh=self.outer_svh,
+            col_seed=self.col_seed,
+            row_seed=self.row_seed,
+            col_off=self.col_off,
+            row_off=self.row_off,
+        )
+
+    def _get_v6_quant_method(
+        self, layer: torch.nn.Module, prefix: str
+    ) -> QuantizeMethodBase | None:
+        from vllm.model_executor.layers.fused_moe.routed_experts import (
+            RoutedExperts,
+        )
+        from vllm.model_executor.layers.quantization.hi2_v5_embedding import (
+            HI2V5Int8RowEmbeddingMethod,
+        )
+        from vllm.model_executor.layers.quantization.hi2_v6_moe import (
+            HI2V6MoEMethod,
+            hi2v6_moe_kernels_available,
+        )
+
+        if isinstance(layer, RoutedExperts):
+            if self._v6_modules is None:
+                return None
+            head = _norm_name(prefix) + "."
+            if not any(k.startswith(head) for k in self._v6_modules):
+                return None
+            if not hi2v6_moe_kernels_available():
+                raise NotImplementedError(
+                    "hi2v6 routed experts require RDNA2 (gfx1030) _rocm_C kernels"
+                )
+            rot_in, rot_out = self._resolve_v5_layer_rot(prefix)
+            return HI2V6MoEMethod(
+                layer.moe_config,
+                codebook=self.codebook,
+                rot_in=rot_in,
+                rot_out=rot_out,
+                outer_svh=self.outer_svh,
+                col_seed=self.col_seed,
+            )
+
+        if isinstance(layer, ParallelLMHead):
+            return self._get_v6_linear_method(prefix)
+
+        if isinstance(layer, VocabParallelEmbedding):
+            if self._v5_row_tables is not None:
+                fields = self._v5_row_tables.get(_norm_name(prefix))
+                if fields is not None and set(_V5_ROW_TABLE_FIELDS).issubset(fields):
+                    return HI2V5Int8RowEmbeddingMethod()
+            return UnquantizedEmbeddingMethod()
+
+        if isinstance(layer, LinearBase):
+            return self._get_v6_linear_method(prefix)
+        return None
+
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
     ) -> QuantizeMethodBase | None:
+        if self.format_version == "6.0":
+            return self._get_v6_quant_method(layer, prefix)
         if self.format_version == "5.0":
             return self._get_v5_quant_method(layer, prefix)
 

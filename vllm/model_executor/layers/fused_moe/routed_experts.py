@@ -1066,6 +1066,7 @@ class RoutedExperts(PluggableLayer):
             "RdnaHintFlexMoEMethod": "hi2_",
             "HI2MoEMethod": "hi2v4_",
             "HI2V5MoEMethod": "hi2v5_",
+            "HI2V6MoEMethod": "hi2v6_",
         }.get(type(base_quant_method).__name__)
         for expert_name, loaded_weight in weights:
             if expert_name.endswith((".mul1", ".mcg")):
