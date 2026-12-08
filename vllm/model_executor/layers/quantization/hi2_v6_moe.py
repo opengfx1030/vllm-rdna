@@ -451,8 +451,6 @@ class HI2V6MoEMethod(FusedMoEMethodBase):
             xp_sc,
         )
         if cta is not None:
-            if emap is not None:
-                y.zero_()
             ops.hi2v6_moe_prefill_a8_rdna2(
                 xp_i8,
                 xp_sc,
@@ -512,9 +510,9 @@ class HI2V6MoEMethod(FusedMoEMethodBase):
             hp_sc,
             swiglu_mode,
         )
+        if emap is not None:
+            y.zero_()
         if cta is not None:
-            if emap is not None:
-                y.zero_()
             ops.hi2v6_moe_prefill_a8_rdna2(
                 hp_i8,
                 hp_sc,

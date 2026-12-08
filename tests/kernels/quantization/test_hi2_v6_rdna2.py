@@ -519,7 +519,7 @@ def test_hi2v6_linear_plain8_mixed_custom_cb3_and_rot_out_gpu(m: int):
             param.weight_loader(param, val, shard_id=sid)
     layer.to(device)
     method.process_weights_after_loading(layer)
-    assert layer._hi2v6_multiseg is not None
+    assert len(layer._hi2v6_segments) == 1 and layer._hi2v6_segments[0]["is_plain8"]
 
     x = torch.randn((m, k), generator=g, dtype=torch.float16).to(device)
     out = method.apply(layer, x)
