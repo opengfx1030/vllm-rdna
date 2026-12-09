@@ -114,6 +114,7 @@ ENV TORCH_BLAS_PREFER_HIPBLASLT=0 \
 # The pins resolve against a dated Ubuntu snapshot: the live -updates/-security
 # pockets drop superseded versions (perl 1.9 -> 1.10 broke the exact pins).
 # The image's own apt sources stay untouched.
+# The 10.2 base ships perl-base 1.11; the dated snapshot pin needs 1.9.
 ARG UBUNTU_SNAPSHOT=20261106T000000Z
 RUN : "${VLLM_VERSION:?Pass VLLM_VERSION computed from this checkout with setuptools-scm}" \
     && snapshot="https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}" \
@@ -122,7 +123,6 @@ RUN : "${VLLM_VERSION:?Pass VLLM_VERSION computed from this checkout with setupt
         > /tmp/ubuntu-snapshot.list \
     && apt_opts="-o Dir::Etc::SourceList=/tmp/ubuntu-snapshot.list -o Dir::Etc::SourceParts=-" \
     && apt-get ${apt_opts} update \
-    # The 10.2 base ships perl-base 1.11; the dated snapshot pin needs 1.9.
     && apt-get ${apt_opts} install -y --allow-downgrades --no-install-recommends \
         build-essential=12.9ubuntu3 \
         libdrm-dev=2.4.113-2~ubuntu0.22.04.1 \
