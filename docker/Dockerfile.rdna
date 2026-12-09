@@ -39,6 +39,8 @@ RUN set -eux; \
     git submodule update --init --recursive --depth 1 --jobs "${TORCH_BUILD_JOBS}"; \
     git apply /tmp/torch-gfx1030.patch; \
     grep -q '"gfx1030"' aten/src/ATen/cuda/detail/CUDAHooks.cpp; \
+    python tools/amd_build/build_amd.py; \
+    grep -q '"gfx1030"' aten/src/ATen/hip/detail/HIPHooks.cpp; \
     MAX_JOBS="${TORCH_BUILD_JOBS}" USE_ROCM=1 PYTORCH_ROCM_ARCH=gfx1030 \
         python -m build --wheel --no-isolation --outdir /out; \
     test -n "$(ls /out/torch-*.whl)"; \
