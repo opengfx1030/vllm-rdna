@@ -2,8 +2,46 @@
 # Compute VLLM_VERSION with setuptools-scm before invoking the build.
 ARG BASE_IMAGE=ghcr.io/opengfx1030/rocm-base:10.2.0@sha256:23638388adb06e0fd2ab078e6d9d9bb6df0b1bf5c131ab18bb8d1b37d34839c2
 
+# Optional torch rebuild. Upstream torch refuses hipBLASLt on gfx1030 in C++
+# (the architecture allowlist in aten/src/ATen/Context.cpp), so a base that
+# ships the gfx1030 hipBLASLt catalog still cannot select it: every
+# TORCH_BLAS_PREFER_HIPBLASLT request is overridden back to rocBLAS with
+# "unsupported architecture". TORCH_FROM_SOURCE=1 rebuilds torch from
+# ROCm/pytorch at a pinned commit with that allowlist patched and installs the
+# wheel over the base one. The stock image keeps the base wheel (flag 0); the
+# CI builds this stage only for the `-hipblaslt` release tag.
+FROM ${BASE_IMAGE} AS torch_stage
+ARG TORCH_FROM_SOURCE=0
+ARG TORCH_SOURCE_REPO=https://github.com/ROCm/pytorch.git
+# release/2.14 (the base's torch line) as of 2026-12-09.
+ARG TORCH_SOURCE_REF=54d3518b6fe3318ad986a208010829b457d50826
+ARG TORCH_BUILD_JOBS=8
+COPY docker/patches/torch-gfx1030-hipblaslt-arch.patch /tmp/torch-gfx1030.patch
+RUN set -eux; \
+    if [ "${TORCH_FROM_SOURCE}" != "1" ]; then \
+        echo "TORCH_FROM_SOURCE=${TORCH_FROM_SOURCE}: keeping the base torch"; \
+        exit 0; \
+    fi; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends cmake ninja-build git; \
+    rm -rf /var/lib/apt/lists/*; \
+    mkdir -p /src/pytorch /out; \
+    cd /src/pytorch; \
+    git init -q; \
+    git remote add origin "${TORCH_SOURCE_REPO}"; \
+    git fetch -q --depth 1 origin "${TORCH_SOURCE_REF}"; \
+    git checkout -q FETCH_HEAD; \
+    git apply /tmp/torch-gfx1030.patch; \
+    grep -q '"gfx1030"' aten/src/ATen/cuda/detail/CUDAHooks.cpp; \
+    MAX_JOBS="${TORCH_BUILD_JOBS}" USE_ROCM=1 PYTORCH_ROCM_ARCH=gfx1030 \
+        python setup.py bdist_wheel --dist-dir /out; \
+    test -n "$(ls /out/torch-*.whl)"; \
+    uv pip install --system --no-deps --force-reinstall /out/torch-*.whl; \
+    python -c "import torch; print('torch', torch.__version__, torch.version.hip)"; \
+    rm -rf /src/pytorch /out
+
 # Keep this target COPY-only so CI can inspect the exact source without building.
-FROM ${BASE_IMAGE} AS source
+FROM torch_stage AS source
 WORKDIR /src/vllm
 COPY . .
 
