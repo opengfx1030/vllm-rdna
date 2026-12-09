@@ -16,6 +16,10 @@ ARG TORCH_SOURCE_REPO=https://github.com/ROCm/pytorch.git
 # release/2.14 (the base's torch line) as of 2026-12-09.
 ARG TORCH_SOURCE_REF=54d3518b6fe3318ad986a208010829b457d50826
 ARG TORCH_BUILD_JOBS=8
+# The distro g++ link leaves clang's __truncsfbf2 builtin undefined in
+# libtorch_hip.so (import torch then fails on the symbol). The archive must
+# follow the objects, which is what CMAKE_CXX_STANDARD_LIBRARIES does; a
+# linker flag would be searched before them and never pull the member in.
 # AOTriton is disabled: the 0.15b package this torch fetches ships the v3 API
 # header while aten/.../hip/sdp_utils.cpp expects the v2 templates, so
 # USE_ROCM alone fails to compile it (VarlenBits/T0 unknown). gfx1030 has no
@@ -45,7 +49,12 @@ RUN set -eux; \
     grep -q '"gfx1030"' aten/src/ATen/cuda/detail/CUDAHooks.cpp; \
     python tools/amd_build/build_amd.py; \
     grep -q '"gfx1030"' aten/src/ATen/hip/detail/HIPHooks.cpp; \
-    MAX_JOBS="${TORCH_BUILD_JOBS}" USE_ROCM=1 PYTORCH_ROCM_ARCH=gfx1030 \
+    RT="$(dirname "$(find "${ROCM_HOME}/lib/llvm/lib/clang" \
+        -path '*x86_64-unknown-linux-gnu*' -name 'libclang_rt.builtins.a' | head -1)")"; \
+    test -f "${RT}/libclang_rt.builtins.a"; \
+    CMAKE_ARGS="-DCMAKE_CXX_STANDARD_LIBRARIES=${RT}/libclang_rt.builtins.a" \
+        BUILD_TEST=0 \
+        MAX_JOBS="${TORCH_BUILD_JOBS}" USE_ROCM=1 PYTORCH_ROCM_ARCH=gfx1030 \
         USE_MEM_EFF_ATTENTION=0 USE_FLASH_ATTENTION=0 \
         python -m build --wheel --no-isolation --outdir /out; \
     test -n "$(ls /out/torch-*.whl)"; \
