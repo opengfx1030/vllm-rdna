@@ -48,7 +48,13 @@ RUN set -eux; \
     git apply /tmp/torch-gfx1030.patch; \
     grep -q '"gfx1030"' aten/src/ATen/cuda/detail/CUDAHooks.cpp; \
     python tools/amd_build/build_amd.py; \
-    grep -q '"gfx1030"' aten/src/ATen/hip/detail/HIPHooks.cpp; \
+    grep -q '"gfx1030"' aten/src/ATen/hip/detail/HIPHooks.cpp
+
+# The expensive layer: keep it separate so a later install failure does not
+# throw the compile away.
+RUN set -eux; \
+    if [ "${TORCH_FROM_SOURCE}" != "1" ]; then exit 0; fi; \
+    cd /src/pytorch; \
     RT="$(dirname "$(find "${ROCM_HOME}/lib/llvm/lib/clang" \
         -path '*x86_64-unknown-linux-gnu*' -name 'libclang_rt.builtins.a' | head -1)")"; \
     test -f "${RT}/libclang_rt.builtins.a"; \
@@ -57,7 +63,13 @@ RUN set -eux; \
         MAX_JOBS="${TORCH_BUILD_JOBS}" USE_ROCM=1 PYTORCH_ROCM_ARCH=gfx1030 \
         USE_MEM_EFF_ATTENTION=0 USE_FLASH_ATTENTION=0 \
         python -m build --wheel --no-isolation --outdir /out; \
-    test -n "$(ls /out/torch-*.whl)"; \
+    test -n "$(ls /out/torch-*.whl)"
+
+# Leave the source tree before importing: /src/pytorch/torch shadows the
+# installed package and torch refuses to load that way.
+RUN set -eux; \
+    if [ "${TORCH_FROM_SOURCE}" != "1" ]; then exit 0; fi; \
+    cd /; \
     uv pip install --system --no-deps --force-reinstall /out/torch-*.whl; \
     python -c "import torch; print('torch', torch.__version__, torch.version.hip)"; \
     rm -rf /src/pytorch /out
