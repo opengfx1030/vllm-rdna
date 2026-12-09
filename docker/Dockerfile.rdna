@@ -30,7 +30,7 @@ RUN set -eux; \
         exit 0; \
     fi; \
     apt-get update; \
-    apt-get install -y --no-install-recommends cmake ninja-build git; \
+    apt-get install -y --no-install-recommends cmake ninja-build git patchelf; \
     rm -rf /var/lib/apt/lists/*; \
     uv pip install --system build 'scikit-build-core>=1.0' numpy pyyaml \
         'packaging>=24.2' 'typing-extensions>=4.10.0' six; \
