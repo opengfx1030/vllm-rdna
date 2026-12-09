@@ -122,7 +122,8 @@ RUN : "${VLLM_VERSION:?Pass VLLM_VERSION computed from this checkout with setupt
         > /tmp/ubuntu-snapshot.list \
     && apt_opts="-o Dir::Etc::SourceList=/tmp/ubuntu-snapshot.list -o Dir::Etc::SourceParts=-" \
     && apt-get ${apt_opts} update \
-    && apt-get ${apt_opts} install -y --no-install-recommends \
+    # The 10.2 base ships perl-base 1.11; the dated snapshot pin needs 1.9.
+    && apt-get ${apt_opts} install -y --allow-downgrades --no-install-recommends \
         build-essential=12.9ubuntu3 \
         libdrm-dev=2.4.113-2~ubuntu0.22.04.1 \
         perl=5.34.0-3ubuntu1.9 \
