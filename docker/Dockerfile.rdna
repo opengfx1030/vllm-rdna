@@ -1,6 +1,6 @@
 # Build from the checkout at context "."; Git metadata is intentionally excluded.
 # Compute VLLM_VERSION with setuptools-scm before invoking the build.
-ARG BASE_IMAGE=docker.io/blivioniag/rocm-rdna:7.14.0@sha256:d725cc41d02fed9bcc9ac4622480be29e406a0f4296b0108209c4981de1f4860
+ARG BASE_IMAGE=ghcr.io/opengfx1030/rocm-base:10.2.0@sha256:23638388adb06e0fd2ab078e6d9d9bb6df0b1bf5c131ab18bb8d1b37d34839c2
 
 # Keep this target COPY-only so CI can inspect the exact source without building.
 FROM ${BASE_IMAGE} AS source
