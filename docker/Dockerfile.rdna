@@ -114,7 +114,8 @@ ENV TORCH_BLAS_PREFER_HIPBLASLT=0 \
 # The pins resolve against a dated Ubuntu snapshot: the live -updates/-security
 # pockets drop superseded versions (perl 1.9 -> 1.10 broke the exact pins).
 # The image's own apt sources stay untouched.
-# The 10.2 base ships perl-base 1.11; the dated snapshot pin needs 1.9.
+# The 10.2 base ships perl-base 1.11; the dated snapshot pin needs 1.9, so the
+# whole perl set is pinned to let --allow-downgrades resolve it.
 ARG UBUNTU_SNAPSHOT=20261106T000000Z
 RUN : "${VLLM_VERSION:?Pass VLLM_VERSION computed from this checkout with setuptools-scm}" \
     && snapshot="https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}" \
@@ -127,6 +128,9 @@ RUN : "${VLLM_VERSION:?Pass VLLM_VERSION computed from this checkout with setupt
         build-essential=12.9ubuntu3 \
         libdrm-dev=2.4.113-2~ubuntu0.22.04.1 \
         perl=5.34.0-3ubuntu1.9 \
+        perl-base=5.34.0-3ubuntu1.9 \
+        perl-modules-5.34=5.34.0-3ubuntu1.9 \
+        libperl5.34=5.34.0-3ubuntu1.9 \
         pkg-config=0.29.2-1ubuntu3 \
     && rm -rf /var/lib/apt/lists/* /tmp/ubuntu-snapshot.list \
     && mkdir -p /root/.cache/tunableop
