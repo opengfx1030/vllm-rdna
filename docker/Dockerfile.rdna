@@ -16,6 +16,8 @@ ARG TORCH_SOURCE_REPO=https://github.com/ROCm/pytorch.git
 # release/2.14 (the base's torch line) as of 2026-12-09.
 ARG TORCH_SOURCE_REF=54d3518b6fe3318ad986a208010829b457d50826
 ARG TORCH_BUILD_JOBS=8
+# torch 2.14 builds through scikit-build-core; --no-isolation needs that
+# backend and the rest of pyproject's [build-system] requires present.
 COPY docker/patches/torch-gfx1030-hipblaslt-arch.patch /tmp/torch-gfx1030.patch
 RUN set -eux; \
     if [ "${TORCH_FROM_SOURCE}" != "1" ]; then \
@@ -25,7 +27,8 @@ RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends cmake ninja-build git; \
     rm -rf /var/lib/apt/lists/*; \
-    uv pip install --system build; \
+    uv pip install --system build 'scikit-build-core>=1.0' numpy pyyaml \
+        'packaging>=24.2' 'typing-extensions>=4.10.0' six; \
     mkdir -p /src/pytorch /out; \
     cd /src/pytorch; \
     git init -q; \
