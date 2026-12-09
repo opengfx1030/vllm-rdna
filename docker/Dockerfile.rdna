@@ -25,6 +25,7 @@ RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends cmake ninja-build git; \
     rm -rf /var/lib/apt/lists/*; \
+    uv pip install --system build; \
     mkdir -p /src/pytorch /out; \
     cd /src/pytorch; \
     git init -q; \
@@ -34,7 +35,7 @@ RUN set -eux; \
     git apply /tmp/torch-gfx1030.patch; \
     grep -q '"gfx1030"' aten/src/ATen/cuda/detail/CUDAHooks.cpp; \
     MAX_JOBS="${TORCH_BUILD_JOBS}" USE_ROCM=1 PYTORCH_ROCM_ARCH=gfx1030 \
-        python setup.py bdist_wheel --dist-dir /out; \
+        python -m build --wheel --no-isolation --outdir /out; \
     test -n "$(ls /out/torch-*.whl)"; \
     uv pip install --system --no-deps --force-reinstall /out/torch-*.whl; \
     python -c "import torch; print('torch', torch.__version__, torch.version.hip)"; \
