@@ -47,6 +47,19 @@ logger = init_logger(__name__)
 FP8_DTYPE = current_platform.fp8_dtype()
 
 
+def _canonicalize_indexer_columns(indices: torch.Tensor) -> None:
+    """Sort each row's valid top-k columns ascending, padding (-1) last.
+
+    The native top-k kernels emit the selected columns in an order that can
+    depend on scheduling. Sparse attention sums over those columns in the
+    order given, so the order changes the result bits. Sorting makes the
+    attention input a function of the selected set only. In place.
+    """
+    sentinel = torch.iinfo(indices.dtype).max
+    ordered = indices.masked_fill(indices < 0, sentinel).sort(dim=-1).values
+    indices.copy_(ordered.masked_fill_(ordered == sentinel, -1))
+
+
 @functools.cache
 def _get_aiter_sparse_prefill_opus() -> Callable[..., torch.Tensor] | None:
     from vllm._aiter_ops import rocm_aiter_ops
@@ -1672,6 +1685,9 @@ def rocm_aiter_sparse_attn_indexer(
                     topk_tokens,
                 )
 
+            if _ON_GFX10X and envs.VLLM_RDNA2_MOE_DETERMINISTIC:
+                _canonicalize_indexer_columns(topk_indices)
+
     if has_decode:
         decode_metadata = layer_attn_metadata.decode
         assert decode_metadata is not None
@@ -1779,6 +1795,9 @@ def rocm_aiter_sparse_attn_indexer(
                 logits.stride(1),
                 topk_tokens,
             )
+
+        if _ON_GFX10X and envs.VLLM_RDNA2_MOE_DETERMINISTIC:
+            _canonicalize_indexer_columns(topk_indices)
 
         if decode_metadata.requires_padding:
             # if padded, we need to unpack
