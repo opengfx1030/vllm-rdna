@@ -155,8 +155,12 @@ jobs:
           print(f"VLLM_VERSION={version}")
           PY
 
-      - name: Set up Docker Buildx
+      - name: Set up Docker Buildx (stable builder; state volume on the NAS)
+        id: buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        with:
+          name: rdna-buildkit
+          keep-state: true
 
       - name: Log in to GHCR
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
@@ -173,6 +177,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
+          builder: ${{ steps.buildx.outputs.name }}
           context: .
           file: docker/Dockerfile.rdna
           target: final
@@ -185,10 +190,6 @@ jobs:
             VLLM_COMMIT=${{ steps.metadata.outputs.commit }}
             IMAGE_TAG=${{ steps.metadata.outputs.image_tag }}
             MAX_JOBS=${{ vars.VLLM_RDNA_MAX_JOBS || '2' }}
-          # The cache export is best effort (ignore-error): the image is already pushed, and a
-          # layer upload that outlives the cache service's 1 h token fails with HTTP 403.
-          cache-from: type=gha,scope=rdna-rocm10.2.0
-          cache-to: type=gha,mode=max,scope=rdna-rocm10.2.0,ignore-error=true
 
       # Branch builds push by digest only: no per-commit tag. The promote job
       # moves `nightly-<vllm version>-rocm<version>` onto the digest, so the
@@ -198,6 +199,7 @@ jobs:
         if: github.ref == 'refs/heads/rdna_extras'
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
+          builder: ${{ steps.buildx.outputs.name }}
           context: .
           file: docker/Dockerfile.rdna
           target: final
@@ -209,9 +211,6 @@ jobs:
             VLLM_COMMIT=${{ steps.metadata.outputs.commit }}
             IMAGE_TAG=${{ steps.metadata.outputs.image_tag }}
             MAX_JOBS=${{ vars.VLLM_RDNA_MAX_JOBS || '2' }}
-          # Best-effort cache export, see the release step.
-          cache-from: type=gha,scope=rdna-rocm10.2.0
-          cache-to: type=gha,mode=max,scope=rdna-rocm10.2.0,ignore-error=true
 
   promote-nightly:
     needs: build
