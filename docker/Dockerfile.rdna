@@ -1,6 +1,6 @@
 # Build from the checkout at context "."; Git metadata is intentionally excluded.
 # Compute VLLM_VERSION with setuptools-scm before invoking the build.
-ARG BASE_IMAGE=ghcr.io/opengfx1030/rocm-base:10.2.0@sha256:23638388adb06e0fd2ab078e6d9d9bb6df0b1bf5c131ab18bb8d1b37d34839c2
+ARG BASE_IMAGE=docker.io/blivioniag/rocm-rdna:7.14.0@sha256:d725cc41d02fed9bcc9ac4622480be29e406a0f4296b0108209c4981de1f4860
 
 # Keep this target COPY-only so CI can inspect the exact source without building.
 FROM ${BASE_IMAGE} AS source
@@ -37,10 +37,25 @@ ENV TORCH_BLAS_PREFER_HIPBLASLT=0 \
     PYTORCH_TUNABLEOP_HIPBLASLT_ENABLED=0 \
     PYTORCH_TUNABLEOP_FILENAME=/root/.cache/tunableop/tunableop_results.csv
 
-# rocm-base:10.2.0 already installs build-essential, libdrm-dev, perl and
-# pkg-config (and uv). Verify they are present and keep VLLM_VERSION required.
+# rocm_smi's CMake configuration requires libdrm headers. Rust's vendored
+# OpenSSL build also needs a C toolchain, make and Perl; uv is already in base.
+# The pins resolve against a dated Ubuntu snapshot: the live -updates/-security
+# pockets drop superseded versions (perl 1.9 -> 1.10 broke the exact pins).
+# The image's own apt sources stay untouched.
+ARG UBUNTU_SNAPSHOT=20261106T000000Z
 RUN : "${VLLM_VERSION:?Pass VLLM_VERSION computed from this checkout with setuptools-scm}" \
-    && dpkg -s build-essential libdrm-dev perl pkg-config >/dev/null \
+    && snapshot="https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}" \
+    && printf 'deb %s jammy%s main universe\n' \
+        "${snapshot}" "" "${snapshot}" -updates "${snapshot}" -security \
+        > /tmp/ubuntu-snapshot.list \
+    && apt_opts="-o Dir::Etc::SourceList=/tmp/ubuntu-snapshot.list -o Dir::Etc::SourceParts=-" \
+    && apt-get ${apt_opts} update \
+    && apt-get ${apt_opts} install -y --no-install-recommends \
+        build-essential=12.9ubuntu3 \
+        libdrm-dev=2.4.113-2~ubuntu0.22.04.1 \
+        perl=5.34.0-3ubuntu1.9 \
+        pkg-config=0.29.2-1ubuntu3 \
+    && rm -rf /var/lib/apt/lists/* /tmp/ubuntu-snapshot.list \
     && mkdir -p /root/.cache/tunableop
 
 # The published base has no Rust toolchain. Pin the installer, then honor the
