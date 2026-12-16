@@ -13,6 +13,8 @@
 !csrc/**
 !cmake/
 !cmake/**
+!docker/patches/
+!docker/patches/**
 !rust/
 !rust/**
 !requirements/

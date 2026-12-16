@@ -81,6 +81,7 @@ jobs:
           commit=$(git rev-parse HEAD)
           nightly_tag=""
           tags=""
+          hipblaslt_tags=""
           case "$GITHUB_REF" in
             refs/heads/rdna_extras)
               # The vLLM version is the nearest version tag in the history.
@@ -109,6 +110,8 @@ jobs:
               esac
               tags=$(printf '%s:%s\n%s:%s-rocm%s' \
                 "$IMAGE_NAME" "$image_tag" "$IMAGE_NAME" "$image_tag" "$ROCM_VERSION")
+              hipblaslt_tags=$(printf '%s:%s-hipblaslt\n%s:%s-hipblaslt-rocm%s' \
+                "$IMAGE_NAME" "$image_tag" "$IMAGE_NAME" "$image_tag" "$ROCM_VERSION")
               ;;
             *)
               printf '::error::Unsupported source ref: %s\n' "$GITHUB_REF"
@@ -120,6 +123,7 @@ jobs:
             printf 'image_tag=%s\n' "$image_tag"
             printf 'nightly_tag=%s\n' "$nightly_tag"
             printf 'tags<<EOF\n%s\nEOF\n' "$tags"
+            printf 'hipblaslt_tags<<EOF\n%s\nEOF\n' "$hipblaslt_tags"
           } >> "$GITHUB_OUTPUT"
 
       - name: Set up version tooling
@@ -190,6 +194,32 @@ jobs:
             VLLM_COMMIT=${{ steps.metadata.outputs.commit }}
             IMAGE_TAG=${{ steps.metadata.outputs.image_tag }}
             MAX_JOBS=${{ vars.VLLM_RDNA_MAX_JOBS || '2' }}
+
+      # Upstream torch refuses hipBLASLt on gfx1030 until the C++ architecture
+      # allowlist is patched, so this variant rebuilds torch from source
+      # (TORCH_FROM_SOURCE=1) before vLLM is compiled against it. Release-only:
+      # an extra torch build on every branch push does not fit the nightly budget.
+      - name: Build and publish hipBLASLt release image
+        id: build-hipblaslt
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: docker/Dockerfile.rdna
+          target: final
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          tags: ${{ steps.metadata.outputs.hipblaslt_tags }}
+          build-args: |
+            VLLM_VERSION=${{ steps.version.outputs.version }}
+            VLLM_COMMIT=${{ steps.metadata.outputs.commit }}
+            IMAGE_TAG=${{ steps.metadata.outputs.image_tag }}-hipblaslt
+            MAX_JOBS=${{ vars.VLLM_RDNA_MAX_JOBS || '2' }}
+            TORCH_FROM_SOURCE=1
+            TORCH_BUILD_JOBS=${{ vars.VLLM_RDNA_TORCH_JOBS || '8' }}
+          cache-from: type=gha,scope=rdna-hipblaslt-rocm10.2.0
+          cache-to: type=gha,mode=max,scope=rdna-hipblaslt-rocm10.2.0,ignore-error=true
 
       # Branch builds push by digest only: no per-commit tag. The promote job
       # moves `nightly-<vllm version>-rocm<version>` onto the digest, so the

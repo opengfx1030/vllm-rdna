@@ -146,10 +146,18 @@ branch clone. It publishes Linux x86-64 images to GHCR:
 
 | Source event | Tags on `ghcr.io/opengfx1030/vllm-rdna` |
 | --- | --- |
-| Push to `rdna_extras` | `nightly-<vllm version>-rocm7.14.0`, e.g. `nightly-0.34.0-rocm7.14.0`, plus the floating `nightly` and `nightly-rocm7.14.0`; every newer build moves all three |
-| Create a version tag, e.g. `v0.34.0` (Git push, GitHub UI or API) | `v0.34.0` and `v0.34.0-rocm7.14.0`, without changing nightly |
+| Push to `rdna_extras` | `nightly-<vllm version>-rocm10.2.0`, e.g. `nightly-0.34.0-rocm10.2.0`, plus the floating `nightly` and `nightly-rocm10.2.0`; every newer build moves all three |
+| Create a version tag, e.g. `v0.34.0` (Git push, GitHub UI or API) | `v0.34.0` and `v0.34.0-rocm10.2.0`, without changing nightly, plus `v0.34.0-hipblaslt` and `v0.34.0-hipblaslt-rocm10.2.0` (see below) |
 | Manual run | Same behavior for the selected `rdna_extras` branch or version tag |
 
+The `-hipblaslt` tags are the same source built with `TORCH_FROM_SOURCE=1`:
+upstream torch refuses hipBLASLt on gfx1030 in C++ (`aten/src/ATen/Context.cpp`
+overrides every `TORCH_BLAS_PREFER_HIPBLASLT` request with "unsupported
+architecture"), so that image rebuilds torch from `ROCm/pytorch` at the commit
+pinned in `docker/Dockerfile.rdna` (`TORCH_SOURCE_REF`) with
+`docker/patches/torch-gfx1030-hipblaslt-arch.patch`, then compiles vLLM
+against it. It is release-tag only because the extra torch build costs roughly
+an hour of CPU; the base image already ships the gfx1030 hipBLASLt catalog.
 The nightly's vLLM version is the nearest `v<major>.<minor>.<patch>` tag in the
 history of the built commit (`git describe --tags --abbrev=0 --match 'v[0-9]*'`),
 so tagging `v0.35.0` switches later builds to `nightly-0.35.0-rocm7.14.0`.
