@@ -64,7 +64,78 @@ def test_eagle_draft_limits_max_model_len_unless_resized(
     )
     draft_hf_config = speculative_config.draft_model_config.hf_config
     assert draft_hf_config.max_position_embeddings == (8192 if resizable else 2048)
+    assert speculative_config.draft_model_config.max_model_len == (
+        8192 if resizable else 2048
+    )
     assert vllm_config.model_config.max_model_len == (8192 if resizable else 2048)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("target", "draft", "method", "hf_overrides", "expected"),
+    [
+        pytest.param(
+            MTP_TARGET,
+            None,
+            "mtp",
+            {
+                "text_config": {
+                    "rope_parameters": _yarn(262144, 4.0),
+                    "max_position_embeddings": 1048576,
+                }
+            },
+            1048576,
+            id="mtp-nested-x4",
+        ),
+        pytest.param(
+            MTP_TARGET,
+            None,
+            "mtp",
+            {
+                "text_config": {
+                    "rope_parameters": _yarn(262144, 2.0),
+                    "max_position_embeddings": 1048576,
+                }
+            },
+            524288,
+            id="mtp-nested-x2",
+        ),
+        pytest.param(
+            DFLASH_TARGET,
+            DFLASH_DRAFT,
+            "dflash",
+            {
+                "rope_parameters": {**_yarn(32768, 4.0), "rope_theta": 1000000},
+                "max_position_embeddings": 131072,
+            },
+            131072,
+            id="dflash-x4",
+        ),
+    ],
+)
+def test_yarn_draft_limits_max_model_len_to_its_rotary_cache(
+    target: str,
+    draft: str | None,
+    method: str,
+    hf_overrides: dict,
+    expected: int,
+):
+    """The target's YaRN overrides reach the draft but its
+    max_position_embeddings doesn't (#58080), so the draft's rotary cache,
+    original_max_position_embeddings * factor rows, bounds max_model_len."""
+    model_config = ModelConfig(target, hf_overrides=hf_overrides)
+    speculative_config = SpeculativeConfig(
+        target_model_config=model_config,
+        target_parallel_config=ParallelConfig(),
+        model=draft,
+        method=method,
+        num_speculative_tokens=1,
+    )
+    vllm_config = VllmConfig(
+        model_config=model_config, speculative_config=speculative_config
+    )
+    assert speculative_config.draft_model_config.max_model_len == expected
+    assert vllm_config.model_config.max_model_len == expected
 
 
 @pytest.mark.cpu_test
@@ -85,3 +156,40 @@ def test_draft_limit_applies_before_hybrid_mamba_block_size():
     ).create_engine_config()
     assert vllm_config.model_config.max_model_len == 1024
     assert vllm_config.cache_config.mamba_block_size == 1024
+
+
+@pytest.mark.cpu_test
+def test_mtp_draft_max_model_len_tracks_extended_target(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Serving past the checkpoint length with VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
+    must raise draft_model_config.max_model_len to the target's max_model_len
+    when the draft shares target positions."""
+    extended_len = 524288
+    monkeypatch.setenv("VLLM_ALLOW_LONG_MAX_MODEL_LEN", "1")
+    model_config = ModelConfig(MTP_TARGET, max_model_len=extended_len)
+    speculative_config = SpeculativeConfig(
+        target_model_config=model_config,
+        target_parallel_config=ParallelConfig(),
+        method="mtp",
+        num_speculative_tokens=3,
+    )
+    vllm_config = VllmConfig(
+        model_config=model_config, speculative_config=speculative_config
+    )
+    assert vllm_config.model_config.max_model_len == extended_len
+    assert speculative_config.draft_model_config.max_model_len == extended_len
+
+
+@pytest.mark.cpu_test
+def test_mtp_explicit_speculative_max_model_len_is_preserved():
+    """An explicit speculative_config.max_model_len stays intact."""
+    model_config = ModelConfig(MTP_TARGET, max_model_len=8192)
+    speculative_config = SpeculativeConfig(
+        target_model_config=model_config,
+        target_parallel_config=ParallelConfig(),
+        method="mtp",
+        num_speculative_tokens=1,
+        max_model_len=2048,
+    )
+    assert speculative_config.draft_model_config.max_model_len == 2048
