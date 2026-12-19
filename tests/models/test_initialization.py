@@ -199,7 +199,7 @@ def can_initialize(
         ):
             pytest.skip("Step5 DSA requires CUDA SM90 or SM103")
 
-    if model_arch in ("MistralLarge5ForConditionalGeneration", "MistralLarge5MTP"):
+    if model_arch in ("Mistral5ForConditionalGeneration", "Mistral5MTP"):
         from vllm.platforms import current_platform
 
         if not (
@@ -209,7 +209,7 @@ def can_initialize(
                 or current_platform.is_device_capability_family(100)
             )
         ):
-            pytest.skip("Mistral Large 5 requires Hopper or datacenter Blackwell")
+            pytest.skip("Mistral 5 requires Hopper or datacenter Blackwell")
 
     if model_arch == "DeepseekV4ForConditionalGeneration":
         from vllm.platforms import current_platform

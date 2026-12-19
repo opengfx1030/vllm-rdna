@@ -42,7 +42,7 @@ QuantizationMethods = Literal[
     "deepseek_v4_fp8",
     "exl3",
     "fitq",
-    "mistral_large5",
+    "mistral5",
     "online",
     # Below are online quant shorthand names (see vllm.config.quantization).
     # Listed here as strings to avoid a circular import; kept in sync with
@@ -152,7 +152,7 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
 
         deepseek_config = DeepseekV4FP8Config
 
-    from vllm.models.mistral.mistral_large5.quant_config import MistralLarge5QuantConfig
+    from vllm.models.mistral.mistral5.quant_config import Mistral5QuantConfig
 
     from .auto_awq import AutoAWQConfig
     from .auto_gptq import AutoGPTQConfig
@@ -207,7 +207,7 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
         **{name: RdnaHintFlexConfig for name in RDNA_HINT_FLEX_QUANT_METHOD_NAMES},
         **{name: HI2Config for name in HI2_QUANT_METHOD_NAMES},
         "deepseek_v4_fp8": deepseek_config,
-        "mistral_large5": MistralLarge5QuantConfig,
+        "mistral5": Mistral5QuantConfig,
         "humming": HummingConfig,
         "online": OnlineQuantizationConfig,
         # MiniMax-style checkpoints tag `quant_method: "mxfp8"`; load with the
