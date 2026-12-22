@@ -156,7 +156,9 @@ class Mxfp4MoeBackend(Enum):
     # FlashInfer CUTLASS backends
     FLASHINFER_CUTLASS_MXFP4_MXFP8 = "FLASHINFER_CUTLASS_MXFP4_MXFP8"
     FLASHINFER_CUTLASS_MXFP4_BF16 = "FLASHINFER_CUTLASS_MXFP4_BF16"
-    # vLLM CUTLASS backend
+    # FlashInfer CuTe-DSL backend
+    FLASHINFER_CUTEDSL_MXFP4_MXFP8 = "FLASHINFER_CUTEDSL_MXFP4_MXFP8"
+    # vLLM's own CUTLASS W4A4 kernel (not the FlashInfer CUTLASS ones above)
     CUTLASS_MXFP4_MXFP4 = "CUTLASS_MXFP4_MXFP4"
     # Marlin
     BATCHED_MARLIN = "BATCHED_MARLIN"
@@ -256,6 +258,13 @@ def backend_to_kernel_cls(
         )
 
         return [FlashInferExperts]
+
+    elif backend == Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_MXFP8:
+        from vllm.model_executor.layers.fused_moe.experts.flashinfer_cutedsl_mxfp4_moe import (  # noqa: E501
+            FlashInferCuteDSLMxfp4Experts,
+        )
+
+        return [FlashInferCuteDSLMxfp4Experts]
 
     elif backend == Mxfp4MoeBackend.CUTLASS_MXFP4_MXFP4:
         from vllm.model_executor.layers.fused_moe.experts.cutlass_moe import (
@@ -399,6 +408,7 @@ def map_mxfp4_backend(runner_backend: MoEBackend) -> list[Mxfp4MoeBackend]:
             Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8,
         ],
         "flashinfer_cutlass_afp8": [Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8],
+        "flashinfer_cutedsl": [Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_MXFP8],
         "flashinfer_moe_ep_cutedsl": [Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL],
         "flashinfer_moe_ep_mega_deep_gemm": [
             Mxfp4MoeBackend.FLASHINFER_MOE_EP_DEEP_GEMM
@@ -486,6 +496,7 @@ def _get_priority_backends() -> list[Mxfp4MoeBackend]:
         return [Mxfp4MoeBackend.CPU]
     _AVAILABLE_BACKENDS = [
         Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8,
+        Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_MXFP8,
         Mxfp4MoeBackend.DEEPGEMM_MXFP4,
         # TRITON_UNFUSED has bug with MTP support
         # TODO re-enable after kernel is fixed
@@ -506,6 +517,7 @@ def _backend_activation_key(backend: Mxfp4MoeBackend) -> QuantKey | None:
     if backend in (
         Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8,
         Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8,
+        Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_MXFP8,
     ):
         return kMxfp8Dynamic
     if backend == Mxfp4MoeBackend.AITER_MXFP4_FP8:
@@ -805,9 +817,17 @@ def select_deepseek_v4_mxfp4_moe_backend(
 
     # DeepSeek-V4 on ROCm: prefer MXF4_RDNA2 (HIP kernels), with
     # AITER FlyDSL MoE as fallback, then Triton-unfused.
-    if (
-        current_platform.is_rocm()
-        and config.routing_method == RoutingMethodType.DeepseekV4
+    # Mistral 5 rides the same native lane on RDNA2: its routed experts are
+    # the checkpoint's packed MXFP4 U8 + UE8M0 scales loaded as-shipped
+    # (ADR-0004), with a custom sigmoid router over a non-gated clamped
+    # ReLU^2 activation — so the Mistral-shape counts as a native-RDNA2 MXFP4
+    # consumer alongside DeepSeek-V4 here, subject to the class gates below.
+    mistral5_native = (
+        config.routing_method == RoutingMethodType.Custom
+        and config.activation == MoEActivation.CLAMPED_RELU2_NO_MUL
+    )
+    if current_platform.is_rocm() and (
+        config.routing_method == RoutingMethodType.DeepseekV4 or mistral5_native
     ):
         priority_backends = [
             Mxfp4MoeBackend.MXF4_RDNA2,
@@ -872,6 +892,7 @@ def mxfp4_round_up_hidden_size_and_intermediate_size(
     elif backend in (
         Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_BF16,
         Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8,
+        Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_MXFP8,
     ):
         intermediate_size = round_up(intermediate_size, 128)
         hidden_size = round_up(hidden_size, 128)
@@ -2084,6 +2105,13 @@ def convert_weight_to_mxfp4_moe_kernel_format(
         # Checkpoint layout [E, N, K/2] uint8 (2 E2M1/byte, lo nibble first)
         # -> kernel layout [E, K/8, N] int32 (8 E2M1 LSB-first per word).
         # A little-endian int32 view preserves nibble order exactly.
+        logger.warning(
+            "MXF4_RDNA2 converter IN: w13=%s w13s=%s w2=%s w2s=%s",
+            tuple(w13_weight.shape),
+            tuple(w13_weight_scale.shape),
+            tuple(w2_weight.shape),
+            tuple(w2_weight_scale.shape),
+        )
         w13_weight = (
             w13_weight.contiguous().view(torch.int32).permute(0, 2, 1).contiguous()
         )
@@ -2093,6 +2121,13 @@ def convert_weight_to_mxfp4_moe_kernel_format(
         # Scales: [E, N, K/32] uint8 -> [E, K/32, N].
         w13_weight_scale = w13_weight_scale.permute(0, 2, 1).contiguous()
         w2_weight_scale = w2_weight_scale.permute(0, 2, 1).contiguous()
+        logger.warning(
+            "MXF4_RDNA2 converter OUT: w13=%s w13s=%s w2=%s w2s=%s",
+            tuple(w13_weight.shape),
+            tuple(w13_weight_scale.shape),
+            tuple(w2_weight.shape),
+            tuple(w2_weight_scale.shape),
+        )
         return (
             w13_weight,
             w2_weight,
@@ -2154,8 +2189,12 @@ def make_mxfp4_moe_quant_config(
             gemm1_beta=gemm1_beta,
             gemm1_clamp_limit=swiglu_limit,
         )
-    elif mxfp4_backend == Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8:
-        # TRTLLM kernel expects non-swizzled mxfp8 activation scales.
+    elif mxfp4_backend in (
+        Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8,
+        Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_MXFP8,
+    ):
+        # These kernels expect non-swizzled mxfp8 activation scales.
+        is_trtllm = mxfp4_backend == Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8
         return mxfp4_mxfp8_moe_quant_config(
             w1_bias=w1_bias,
             w2_bias=w2_bias,
@@ -2164,7 +2203,7 @@ def make_mxfp4_moe_quant_config(
             gemm1_alpha=gemm1_alpha,
             gemm1_beta=gemm1_beta,
             gemm1_clamp_limit=swiglu_limit,
-            mx_alignment=256,
+            mx_alignment=256 if is_trtllm else 128,
             is_scale_swizzled=False,
         )
     elif mxfp4_backend == Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8:

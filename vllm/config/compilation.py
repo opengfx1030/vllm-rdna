@@ -944,6 +944,7 @@ class CompilationConfig:
         "vllm::qwen_gdn_full_forward",
         "vllm::gdn_attention_core_xpu",
         "vllm::olmo_hybrid_gdn_full_forward",
+        "vllm::mistral5_gdp_attention",
         "vllm::sparse_attn_indexer",
         "vllm::rocm_aiter_sparse_attn_indexer",
         "vllm::deepseek_v4_attention",

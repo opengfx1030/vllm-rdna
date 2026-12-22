@@ -3,6 +3,8 @@
 
 from typing import Any
 
+from mistral_common.tokens.tokenizers.instruct import InstructTokenizerV15
+
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.renderers.chat_utils import (
@@ -20,6 +22,52 @@ from .inputs.preprocess import parse_dec_only_prompt
 from .params import ChatParams
 
 logger = init_logger(__name__)
+
+_MISTRAL5_ARCHITECTURES = frozenset(
+    {"Mistral5ForCausalLM", "Mistral5ForConditionalGeneration"}
+)
+
+
+class _NoModelSettingsInstructTokenizerV15(InstructTokenizerV15):
+    def _encode_settings(self, settings) -> list[int]:
+        return []
+
+    # NemoChonk accepts `[/INST]` as the turn terminator but not the `[INST]`
+    # opener: token-id probes showed the 15-id emission `[1, <user>, 4]`
+    # engages the model while the 16-id form with the leading id 3 does not
+    # (gate ledger ISS-10, tickets 16/19). Strip the opener when present.
+    def encode_user_message(self, *args, **kwargs):
+        tokens, image, audio = super().encode_user_message(*args, **kwargs)
+        if tokens and tokens[0] == 3:
+            tokens = tokens[1:]
+        return tokens, image, audio
+
+
+def drop_model_settings(model_config, tokenizer: MistralTokenizer) -> bool:
+    """Stop the v15 chat template from emitting `[MODEL_SETTINGS]`.
+
+    Mistral 5's template opens every prompt with the model-settings block. On
+    the nemochonk checkpoint that block makes the model ignore the user turn;
+    the same prompt without the block is answered correctly. The block is
+    the only carrier of `reasoning_effort` and JSON-schema settings, so a
+    request cannot set them on this model.
+
+    mistral-common offers no setting for this: its tokenizer-owned settings
+    builder rejects an empty setting, so the instruct tokenizer's class is
+    swapped for one that encodes none.
+    """
+    hf_config = getattr(model_config, "hf_config", None)
+    architectures = getattr(hf_config, "architectures", None) or ()
+    if not _MISTRAL5_ARCHITECTURES.intersection(architectures):
+        return False
+
+    instruct = tokenizer.mistral.instruct_tokenizer
+    if not isinstance(instruct, InstructTokenizerV15):
+        return False
+
+    # Overrides a private method of mistral-common's `InstructTokenizerV15`.
+    instruct.__class__ = _NoModelSettingsInstructTokenizerV15
+    return True
 
 
 def safe_apply_chat_template(
@@ -69,9 +117,24 @@ class MistralRenderer(BaseRenderer[MistralTokenizer]):
     ) -> None:
         super().__init__(config, tokenizer)
 
+        self._model_settings_dropped = tokenizer is not None and drop_model_settings(
+            self.model_config, tokenizer
+        )
         self._apply_chat_template_async = make_async(
             safe_apply_chat_template, executor=self._executor
         )
+
+    def _template_kwargs(self, params: ChatParams) -> dict[str, Any]:
+        kwargs = _get_chat_template_kwargs(params)
+        if self._model_settings_dropped and (
+            params.chat_template_kwargs.get("reasoning_effort") is not None
+            or "response_format" in kwargs
+        ):
+            logger.warning_once(
+                "This model's chat template has no model-settings block, "
+                "so reasoning_effort and JSON-schema response_format are ignored."
+            )
+        return kwargs
 
     def render_messages(
         self,
@@ -88,7 +151,7 @@ class MistralRenderer(BaseRenderer[MistralTokenizer]):
         )
 
         prompt_raw = safe_apply_chat_template(
-            tokenizer, messages, **_get_chat_template_kwargs(params)
+            tokenizer, messages, **self._template_kwargs(params)
         )
 
         prompt = parse_dec_only_prompt(prompt_raw)
@@ -114,7 +177,7 @@ class MistralRenderer(BaseRenderer[MistralTokenizer]):
         )
 
         prompt_raw = await self._apply_chat_template_async(
-            tokenizer, messages, **_get_chat_template_kwargs(params)
+            tokenizer, messages, **self._template_kwargs(params)
         )
 
         prompt = parse_dec_only_prompt(prompt_raw)

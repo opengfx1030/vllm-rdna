@@ -23,8 +23,11 @@ import torch
 
 from vllm import _custom_ops as ops
 from vllm.logger import init_logger
-from vllm.model_executor.layers.fused_moe.config import (
+from vllm.model_executor.layers.fused_moe.activation import (
     MoEActivation,
+    apply_moe_activation,
+)
+from vllm.model_executor.layers.fused_moe.config import (
     RoutingMethodType,
 )
 from vllm.model_executor.layers.fused_moe.modular_kernel import (
@@ -100,7 +103,10 @@ class RDNA2Mxfp4MoEExperts(FusedMoEExpertsModular):
 
     @staticmethod
     def _supports_no_act_and_mul() -> bool:
-        return False
+        # Mistral 5's routed experts are a non-gated (no mul) activation over
+        # a single w13 projection; apply() implements the activation itself
+        # between the two GEMM calls.
+        return True
 
     @staticmethod
     def _supports_quant_scheme(
@@ -116,7 +122,13 @@ class RDNA2Mxfp4MoEExperts(FusedMoEExpertsModular):
 
     @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:
-        return activation in (MoEActivation.SWIGLUOAI, MoEActivation.SILU)
+        return activation in (
+            MoEActivation.SWIGLUOAI,
+            MoEActivation.SILU,
+            # Mistral 5 routed experts: non-gated clamped ReLU^2 (ADR-0004
+            # native MXFP4 lane). Applied Python-side between the GEMM calls.
+            MoEActivation.CLAMPED_RELU2_NO_MUL,
+        )
 
     @staticmethod
     def _supports_parallel_config(moe_parallel_config) -> bool:
@@ -128,7 +140,13 @@ class RDNA2Mxfp4MoEExperts(FusedMoEExpertsModular):
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
     ) -> bool:
-        return routing_method == RoutingMethodType.DeepseekV4
+        # DeepSeek-V4's sqrtsoftplus router and Mistral 5's custom sigmoid
+        # router both hand the kernel plain top-k ids/weights (routed_scale
+        # is folded into topk_weights by the router, RoutedScaleMode.ROUTER).
+        return routing_method in (
+            RoutingMethodType.DeepseekV4,
+            RoutingMethodType.Custom,
+        )
 
     @staticmethod
     def _supports_router_logits_dtype(
@@ -193,7 +211,7 @@ class RDNA2Mxfp4MoEExperts(FusedMoEExpertsModular):
         expert_tokens_meta,
         apply_router_weight_on_input: bool,
     ):
-        if _DEBUG_NAN:
+        if _DEBUG_NAN and not torch.cuda.is_current_stream_capturing():
             hs = hidden_states
             logger.warning(
                 "MoE in: dtype=%s max=%.1f nan=%d inf=%d M=%d K=%d topk=%d",
@@ -266,13 +284,30 @@ class RDNA2Mxfp4MoEExperts(FusedMoEExpertsModular):
         )
 
         # --- Activation: SwiGLU split -> [M*topk, N_inter] ---
-        activated = (
-            _swiglu_split(w1_out, getattr(self.quant_config, "gemm1_clamp_limit", None))
-            if activation == MoEActivation.SILU
-            else w1_out
-        )
+        if activation == MoEActivation.SILU:
+            activated = _swiglu_split(
+                w1_out, getattr(self.quant_config, "gemm1_clamp_limit", None)
+            )
+        elif not activation.is_gated:
+            # Mistral 5 routed experts: non-gated clamped ReLU^2 (the
+            # checkpoint's activation_tanh_clamp_scale arrives through
+            # FusedMoEConfig.activation_clamped_relu2_limit). One activation
+            # pass between the two GEMM calls, same math as the fork's
+            # generic apply_moe_activation.
+            activated = apply_moe_activation(
+                activation,
+                torch.empty(
+                    w1_out.shape,
+                    dtype=w1_out.dtype,
+                    device=w1_out.device,
+                ),
+                w1_out,
+                activation_config=self.activation_config,
+            )
+        else:
+            activated = w1_out
 
-        if _DEBUG_NAN:
+        if _DEBUG_NAN and not torch.cuda.is_current_stream_capturing():
             logger.warning(
                 "MoE pass1: w1_out max=%.1f nan=%d inf=%d; act max=%.1f nan=%d; "
                 "w13_s dtype=%s min=%d max=%d nz=%d/%d; w13_w nz=%d/%d",
@@ -331,10 +366,27 @@ class RDNA2Mxfp4MoEExperts(FusedMoEExpertsModular):
         if out_buf is not output:
             output.copy_(out_buf.to(output.dtype))
 
-        if _DEBUG_NAN:
+        if _DEBUG_NAN and not torch.cuda.is_current_stream_capturing():
+            tw = topk_weights.view(-1) if topk_weights.numel() > 0 else None
             logger.warning(
-                "MoE out: max=%.1f nan=%d inf=%d",
+                "MoE out: max=%.1f nan=%d inf=%d | topk_w: %s nan/inf=%d/%d max=%s "
+                "| ids min=%d max=%d | E_local=%d | kernel expert_ids max=%d "
+                "(w1.shape[0]=%d, w1_s shape=%s)",
                 output.float().abs().max().item(),
                 torch.isnan(output).sum().item(),
                 torch.isinf(output).sum().item(),
+                "none" if tw is None or tw.numel() == 0 else f"{tw.dtype}",
+                0
+                if tw is None or tw.numel() == 0
+                else torch.isnan(tw).sum().item(),
+                0
+                if tw is None or tw.numel() == 0
+                else torch.isinf(tw).sum().item(),
+                "n/a" if tw is None or tw.numel() == 0 else f"{tw.float().max().item():.6g}",
+                int(topk_ids.min().item()),
+                int(topk_ids.max().item()),
+                int(w1.shape[0]),
+                int(expert_ids.max().item()) if expert_ids.numel() > 0 else -1,
+                int(w1.shape[0]),
+                tuple(w13_scales.shape) if w13_scales is not None else None,
             )

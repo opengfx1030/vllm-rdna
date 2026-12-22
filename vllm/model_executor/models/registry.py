@@ -192,6 +192,14 @@ _TEXT_GENERATION_MODELS = {
         "vllm.models.mistral.mistral_large4",
         "MistralLarge4ForCausalLM",
     ),
+    "Mistral5ForCausalLM": (
+        "vllm.models.mistral.mistral5",
+        "Mistral5ForCausalLM",
+    ),
+    "Mistral5MTP": (
+        "vllm.models.mistral.mistral5",
+        "Mistral5MTP",
+    ),
     "MixtralForCausalLM": ("mixtral", "MixtralForCausalLM"),
     "MiMoForCausalLM": ("mimo", "MiMoForCausalLM"),
     "MiMoV2FlashForCausalLM": ("mimo_v2", "MiMoV2FlashForCausalLM"),
@@ -575,6 +583,10 @@ _MULTIMODAL_MODELS = {
         "Mistral3ForConditionalGeneration",
     ),
     "MolmoForCausalLM": ("molmo", "MolmoForCausalLM"),
+    "Mistral5ForConditionalGeneration": (
+        "vllm.models.mistral.mistral5",
+        "Mistral5ForConditionalGeneration",
+    ),
     "Molmo2ForConditionalGeneration": ("molmo2", "Molmo2ForConditionalGeneration"),
     "Moondream3ForCausalLM": ("moondream3", "Moondream3ForCausalLM"),
     "MossAudioModel": ("moss_audio", "MossAudioModel"),

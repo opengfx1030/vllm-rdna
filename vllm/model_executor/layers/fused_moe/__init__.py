@@ -14,6 +14,7 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEParallelConfig,
     FusedMoEQuantConfig,
+    RoutedScaleMode,
     RoutingMethodType,
 )
 from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
@@ -80,6 +81,7 @@ __all__ = [
     "GateLinear",
     "MoERunner",
     "RoutingMethodType",
+    "RoutedScaleMode",
     "RoutedExperts",
     "SharedExperts",
     "activation_without_mul",
