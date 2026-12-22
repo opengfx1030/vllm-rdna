@@ -496,6 +496,8 @@ for feat in $FEATURES; do
         prompt-tokens-details) cmd+=(--enable-prompt-tokens-details) ;;
         auto-tool) cmd+=(--enable-auto-tool-choice --tool-call-parser qwen3_coder) ;;
         reasoning) cmd+=(--reasoning-parser qwen3) ;;
+        # explicit parser per lane: reasoning:mistral → --reasoning-parser mistral
+        reasoning:*) cmd+=(--reasoning-parser "${feat#reasoning:}") ;;
         expert-parallel) cmd+=(--enable-expert-parallel) ;;
         language-model-only) cmd+=(--language-model-only) ;;
         skip-mm-profiling) cmd+=(--skip-mm-profiling) ;;
@@ -576,6 +578,7 @@ RDSE_ENV_KEYS=(
     VLLM_INKLING2_MOE_OFFLOAD_POLICY VLLM_INKLING2_MOE_OFFLOAD_DECAY
     VLLM_INKLING2_MOE_OFFLOAD_PREFETCH VLLM_INKLING2_MOE_OFFLOAD_PREFETCH_TOPK
     VLLM_INKLING2_MOE_OFFLOAD_PREFETCH_MAX
+    VLLM_MISTRAL5_LAYER_DEBUG
     VLLM_EXL3_DEBUG
     VLLM_RDNA_HINT_FLEX_COMPUTE_MODE RDNA_HINT_FLEX_GEMV RDNA_HINT_FLEX_GEMV_SPLIT
     RDNA_HINT_FLEX_FUSE_SILU RDNA_HINT_FLEX_PREFILL RDNA_HINT_FLEX_PREFILL_GEMM
@@ -618,6 +621,10 @@ fi
 
 rdna_kill_stale
 rdna_run_cwd
+# VLLM_TREE is the caller's tree marker: rdna_init above has already resolved
+# it into $source_dir / PYTHONPATH, so the engine never reads it -- drop it
+# before the engine inherits it, so the env screener stops flagging it.
+unset VLLM_TREE
 # LAUNCH_WRAPPER prefixes only the server process (e.g. a rocprofv3 command
 # line ending in "--"); wrapping this script instead breaks rocprofv3, whose
 # tool cannot re-initialise across this exec.
