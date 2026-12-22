@@ -455,6 +455,11 @@ def _rdna_qsa_gate_o_proj_fake(
 # ---------------------------------------------------------------- hyper-connection mix
 def _hc_inj_cols(w_down: torch.Tensor, lora_rank: int, hc_count: int) -> int:
     """Width of the injection logits in the down projection (0 without them)."""
+    # injection width = hc_count columns at offset lora_rank (eager split),
+    # in a packed w_down of [hc_lowrank + hc_count + pad] rows — the 12-row
+    # alignment pad is NOT injection (the Oct-era stale binary returned the
+    # full padded buffer, which started this chase; the Dec source returns
+    # min(kHC, N-R) dense and a rebuild of _rocm_C is the real fix).
     return max(0, min(hc_count, w_down.shape[0] - lora_rank))
 
 
@@ -504,7 +509,10 @@ def _rdna_hc_mix(
         n_inj = _hc_inj_cols(wd, lora_rank, hc_count)
         lora, inj = ops.rdna_gemv_act(xn, wd, sd, lora_rank, 1.0 / hc_count, n_inj)
         block_input = ops.rdna_hc_up_gate_mix(lora, wu, su, xn, hc_count)
-        return block_input, inj
+        # rdna_gemv_act returns inj as a strided column slice of its lora
+        # buffer; the fake (and every other return path) promises a dense
+        # tensor, so materialize it here or inductor's stride guard fails.
+        return block_input, inj.contiguous()
     # prefill / fallback: the original op sequence
     from vllm.model_executor.layers.rdna_dense_int8 import weight_for_gemm
     from vllm.models.qwen4_exp.amd.ops.hc import hc_gate_mix, hc_silu
@@ -629,9 +637,11 @@ def _rdna_hc_mix(
     ):
         from vllm import _custom_ops as ops
 
-        return ops.rdna_hc_mix_prefill_i8(
+        out = ops.rdna_hc_mix_prefill_i8(
             xn, w_down_i8, s_down, w_up_i8, s_up, lora_rank, hc_count
         )
+        # same strided-slice kernel family as the fused prefill above
+        return out[0], out[1].contiguous()
 
     # Both w_down and w_up can be live together (e.g. rdna_hc_mix_prefill),
     # so dequantize them into distinct scratch slots.
@@ -643,7 +653,10 @@ def _rdna_hc_mix(
         from vllm import _custom_ops as ops
 
         if _HC_PREFILL_FUSED == 2:
-            return ops.rdna_hc_mix_prefill(xn, w_down, w_up, lora_rank, hc_count)
+            # the fused prefill kernel returns inj as a strided column slice
+            # of its dai buffer — same fake-contract issue as the decode path
+            out = ops.rdna_hc_mix_prefill(xn, w_down, w_up, lora_rank, hc_count)
+            return out[0], out[1].contiguous()
         dai = _linear_padded_m(xn, w_down)
         block_input = ops.rdna_hc_up_gate_mix_prefill(
             dai, w_up, xn, lora_rank, hc_count
@@ -771,10 +784,14 @@ def _rdna_hc_mix_fake(
     up_key="",
 ):
     m = xn.shape[0]
-    n_down = w_down_i8.shape[0] if w_down_i8 is not None else w_down.shape[0]
+    wd = w_down_i8 if w_down_i8 is not None else w_down
+    # inj width follows the real paths' geometry helper, not hc_count — the
+    # fake must agree with the real output for checkpoints where the two
+    # differ (found by the Qwen4-on-branch boot, attempt 4 cold compile).
+    n_inj = _hc_inj_cols(wd, lora_rank, hc_count)
     return (
         xn.new_empty((m, xn.shape[1] // hc_count)),
-        xn.new_empty((m, max(0, min(hc_count, n_down - lora_rank)))),
+        xn.new_empty((m, n_inj)),
     )
 
 

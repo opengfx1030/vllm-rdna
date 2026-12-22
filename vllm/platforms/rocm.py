@@ -780,6 +780,11 @@ class RocmPlatform(Platform):
         "online",
         "gpt_oss_mxfp4",
         "exl3",
+        # NemoChonk (Mistral5 / ADR-0004): native MXFP4 experts via the fork's
+        # MXF4_RDNA2 lane — Mistral5QuantConfig -> Mxfp4MoEMethod resolves on
+        # ROCm (tickets 01-05; CPU load audit 7/7). The whitelist predates the
+        # port; window boot 2026-12-22 caught it.
+        "mistral5",
         # rdna_hint_flex names: appended by the quantization registry.
     ]
 

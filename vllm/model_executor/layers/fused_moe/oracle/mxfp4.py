@@ -817,9 +817,17 @@ def select_deepseek_v4_mxfp4_moe_backend(
 
     # DeepSeek-V4 on ROCm: prefer MXF4_RDNA2 (HIP kernels), with
     # AITER FlyDSL MoE as fallback, then Triton-unfused.
-    if (
-        current_platform.is_rocm()
-        and config.routing_method == RoutingMethodType.DeepseekV4
+    # Mistral 5 rides the same native lane on RDNA2: its routed experts are
+    # the checkpoint's packed MXFP4 U8 + UE8M0 scales loaded as-shipped
+    # (ADR-0004), with a custom sigmoid router over a non-gated clamped
+    # ReLU^2 activation — so the Mistral-shape counts as a native-RDNA2 MXFP4
+    # consumer alongside DeepSeek-V4 here, subject to the class gates below.
+    mistral5_native = (
+        config.routing_method == RoutingMethodType.Custom
+        and config.activation == MoEActivation.CLAMPED_RELU2_NO_MUL
+    )
+    if current_platform.is_rocm() and (
+        config.routing_method == RoutingMethodType.DeepseekV4 or mistral5_native
     ):
         priority_backends = [
             Mxfp4MoeBackend.MXF4_RDNA2,
@@ -2097,6 +2105,13 @@ def convert_weight_to_mxfp4_moe_kernel_format(
         # Checkpoint layout [E, N, K/2] uint8 (2 E2M1/byte, lo nibble first)
         # -> kernel layout [E, K/8, N] int32 (8 E2M1 LSB-first per word).
         # A little-endian int32 view preserves nibble order exactly.
+        logger.warning(
+            "MXF4_RDNA2 converter IN: w13=%s w13s=%s w2=%s w2s=%s",
+            tuple(w13_weight.shape),
+            tuple(w13_weight_scale.shape),
+            tuple(w2_weight.shape),
+            tuple(w2_weight_scale.shape),
+        )
         w13_weight = (
             w13_weight.contiguous().view(torch.int32).permute(0, 2, 1).contiguous()
         )
@@ -2106,6 +2121,13 @@ def convert_weight_to_mxfp4_moe_kernel_format(
         # Scales: [E, N, K/32] uint8 -> [E, K/32, N].
         w13_weight_scale = w13_weight_scale.permute(0, 2, 1).contiguous()
         w2_weight_scale = w2_weight_scale.permute(0, 2, 1).contiguous()
+        logger.warning(
+            "MXF4_RDNA2 converter OUT: w13=%s w13s=%s w2=%s w2s=%s",
+            tuple(w13_weight.shape),
+            tuple(w13_weight_scale.shape),
+            tuple(w2_weight.shape),
+            tuple(w2_weight_scale.shape),
+        )
         return (
             w13_weight,
             w2_weight,

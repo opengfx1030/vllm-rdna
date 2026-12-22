@@ -3,7 +3,8 @@
 """Kimi-K3.1 DSA indexer cache, shared by the NVIDIA and ROCm stacks."""
 
 import math
-from dataclasses import replace
+from dataclasses import dataclass, fields, replace
+from typing import Self
 
 import torch
 
@@ -22,7 +23,7 @@ from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerMetadataBuilder,
     dsa_indexer_uses_fp4,
 )
-from vllm.v1.kv_cache_interface import MLAAttentionSpec, get_kv_quant_mode
+from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec, get_kv_quant_mode
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 
@@ -137,6 +138,19 @@ class KimiK3IndexerBackend(DeepseekV32IndexerBackend):
     @staticmethod
     def get_builder_cls() -> type[KimiK3IndexerMetadataBuilder]:
         return KimiK3IndexerMetadataBuilder
+
+
+@dataclass(frozen=True, kw_only=True)
+class SelfAddressedMLASpec(MLAAttentionSpec):
+    """An MLA cache written at slots that already address its kernel blocks."""
+
+    @property
+    def uses_slot_mapping(self) -> bool:
+        return False
+
+    @classmethod
+    def from_spec(cls, spec: KVCacheSpec) -> Self:
+        return cls(**{f.name: getattr(spec, f.name) for f in fields(spec) if f.init})
 
 
 class KimiK3IndexerCache(DeepseekV32IndexerCache):

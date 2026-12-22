@@ -903,6 +903,15 @@ def rocm_fp8_paged_mqa_logits(
         )
         if rdna_logits is not None:
             return rdna_logits
+        # HIP kernel declined (shape unsupported, e.g. indexer head count != 64).
+        # Route to the Triton decode kernel — sync-free by construction (no host
+        # sync), so it stays capture-safe under FULL CUDA graphs. Window boot
+        # 2026-12-22: the torch fallback below does `.item()` inside capture and
+        # dies with hipErrorStreamCaptureUnsupported.
+        if block_size % 64 == 0:
+            return rocm_fp8_paged_mqa_logits_triton(
+                q_fp8, kv_cache_fp8, weights, context_lens, block_tables, max_model_len
+            )
 
     # C4A only: Flash/DSv3.2 also skip insert but still write SHUFFLE.
     if (

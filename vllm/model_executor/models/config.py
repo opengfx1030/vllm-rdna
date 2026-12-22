@@ -1578,8 +1578,11 @@ class Mistral5ForCausalLMConfig(VerifyAndUpdateConfig):
         HybridAttentionMambaModelConfig.verify_and_update_config(vllm_config)
 
         # Use the checked-in MoE tactic tables unless the user asked for autotuning.
+        # Fork note: upstream checks `config_utils.is_runtime_default(...)`
+        # (RuntimeDefault() field machinery); this fork's KernelConfig carries
+        # the field as a plain bool defaulting to None, so unset == None here.
         kernel_config = vllm_config.kernel_config
-        if config_utils.is_runtime_default(kernel_config.enable_flashinfer_autotune):
+        if kernel_config.enable_flashinfer_autotune is None:
             kernel_config.enable_flashinfer_autotune = False
             logger.info_once(
                 "Mistral5: FlashInfer autotuning disabled (pinned MoE tactics)."

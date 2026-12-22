@@ -1107,7 +1107,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             conv_qsl: torch.Tensor | None = query_start_loc
         else:
             num_seqs = num_tokens = metadata.num_decodes
-            slots = metadata.non_spec_state_indices_tensor
+            slots = self._non_spec_state_indices(metadata)
             query_start_loc = metadata.non_spec_query_start_loc
             assert slots is not None and query_start_loc is not None, (
                 "Decodes need their slots and offsets"
@@ -1328,6 +1328,12 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             )
         )
 
+    def _non_spec_state_indices(
+        self, metadata: GDNAttentionMetadata
+    ) -> torch.Tensor | None:
+        """Pool rows of the batch's convolution and recurrent states."""
+        return metadata.non_spec_state_indices_tensor
+
     def _forward_non_spec(
         self,
         metadata: GDNAttentionMetadata,
@@ -1343,7 +1349,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         conv_input = mixed_qkv
         conv_state, conv_weight = self._conv_state_and_weight()
         ssm_state = self.kv_cache[1]
-        state_indices = metadata.non_spec_state_indices_tensor
+        state_indices = self._non_spec_state_indices(metadata)
         query_start_loc = metadata.non_spec_query_start_loc
         assert state_indices is not None and query_start_loc is not None
 

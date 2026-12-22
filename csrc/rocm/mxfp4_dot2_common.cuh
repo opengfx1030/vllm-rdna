@@ -210,7 +210,21 @@ __forceinline__ __device__ void dequant_e2m1_8_fp16(
 // fp16 bits (scale_byte - 127 + 14 + 15) << 10. Exact for scale bytes 99..128
 // (2^-28 .. 2^1), which covers real MXFP4 checkpoints (DeepSeek-V4-Flash
 // experts: 119..122).
+//
+// NemoChonk (Mistral5 shortcut-MoE, window boot 2026-12-22): its scale bytes
+// span 62..123 — the 62..97 classes are BELOW 99, where the wrapped-negative
+// shift produced NaN/inf bit patterns (the entire routed-expert NaN).
+// Below 99 the stored product underflows fp16 — the correct result is 0.0
+// (the routed branch's contribution is genuinely ~0 at fp16 precision and
+// the shortcut projection carries the signal). Above 144 the stored scale
+// overflows fp16 — saturate to +inf as the honest representation.
 __forceinline__ __device__ half ue8m0_to_fp16_e2m1(uint8_t scale_byte) {
+  if (scale_byte < 99) {
+    return __ushort_as_half(0);  // +0.0: true product underflows fp16
+  }
+  if (scale_byte > 144) {
+    return __ushort_as_half(0x7C00);  // +inf: true product overflows fp16
+  }
   return __ushort_as_half((unsigned short)((scale_byte - 98) << 10));
 }
 

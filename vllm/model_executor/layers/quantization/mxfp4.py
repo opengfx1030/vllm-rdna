@@ -1042,6 +1042,12 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             self._setup_kernel_k3_situ_gfx942(layer)
             return
 
+        if self.mxfp4_backend == Mxfp4MoeBackend.MXF4_RDNA2 and getattr(
+            layer, "_rdna_expert_cache_slots", 0
+        ):
+            self._prepare_expert_cache(layer)
+            return
+
         w13 = layer.w13_weight
         w2 = layer.w2_weight
         w13_scale = layer.w13_weight_scale
@@ -1050,6 +1056,45 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         w2_bias = getattr(layer, "w2_bias", None)
 
         self._setup_kernel(layer, w13, w2, w13_scale, w2_scale, w13_bias, w2_bias)
+
+    def _prepare_expert_cache(self, layer: RoutedExperts) -> None:
+        """Host-offload branch of the RDNA2 MXFP4 lane (ticket 06).
+
+        The loading gate staged the experts on the host (``create_weights``
+        ran under ``torch.device("cpu")`` and the loader skipped the
+        move-to-device); pin them as-is into the packed-cache bank. v1 is a
+        host-pointer passthrough: no slot-buffer swap and no kernel build,
+        because the whole-tensor RDNA2 expert op has no lease/remap seam —
+        the device-read leg is ticket 05's, and ``apply`` stays unavailable
+        (``moe_kernel`` is never built) until it lands.
+        """
+        from vllm.model_executor.layers.fused_moe.rdna_expert_cache import (
+            MXFP4_PAYLOAD_NAMES,
+            PackedExpertCache,
+            prepare_host_payload_mxfp4,
+        )
+
+        device = layer._rdna_expert_cache_device
+        host = prepare_host_payload_mxfp4(layer, device)
+        cache = PackedExpertCache(
+            host,
+            layer._rdna_expert_cache_slots,
+            device,
+            policy=layer._rdna_expert_cache_policy,
+            decay_interval=layer._rdna_expert_cache_decay,
+            copy_mode=layer._rdna_expert_cache_copy,
+            payload_names=MXFP4_PAYLOAD_NAMES,
+        )
+        layer._rdna_expert_cache = cache
+        logger.info(
+            "RDNA2 MXFP4 expert cache %s: %d logical experts, %d GPU slots; "
+            "device %.3f GiB, host %.3f GiB (host-passthrough v1)",
+            getattr(layer, "layer_name", ""),
+            cache.logical_num_experts,
+            cache.slot_count,
+            cache.device_bytes / 2**30,
+            cache.host_bytes / 2**30,
+        )
 
     def get_fused_moe_quant_config(
         self,

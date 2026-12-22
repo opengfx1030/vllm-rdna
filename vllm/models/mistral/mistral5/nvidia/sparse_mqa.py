@@ -30,6 +30,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, ClassVar, cast
 
 import numpy as np
+import os
 import torch
 from torch import nn
 from transformers import PreTrainedConfig
@@ -802,7 +803,31 @@ class MistralSparseMQAAttention(nn.Module):
                 else hidden_states
             )
             assert isinstance(indexer_input, torch.Tensor)
-            self.indexer(indexer_input)
+            topk_out = self.indexer(indexer_input)
+            _SPARSE_DBG = os.environ.get("VLLM_MISTRAL5_LAYER_DEBUG", "0") == "1"
+            if _SPARSE_DBG and not torch.cuda.is_current_stream_capturing():
+                if isinstance(topk_out, torch.Tensor) and topk_out.numel() > 0:
+                    try:
+                        tk_i = topk_out.to(torch.int64)
+                        logger.warning(
+                            "SPARSE-LAYER topk: max=%d min=%d nan=%d (%s)",
+                            int(tk_i.max()), int(tk_i.min()),
+                            torch.isnan(topk_out.float()).sum().item(),
+                            tuple(topk_out.shape),
+                        )
+                    except Exception:
+                        logger.warning("SPARSE-LAYER topk introspection type-mismatch")
+                else:
+                    logger.warning("SPARSE-LAYER indexer output not a Tensor: %s",
+                                   type(topk_out).__name__)
         attn_output = self.attn(query, key, value)
+        if os.environ.get("VLLM_MISTRAL5_LAYER_DEBUG", "0") == "1":
+            if not torch.cuda.is_current_stream_capturing():
+                logger.warning(
+                    "SPARSE-LAYER attn_output: max=%.4g nan=%d inf=%d",
+                    attn_output.float().abs().max().item(),
+                    torch.isnan(attn_output).sum().item(),
+                    torch.isinf(attn_output).sum().item(),
+                )
         output, _ = call_row_parallel(self.o_proj, attn_output)
         return output

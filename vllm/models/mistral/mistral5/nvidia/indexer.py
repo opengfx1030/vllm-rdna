@@ -41,9 +41,8 @@ from vllm.utils.torch_utils import (
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerBackend
 from vllm.v1.attention.ops.common import pack_ue8m0_x4
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
-    KVCacheLayerConfig,
+    KVCacheSpec,
     MLAAttentionSpec,
     SparseCacheRole,
 )
@@ -545,7 +544,12 @@ class MistralIndexerCache(nn.Module, AttentionLayerBase):
         # [B, H=1, N, C] -> [B, N, C] as expected by the indexer kernels.
         self.kv_cache = kv_cache.squeeze(1)
 
-    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+    # Fork note: upstream returns `FullAttentionManager.layer_config(spec)`
+    # (a KVCacheLayerConfig bundling manager + spec) from a
+    # `get_kv_cache_config` hook. The fork's KV-cache plumbing instead asks
+    # each registered layer for its `get_kv_cache_spec` and builds groups in
+    # kv_cache_planning, so only the spec is returned here.
+    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         spec = MLAAttentionSpec(
             block_size=vllm_config.cache_config.block_size,
             num_kv_heads=1,
@@ -556,7 +560,7 @@ class MistralIndexerCache(nn.Module, AttentionLayerBase):
         )
         if self.self_addressed:
             spec = SelfAddressedMLASpec.from_spec(spec)
-        return FullAttentionManager.layer_config(spec)
+        return spec
 
     def forward(self) -> None:
         return None

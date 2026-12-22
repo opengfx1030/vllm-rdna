@@ -16,6 +16,8 @@ linear-attention, MoE, and quantization stacks:
 - Multimodal Pixtral wrapper (`Mistral5ForConditionalGeneration`).
 """
 
+import os
+
 from collections.abc import Callable, Iterable, Sequence
 from typing import ClassVar, cast
 
@@ -26,6 +28,9 @@ from transformers import PreTrainedConfig
 
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
 from vllm.distributed import (
     get_pp_group,
     tensor_model_parallel_all_reduce,
@@ -110,7 +115,17 @@ _CONNECTION_LOGIT = re.compile(
     r"(?:_connection\.(?:reader\.|writer\.|writer\.discount\.)|_reader\.)"
     r"(read|write|retention)_logit$"
 )
+# Vision-family tensors are parked by the language-only `Mistral5ForCausalLM`
+# mapper. The official consolidated export stores them WITHOUT the
+# `mm_embeddings.` wrapper the upstream tuple expected (bare `vision_encoder.*`,
+# `patch_merger.*`, `pre_mm_projector_norm.*`, `vision_language_adapter.*`),
+# so both forms park — a bare name would otherwise fall through to the loader.
 _VISION_ONLY_PREFIXES = (
+    "vision_encoder.",
+    "patch_merger.",
+    "pre_mm_projector_norm.",
+    "vision_language_adapter.",
+    "vision_language_projection.",
     "mm_embeddings.vision_encoder.",
     "mm_embeddings.patch_merger.",
     "mm_embeddings.pre_mm_projector_norm.",
@@ -654,11 +669,28 @@ class Mistral5Model(nn.Module):
             return gather(block_input[0][0])
 
         block_input = None
+        _LAYER_DBG = os.environ.get("VLLM_MISTRAL5_LAYER_DEBUG", "0") == "1"
         for idx in range(self.start_layer, self.end_layer):
             layer = self.layers[idx]
+            if _LAYER_DBG and idx == self.start_layer and torch.cuda.is_current_stream_capturing() is False:
+                hs = residual_streams
+                logger.warning(
+                    "LAYER-IN start=%d: dtype=%s max=%.4g nan=%d inf=%d",
+                    self.start_layer, hs.dtype,
+                    hs.float().abs().max().item(),
+                    torch.isnan(hs).sum().item(), torch.isinf(hs).sum().item(),
+                )
             residual_streams, block_input = layer(
                 positions, residual_streams, block_input
             )
+            if _LAYER_DBG and torch.cuda.is_current_stream_capturing() is False:
+                hs = residual_streams
+                kind = type(layer.self_attn).__name__ if getattr(layer, "self_attn", None) is not None else "?"
+                logger.warning(
+                    "LAYER %d (%s): max=%.4g nan=%d inf=%d",
+                    idx, kind, hs.float().abs().max().item(),
+                    torch.isnan(hs).sum().item(), torch.isinf(hs).sum().item(),
+                )
 
         if not get_pp_group().is_last_rank:
             return IntermediateTensors({"hidden_states": residual_streams})
@@ -733,6 +765,14 @@ def prepare_mistral5_weights(
             continue
         layer, _, leaf = mapped_name.rpartition(".")
         if layer not in mxfp8_layers:
+            # Fork FP16-trunk law (ADR-0003): the checkpoint's BF16 stream
+            # already holds the FP8-dequantized linear values; `qscale_weight`
+            # tensors exist only to re-quantize into MXFP8 (the NVIDIA path
+            # above). Non-MXFP8 layers drop them — the load audit's round-trip
+            # check (`quantize(bf16 / scale) == bf16`) verifies the assumption
+            # against real bytes.
+            if leaf == "qscale_weight":
+                continue
             yield mapped_name, tensor
         elif layer not in pending:
             # The loader may reuse the tensor's memory once it yields the next one.

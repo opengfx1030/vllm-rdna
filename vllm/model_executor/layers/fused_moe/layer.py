@@ -19,6 +19,7 @@ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEParallelConfig,
+    RoutedScaleMode,
 )
 from vllm.model_executor.layers.fused_moe.expert_map_manager import (
     ExpertMapManager,
@@ -137,6 +138,7 @@ def FusedMoEFactory(
     shared_expert_gate: torch.nn.Module | None = None,
     routed_input_transform: torch.nn.Module | None = None,
     routed_output_transform: torch.nn.Module | None = None,
+    routed_scale_mode: RoutedScaleMode = RoutedScaleMode.ROUTER,
     apply_routed_scale_to_output: bool = False,
     zero_expert_type: str | None = None,
     hash_indices_table: torch.Tensor | None = None,
@@ -217,6 +219,9 @@ def FusedMoEFactory(
         shared_expert_gate: Pre-configured shared expert gate module
         routed_input_transform: Input transformation module
         routed_output_transform: Output transformation module
+        routed_scale_mode: Where routed_scaling_factor is applied: folded
+            into the top-k weights (ROUTER), or applied by the runner to the
+            output (OUTPUT, OUTPUT_FP16_GUARD). See RoutedScaleMode.
         apply_routed_scale_to_output: Whether to apply routed_scaling_factor to
                                       output instead of topk_weights
         zero_expert_type: Type of zero expert handling
@@ -239,6 +244,14 @@ def FusedMoEFactory(
 
     layer_name = prefix
 
+    # Merge the enum scale mode (upstream convention) into the fork's output
+    # scaling bool. ROUTER leaves topk_weights to carry the scale; OUTPUT and
+    # OUTPUT_FP16_GUARD route through the runner, whose FP16 shared-expert
+    # guard covers the OUTPUT_FP16_GUARD nuance (see MoERunner.
+    # _maybe_apply_routed_scale_to_output).
+    apply_routed_scale_to_output = (
+        apply_routed_scale_to_output or routed_scale_mode.scales_output
+    )
     moe_activation = MoEActivation.from_str(activation)
     is_act_and_mul = moe_activation.is_gated
 

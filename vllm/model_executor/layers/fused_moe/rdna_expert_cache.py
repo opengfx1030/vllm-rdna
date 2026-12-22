@@ -20,6 +20,26 @@ PAYLOAD_NAMES = (
     "w2_qzeros",
 )
 
+# Native MXFP4 expert payloads: nibble-packed U8 weights + UE8M0 block
+# scales, loaded as-shipped. No qzeros, no transposes, no GPTQ shuffle —
+# the CT lane's prepare_host_payload does not apply to this format.
+MXFP4_PAYLOAD_NAMES = (
+    "w13_weight",
+    "w13_weight_scale",
+    "w2_weight",
+    "w2_weight_scale",
+)
+
+# RDNA2 MoE quant methods the expert-cache gate accepts, by class name.
+# The CT lane stages W4A16 experts consumed per token through the slot
+# lease/remap path; the MXFP4 lane stages native experts for the
+# whole-tensor MXF4_RDNA2 kernel (host-passthrough v1 — no lease/remap
+# seam, so no slot-buffer swap).
+_EXPERT_CACHE_METHOD_NAMES = (
+    "CompressedTensorsWNA16RDNA2MoEMethod",
+    "Mxfp4MoEMethod",
+)
+
 # Share one H2D copy stream per device across all cached MoE layers so 48+
 # layers do not exhaust or alias GPU_MAX_HW_QUEUES against compute/RCCL streams.
 _SHARED_COPY_STREAMS: dict[int, torch.cuda.Stream] = {}
@@ -48,21 +68,8 @@ def is_capturing_expert_work() -> bool:
     return torch.cuda.is_current_stream_capturing()
 
 
-@contextmanager
-def cpu_weight_context(quant_method, layer):
-    """Stage only opted-in, symmetric native CT experts on the host."""
-    from vllm.config import get_current_vllm_config_or_none
-
-    config = get_current_vllm_config_or_none()
-    extra = config.additional_config if config is not None else {}
-    options = extra.get("rocm_mono_decode", {}) if isinstance(extra, dict) else {}
-    slots = options.get("expert_cache_slots", 0)
-    if not slots or type(quant_method).__name__ != (
-        "CompressedTensorsWNA16RDNA2MoEMethod"
-    ):
-        yield
-        return
-    assert config is not None
+def _validate_ct_expert_cache(quant_method, config) -> None:
+    """Contract checks for the W4A16 CT lane (original gate body order)."""
     if not config.kernel_config.monokernel:
         raise ValueError("expert_cache_slots requires --monokernel")
     if not any(
@@ -83,6 +90,66 @@ def cpu_weight_context(quant_method, layer):
         raise ValueError("expert cache does not support expert bias or LoRA")
     if quant_method.moe.moe_parallel_config.enable_eplb:
         raise ValueError("expert cache does not support EPLB")
+
+
+def _validate_mxfp4_expert_cache(quant_method, config) -> None:
+    """Contract checks for the native MXFP4 RDNA2 lane (ticket 06).
+
+    Mirrors the CT lane except where the MXFP4 method genuinely differs:
+    the backend must be the RDNA2 member of the MXFP4 enum, there is no
+    INT4 or activation-dtype check (the expert op casts activations to
+    FP16 at its boundary; gfx1030 has no BF16 dot), and no monokernel
+    requirement (v1 has no per-token consumption — the device-read leg and
+    its graph story land with ticket 05). Bias/LoRA/EPLB rejection is
+    identical.
+    """
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
+
+    if quant_method.mxfp4_backend != Mxfp4MoeBackend.MXF4_RDNA2:
+        raise ValueError(
+            "expert cache requires the MXF4_RDNA2 backend, got "
+            f"{quant_method.mxfp4_backend}"
+        )
+    if not any(
+        name.startswith("Mistral5") for name in config.model_config.architectures
+    ):
+        raise ValueError("expert cache currently supports Mistral5 MXFP4 only")
+    from vllm.platforms import current_platform
+    from vllm.platforms.rocm import on_gfx10x
+
+    if not current_platform.is_rocm() or not on_gfx10x():
+        raise ValueError("expert_cache_slots requires native RDNA2 MXFP4 experts")
+    if quant_method.moe.has_bias or quant_method.moe.is_lora_enabled:
+        raise ValueError("expert cache does not support expert bias or LoRA")
+    if quant_method.moe.moe_parallel_config.enable_eplb:
+        raise ValueError("expert cache does not support EPLB")
+
+
+@contextmanager
+def cpu_weight_context(quant_method, layer):
+    """Stage only opted-in RDNA2-native MoE experts on the host.
+
+    Two acceptance lanes share the host-staging tail: the W4A16 CT lane
+    (Qwen4, consumed per token through the slot lease/remap path) and the
+    native MXFP4 RDNA2 lane (Mistral 5, host-passthrough v1 — the
+    whole-tensor expert op has no lease/remap seam, so the device-read leg
+    is deferred and no slot buffers are staged here).
+    """
+    from vllm.config import get_current_vllm_config_or_none
+
+    config = get_current_vllm_config_or_none()
+    extra = config.additional_config if config is not None else {}
+    options = extra.get("rocm_mono_decode", {}) if isinstance(extra, dict) else {}
+    slots = options.get("expert_cache_slots", 0)
+    method_name = type(quant_method).__name__
+    if not slots or method_name not in _EXPERT_CACHE_METHOD_NAMES:
+        yield
+        return
+    assert config is not None
+    if method_name == "Mxfp4MoEMethod":
+        _validate_mxfp4_expert_cache(quant_method, config)
+    else:
+        _validate_ct_expert_cache(quant_method, config)
     if isinstance(slots, bool) or not isinstance(slots, int) or slots < 1:
         raise ValueError("expert_cache_slots must be a positive integer")
     device = torch.get_default_device()
@@ -135,6 +202,29 @@ def prepare_host_payload(layer, group_size, device, shuffle):
             device="cpu",
             pin_memory=pin,
         )
+    return host
+
+
+def prepare_host_payload_mxfp4(layer, device):
+    """Pin the CPU-loaded native MXFP4 expert tensors as-is for offload.
+
+    Unlike the CT lane there is no transpose, no GPTQ shuffle and no
+    qzeros: the checkpoint's nibble-packed U8 weights and UE8M0 block
+    scales keep their loaded layout. One pinned tensor per payload name;
+    ``PackedExpertCache`` consumes them through ``MXFP4_PAYLOAD_NAMES``.
+    """
+    device = torch.device(device)
+    pin = device.type == "cuda"
+    host = {}
+    for name in MXFP4_PAYLOAD_NAMES:
+        source = getattr(layer, name).detach()
+        if source.device.type != "cpu":
+            raise RuntimeError("offloaded experts must be loaded on CPU")
+        packed = torch.empty(
+            source.shape, dtype=source.dtype, device="cpu", pin_memory=pin
+        )
+        packed.copy_(source)
+        host[name] = packed
     return host
 
 

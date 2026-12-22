@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Latent shortcut MoE with clamped squared-ReLU activation for Mistral 5."""
 
+import os
+
 from collections.abc import Callable
 from functools import partial
 from typing import Literal, assert_never
@@ -176,6 +178,93 @@ def sigmoid_bias_routing(
     return topk_weights, topk_ids
 
 
+# Ticket 06: host-RAM expert offload is the mandatory residency default for
+# the mistral5 MXFP4 RDNA2 lane (ticket 02 arithmetic: 46.22 GiB of routed
+# experts against a 44.88 GiB post-trunk budget — offload is not optional).
+# The expert-cache gate only fires when
+# additional_config["rocm_mono_decode"]["expert_cache_slots"] is set, and
+# mistral5 has no CLI additional_config wiring, so the default is injected
+# here before the experts are built. An explicit additional_config value
+# (including 0 = off) always wins; VLLM_MISTRAL5_MOE_OFFLOAD_SLOTS reshapes
+# the default when the knob is unset. 80 mirrors the Qwen4 flashnext-offload
+# recipe's EXPERT_SLOTS default and stays inside the rank-local expert count
+# at TP=2 (256 local experts). The default is injected only where the gate
+# can fire — ROCm + gfx10x, the RDNA2 offload lane
+# (_mistral5_offload_supported_here) — because elsewhere the gate would only
+# reject it; an explicit knob still wins on every platform.
+_MISTRAL5_DEFAULT_OFFLOAD_SLOTS = 80
+
+
+def _mistral5_offload_supported_here() -> bool:
+    """Whether the expert-cache gate can stage experts on this process.
+
+    Mirrors the loading gate's platform precondition
+    (``rdna_expert_cache.cpu_weight_context``): host-offload staging is an
+    RDNA2-lane feature (ROCm + gfx10x, where the oracle resolves the
+    MXF4_RDNA2 backend). Injecting the default anywhere else could only
+    produce a gate rejection, so the default is injected only where it can
+    take effect; an explicit ``additional_config`` knob still wins
+    everywhere — the gate itself validates it fail-closed.
+    """
+    from vllm.platforms import current_platform
+    from vllm.platforms.rocm import on_gfx10x
+
+    return current_platform.is_rocm() and on_gfx10x()
+
+
+def _resolve_mistral5_offload_slots() -> int:
+    """Resolve the offload default; the env var is the escape hatch."""
+    raw = os.environ.get("VLLM_MISTRAL5_MOE_OFFLOAD_SLOTS", "").strip()
+    if not raw:
+        return _MISTRAL5_DEFAULT_OFFLOAD_SLOTS
+    try:
+        slots = int(raw)
+    except ValueError:
+        raise ValueError(
+            f"VLLM_MISTRAL5_MOE_OFFLOAD_SLOTS must be an integer, got {raw!r}"
+        ) from None
+    if slots < 0:
+        raise ValueError(
+            f"VLLM_MISTRAL5_MOE_OFFLOAD_SLOTS must be >= 0, got {slots}"
+        )
+    return slots
+
+
+def _inject_mistral5_moe_offload_default(
+    vllm_config: VllmConfig, num_experts: int
+) -> None:
+    """Default the expert-cache knob for the mistral5 MXFP4 RDNA2 lane.
+
+    Runs before the experts' ``RoutedExperts.__init__`` reads the knob, so
+    the loading gate (``rdna_expert_cache.cpu_weight_context``) stages the
+    weights host-side on every mistral5 load unless the deployment sets the
+    knob explicitly (``0`` disables offload). A nonzero default is validated
+    against the rank-local expert count (mirroring the Qwen4 mono-kernel
+    ``slots <= 512 // TP`` class constraint); idempotent across layers.
+    Non-RDNA2 processes get no default (the gate could only reject it).
+    """
+    extra = getattr(vllm_config, "additional_config", None)
+    if not isinstance(extra, dict):
+        return
+    if not _mistral5_offload_supported_here():
+        return  # offload is an RDNA2-gate feature; leave the knob unset
+    mono = extra.setdefault("rocm_mono_decode", {})
+    if not isinstance(mono, dict) or "expert_cache_slots" in mono:
+        return  # an explicit deployment knob wins, 0 included
+    slots = _resolve_mistral5_offload_slots()
+    if slots:
+        parallel = getattr(vllm_config, "parallel_config", None)
+        tp_size = int(getattr(parallel, "tensor_parallel_size", 1) or 1)
+        local_experts = num_experts // tp_size
+        if slots > local_experts:
+            raise ValueError(
+                f"mistral5 expert-cache offload wants {slots} slots but only "
+                f"{local_experts} experts are rank-local (TP={tp_size}); set "
+                "VLLM_MISTRAL5_MOE_OFFLOAD_SLOTS or the additional_config knob"
+            )
+    mono["expert_cache_slots"] = slots
+
+
 class MistralLatentMoE(nn.Module):
     """Shortcut latent MoE with clamped squared-ReLU routed & shared experts."""
 
@@ -250,6 +339,8 @@ class MistralLatentMoE(nn.Module):
         else:
             assert bias_space == "score", f"{bias_space=} needs sigmoid scores"
             score_bias, routing_function = self.router_biases, None
+
+        _inject_mistral5_moe_offload_default(vllm_config, num_experts)
 
         self.experts = FusedMoEFactory(
             num_experts=num_experts,
